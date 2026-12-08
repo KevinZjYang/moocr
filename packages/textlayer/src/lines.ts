@@ -38,13 +38,13 @@ function joinItems(items: RawTextItem[]): string {
     const chunk = it.text.replace(/[\r\n\t]+/g, ' ');
     if (prevEnd !== null && chunk) {
       const gap = it.x - prevEnd;
-      const noSpace =
-        !text ||
-        text.endsWith(' ') ||
-        chunk.startsWith(' ') ||
-        isCjk(lastChar(text)) ||
-        isCjk(firstChar(chunk));
-      if (!noSpace && gap > 0.25 * Math.max(it.size, prevSize)) text += ' ';
+      const wideGap = gap > 1.2 * Math.max(it.size, prevSize);
+      const noSpace = !text || text.endsWith(' ') || chunk.startsWith(' ');
+      // CJK 之间通常不插空格，但明显是两栏/两列对齐时要保留那个间隙，
+      // 否则「模型      分数      差值」会被粘成「模型分数差值」，等于毁掉无框线表格的对齐
+      if (!noSpace && (wideGap || (!isCjk(lastChar(text)) && !isCjk(firstChar(chunk))))) {
+        if (wideGap || gap > 0.25 * Math.max(it.size, prevSize)) text += ' ';
+      }
       // 行内软连字符：`inter-` + `national` 这种要接回去
       if (text.endsWith('-') && /^[a-z]/.test(chunk)) text = text.slice(0, -1);
     }
@@ -102,7 +102,9 @@ export function groupLines(items: RawTextItem[], toleranceRatio = 0.5): TextLine
 
 /**
  * 阅读顺序：只有检测到明显双栏时才重排，单栏一律保持内容流顺序。
- * 判据：页面横向存在一条宽于 6% 页宽的空白带，且两侧各有 ≥3 行。
+ * 判据三条同时成立：页面横向存在一条宽于 6% 页宽的空白带；空白带不在页面边缘；
+ * 两侧各有 ≥3 行，且**两侧的行在纵向上确实重叠**（否则是「正文 + 右侧旁注/图注」，
+ * 不是双栏，重排会把旁注整体搬到后面）。
  */
 export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
   if (lines.length < 6 || pageWidth <= 0) return lines;
@@ -128,6 +130,21 @@ export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
   const right = lines.filter((l) => l.x + l.width / 2 >= mid);
   if (left.length < 3 || right.length < 3) return lines;
 
+  const ys = (list: TextLine[]) => ({
+    top: Math.max(...list.map((l) => l.y)),
+    bottom: Math.min(...list.map((l) => l.y)),
+  });
+  const l = ys(left);
+  const r = ys(right);
+  const lext = l.top - l.bottom;
+  const rext = r.top - r.bottom;
+  const overlap = Math.min(l.top, r.top) - Math.max(l.bottom, r.bottom);
+  const shorter = Math.min(lext, rext) || 1;
+  // 纵向要真重叠，而且两栏高度要接近：否则是「正文 + 右侧旁注/图注」，
+  // 重排会把旁注整体搬到正文之后（读起来就错位了）。
+  if (overlap < shorter * 0.5) return lines;
+  if (shorter / (Math.max(lext, rext) || 1) < 0.4) return lines;
+
   const byY = (a: TextLine, b: TextLine) => b.y - a.y;
   return [...left.sort(byY), ...right.sort(byY)];
 }
@@ -135,16 +152,22 @@ export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
 /** 句末标点：这些字符结尾才认为一句话说完了，可以另起一段 */
 const SENTENCE_END = /[。．.！!？?；;：:…][」』”’"')）\]]?$/;
 
-/** 页眉页脚：页面上下边缘、短、且像页码/页眉的行直接丢掉 */
+/**
+ * 页眉页脚：页面上下边缘、短、且**像页码**的行直接丢掉。
+ * 只认 1–3 位数字与带装饰的页码（`- 7 -` / `第 7 页`）：四位数多半是年份（「2024」），
+ * 不能当页码删；页眉书名一律保留。
+ */
 export function dropMarginalLines(lines: TextLine[], pageHeight: number): TextLine[] {
   if (pageHeight <= 0) return lines;
+  const pageNumberish = /^[\s\-–—·.()\[\]]*\d{1,3}[\s\-–—·.()\[\]]*$/u;
+  const decorated = /^第\s*\d{1,4}\s*页$|^page\s*\d{1,4}$/iu;
   return lines.filter((l) => {
     const nearTop = l.y > pageHeight * 0.93;
     const nearBottom = l.y < pageHeight * 0.07;
     if (!nearTop && !nearBottom) return true;
-    const short = l.text.trim().length <= 24;
-    const pageNumberish = /^[\s\-–—·()\[\]第页]*\d{1,4}[\s\-–—·()\[\]页]*$/u.test(l.text.trim());
-    return !(short && pageNumberish);
+    const text = l.text.trim();
+    if (text.length > 24) return true;
+    return !(pageNumberish.test(text) || decorated.test(text));
   });
 }
 
@@ -156,12 +179,17 @@ export interface ParagraphBlock {
 /**
  * 切段。规则按保守程度排序：
  *   1. 行距突然变大（> 1.7 × 行内最大字号）→ 新段
- *   2. 上一行以句末标点结尾 → 新段
- *   3. 首行缩进 ≥ 2 × 字号 → 新段
+ *   2. 首行缩进 ≥ 2 × 字号 → 新段
+ *   3. 上一行以句末标点结尾**且上一行不是满行宽** → 新段
+ *
+ * 第 3 条的后半句是关键：中文正文是两端对齐的，句子结束点经常正好落在行尾，
+ * 只看标点会把「一句话一段」。满行宽说明这句是被排版折下来的，段落还没完。
+ *
  * 返回的是「lines 下标」的分组，正文拼装与替换都在下标上做，不复制文本。
  */
 export function segmentParagraphs(lines: TextLine[]): ParagraphBlock[] {
   if (!lines.length) return [];
+  const bodyWidth = Math.max(...lines.map((l) => l.width));
   const blocks: ParagraphBlock[] = [];
   let cur: number[] = [0];
 
@@ -172,7 +200,8 @@ export function segmentParagraphs(lines: TextLine[]): ParagraphBlock[] {
     const biggerGap = gap > 1.7 * Math.max(prev.size, line.size);
     const indent = line.x - lines[cur[0]].x > 2 * line.size;
     const prevEnds = SENTENCE_END.test(prev.text);
-    if (biggerGap || prevEnds || indent) {
+    const prevFull = bodyWidth > 0 && prev.width >= bodyWidth * 0.9;
+    if (biggerGap || indent || (prevEnds && !prevFull)) {
       blocks.push({ kind: 'paragraph', lines: cur });
       cur = [i];
     } else {

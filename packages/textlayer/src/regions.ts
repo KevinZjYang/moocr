@@ -172,14 +172,27 @@ function bounds(lines: TextLine[], idx: number[]): Rect {
   return { x, y, width: Math.max(...xe) - x, height: Math.max(...ys) + h * 0.3 - y };
 }
 
-/** 落在矩形内的行下标（以行的中心点判定，避免边框压线导致误判） */
-export function linesInRect(lines: TextLine[], rect: Rect): number[] {
+/**
+ * 落在矩形内的行下标。
+ *
+ * 用「行的横向重叠比例」判定，而不是只看中心点：中心点落在框内就把整行删掉，
+ * 会把从表格左侧一直延伸到表格里的长行整行吃掉（正文丢字）。
+ * 反过来，只要行的大部分在框外，就认为它不是表格内容，保留原文。
+ */
+export function linesInRect(lines: TextLine[], rect: Rect, minOverlap = 0.6): number[] {
   const out: number[] = [];
+  const x1 = rect.x;
+  const x2 = rect.x + rect.width;
+  const y1 = rect.y;
+  const y2 = rect.y + rect.height;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    const cx = l.x + l.width / 2;
     const cy = l.y + l.size / 2;
-    if (cx >= rect.x && cx <= rect.x + rect.width && cy >= rect.y && cy <= rect.y + rect.height) out.push(i);
+    if (cy < y1 || cy > y2) continue;
+    const overlap = Math.min(l.x + l.width, x2) - Math.max(l.x, x1);
+    if (overlap <= 0) continue;
+    const ratio = overlap / Math.max(1, l.width);
+    if (ratio >= minOverlap) out.push(i);
   }
   return out;
 }

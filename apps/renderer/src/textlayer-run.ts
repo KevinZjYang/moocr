@@ -5,7 +5,7 @@
  * 好处是它能被单独跑（node 里传个假实现即可），也避免渲染进程的模块互相 import。
  */
 import type { PageResult } from '../../../packages/core/src/pipeline.ts';
-import { summarizeMarkdown } from '../../../packages/postprocess/src/markdown.ts';
+import { normalizeMarkdown, summarizeMarkdown } from '../../../packages/postprocess/src/markdown.ts';
 import { assemblePage, checkTextLayer, type PageText, type PatchInput } from '../../../packages/textlayer/src/index.ts';
 import type { PdfCrop } from './pdf';
 
@@ -35,13 +35,31 @@ export interface TextLayerInput {
   parallel: number;
 }
 
+/** 走不了文本层就返回 fallback 原因，调用方据此回退整页 OCR —— 不产生半成品 */
+export type TextLayerOutcome = { result: PageResult } | { fallback: string };
+
 /**
- * 返回 null 表示这页不该走文本层（质量门不过、或局部 OCR 用不了），
- * 调用方据此回退到整页 OCR —— 不产生半成品。
+ * 模型返回的是不是一段像样的 LaTeX。
+ *
+ * 不做这件事的后果：模型可能只回一段普通文字（「E = mc²」），我们会把它包进 `$$` 塞进正文，
+ * 导出的 Word 里就多出一条假公式。宁可不替换、保留文本层原文。
  */
-export async function runTextLayerPage(input: TextLayerInput): Promise<PageResult | null> {
+export function looksLikeLatex(text: string): boolean {
+  const body = text.trim().replace(/^\$\$?|\$\$?$/g, '').trim();
+  if (body.length < 2 || body.length > 400) return false;
+  if (!/[\\^_]/.test(body)) return false;
+  let depth = 0;
+  for (const ch of body) {
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export async function runTextLayerPage(input: TextLayerInput): Promise<TextLayerOutcome> {
   const gate = checkTextLayer(input.pageText);
-  if (!gate.usable) return null;
+  if (!gate.usable) return { fallback: gate.reasons.join('；') };
 
   const patches: PatchInput[] = [];
   const warnings: string[] = [];
@@ -58,14 +76,19 @@ export async function runTextLayerPage(input: TextLayerInput): Promise<PageResul
   }
 
   for (const [kind, crops] of byKind) {
-    const res = await input.identify({
-      targets: crops.map((c, i) => ({ label: `${input.label} ${kind}#${i}`, imageUri: c.dataUrl })),
-      task: kind,
-      preset: input.preset,
-      parallel: input.parallel,
-    });
-    // 模型不可用（没下载权重、sidecar 起不来）：整页回退 OCR，让上层走同一条提示路径
-    if (!res.ok) return null;
+    let res: CropResponse;
+    try {
+      res = await input.identify({
+        targets: crops.map((c, i) => ({ label: `${input.label} ${kind}#${i}`, imageUri: c.dataUrl })),
+        task: kind,
+        preset: input.preset,
+        parallel: input.parallel,
+      });
+    } catch (e) {
+      // 模型不可用（没下载权重、sidecar 起不来、IPC 抛错）：整页回退 OCR
+      return { fallback: `局部识别失败：${(e as Error).message}` };
+    }
+    if (!res.ok) return { fallback: res.error ?? '局部识别失败' };
 
     const byLabel = new Map((res.results ?? []).map((r) => [r.file, r]));
     crops.forEach((crop, i) => {
@@ -79,6 +102,11 @@ export async function runTextLayerPage(input: TextLayerInput): Promise<PageResul
         patches.push({ kind, rect: crop.rect, replacement: '', ok: false });
         return;
       }
+      if (kind === 'formula' && !looksLikeLatex(r.markdown)) {
+        warnings.push('有一处公式的局部识别结果不像 LaTeX，已保留文本层原文');
+        patches.push({ kind, rect: crop.rect, replacement: '', ok: false });
+        return;
+      }
       wallMs += r.timings.wallMs;
       promptTokens += r.timings.promptTokens ?? 0;
       predictedTokens += r.timings.predictedTokens ?? 0;
@@ -88,27 +116,31 @@ export async function runTextLayerPage(input: TextLayerInput): Promise<PageResul
   }
 
   const assembled = assemblePage(input.pageText, patches);
-  if (!assembled.markdown.trim()) return null;
+  // 与 OCR 路径同一套规范化（去代码围栏、OTSL→HTML 之类），否则两条路的产出不等价
+  const normalized = normalizeMarkdown(assembled.markdown);
+  if (!normalized.markdown.trim()) return { fallback: '文本层组装结果为空' };
 
   return {
-    file: input.label,
-    task: 'document',
-    markdown: assembled.markdown,
-    summary: summarizeMarkdown(assembled.markdown),
-    timings: {
-      wallMs,
-      promptTokens: tokenCalls ? promptTokens : null,
-      cachedTokens: null,
-      predictedTokens: tokenCalls ? predictedTokens : null,
-      prefillTps: null,
-      decodeTps: null,
+    result: {
+      file: input.label,
+      task: 'document',
+      markdown: normalized.markdown,
+      summary: summarizeMarkdown(normalized.markdown),
+      timings: {
+        wallMs,
+        promptTokens: tokenCalls ? promptTokens : null,
+        cachedTokens: null,
+        predictedTokens: tokenCalls ? predictedTokens : null,
+        prefillTps: null,
+        decodeTps: null,
+      },
+      attempts: [],
+      finishReason: 'stop',
+      degenerated: false,
+      warnings: [...assembled.warnings, ...normalized.warnings, ...warnings],
+      raw: normalized.markdown,
+      source: 'textlayer',
+      patchSummary: assembled.applied,
     },
-    attempts: [],
-    finishReason: 'stop',
-    degenerated: false,
-    warnings: [...assembled.warnings, ...warnings],
-    raw: assembled.markdown,
-    source: 'textlayer',
-    patchSummary: assembled.applied,
   };
 }

@@ -1,12 +1,14 @@
 /**
- * textlayer 单测：不联网、不碰 pdfjs，全部用纯数据。
+ * textlayer 单测：不联网、不碰真实 pdfjs，全部用纯数据与假页面对象。
  *   node packages/textlayer/test/run.ts
  */
 import { groupLines, orderLines, dropMarginalLines, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
 import { checkTextLayer, isBadLine } from '../src/gate.ts';
-import { detectTables, detectFormulas, detectRegions, looksLikeFormula } from '../src/regions.ts';
+import { detectTables, detectFormulas, detectRegions, looksLikeFormula, linesInRect, dedupeRegions } from '../src/regions.ts';
 import { assemblePage, paragraphText } from '../src/fill.ts';
-import type { PageText, Rule, TextLine } from '../src/types.ts';
+import { extractPageText } from '../src/extract.ts';
+import { looksLikeLatex, runTextLayerPage, type PageText as _PageText } from '../../../apps/renderer/src/textlayer-run.ts';
+import type { PageText, Region, Rule, TextLine } from '../src/types.ts';
 
 let pass = 0;
 let fail = 0;
@@ -46,8 +48,8 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
 // ---------------------------------------------------------------- 行聚合
 {
   const lines = groupLines([
-    item('线性注意力', 100, 700),
-    item('机制', 160, 700),
+    item('线性注意力', 100, 700, 10, 50),
+    item('机制', 152, 700, 10, 20),
     item('decoupled', 100, 685),
     item('gating', 172, 685),
   ]);
@@ -60,6 +62,12 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
 {
   const lines = groupLines([item('inter-', 100, 700, 10, 30), item('national', 130, 700, 10, 45)]);
   eq('行内软连字符接回', lines[0].text, 'international');
+}
+
+{
+  // 用空白对齐的“表格”：间隙明显，必须把空格留着，否则对齐信息全丢
+  const lines = groupLines([item('模型', 100, 700, 10, 20), item('分数', 200, 700, 10, 20), item('差值', 300, 700, 10, 20)]);
+  check('CJK 之间有明显间隙时保留空格', lines[0].text.split(' ').length === 3, lines[0].text);
 }
 
 // ---------------------------------------------------------------- 阅读顺序
@@ -78,27 +86,58 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   const ordered = orderLines(twoCol, 595);
   eq('双栏重排：先左栏自上而下', ordered.slice(0, 3).map((l) => l.text).join(','), '左一,左二,左三');
   eq('双栏重排：再右栏', ordered.slice(3).map((l) => l.text).join(','), '右一,右二,右三');
+
+  // 正文 + 右侧旁注（纵向只在上面重叠）：不是双栏，不能重排
+  const withNotes = [
+    line('正文一', 80, 700, 10, 200),
+    line('图一', 330, 700, 10, 60),
+    line('正文二', 80, 660, 10, 200),
+    line('图二', 330, 690, 10, 60),
+    line('正文三', 80, 620, 10, 200),
+    line('图三', 330, 680, 10, 60),
+  ];
+  const same = orderLines(withNotes, 595);
+  eq('正文 + 旁注不重排', same.map((l) => l.text).join(','), withNotes.map((l) => l.text).join(','));
 }
 
 // ---------------------------------------------------------------- 页眉页脚
 {
-  const lines = [line('7', 300, 20, 9, 5), line('正文', 100, 400, 10, 40), line('页眉书名', 100, 820, 9, 80)];
-  const kept = dropMarginalLines(lines, 842);
-  eq('页码被丢掉', kept.length, 2);
-  check('页眉书名保留（不是纯页码）', kept.some((l) => l.text === '页眉书名'));
+  const lines = [
+    line('7', 300, 20, 9, 5),
+    line('- 7 -', 300, 15, 9, 20),
+    line('2024', 100, 820, 9, 20),
+    line('正文', 100, 400, 10, 40),
+    line('页眉书名', 100, 820, 9, 80),
+  ];
+  const kept = dropMarginalLines(lines, 842).map((l) => l.text);
+  check('页码被丢掉', !kept.includes('7'));
+  check('带装饰的页码被丢掉', !kept.includes('- 7 -'));
+  check('四位数年份保留（不是页码）', kept.includes('2024'), kept);
+  check('页眉书名保留', kept.includes('页眉书名'));
 }
 
 // ---------------------------------------------------------------- 切段
 {
   const lines = [
-    line('第一段的第一行。', 100, 700),
-    line('第一段结束在这里。', 100, 685),
-    line('第二段从这一行开始', 100, 670),
-    line('然后行距变大', 100, 600),
+    line('第一行写满整行所以它以句号结尾。', 100, 700, 10, 200),
+    line('第二行也是满行宽，段落还没结束。', 100, 686, 10, 200),
+    line('第三行只有半行。', 100, 672, 10, 100),
+    line('第四行另起一段，行距更大。', 100, 640, 10, 200),
   ];
   const blocks = segmentParagraphs(lines);
-  check('句末标点处切段', blocks.length >= 2, blocks.map((b) => b.lines.length));
-  eq('第一段只有第一行（它以句号结尾）', blocks[0].lines.join(','), '0');
+  eq('满行宽以句号结尾不切段', blocks[0].lines.join(','), '0,1,2');
+  eq('行距变大处切段', blocks[1].lines.join(','), '3');
+  eq('总共两段', blocks.length, 2);
+}
+
+{
+  const lines = [line('短行以句号结尾。', 100, 700, 10, 80), line('第二段正文从这里开始', 100, 686, 10, 200)];
+  eq('短行以句号结尾则切段', segmentParagraphs(lines).length, 2);
+}
+
+{
+  const lines = [line('第一行正文', 100, 700, 10, 200), line('缩进的新段落', 140, 686, 10, 160)];
+  eq('首行缩进切段', segmentParagraphs(lines).length, 2);
 }
 
 // ---------------------------------------------------------------- 质量门
@@ -119,6 +158,16 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('乱码页不可用', g.usable, false);
   check('给出原因', g.reasons.length > 0, g.reasons);
 
+  // 一页 5 行只坏 1 行：占比 20% 不该放行，替换字符是硬证据
+  const oneBad = pageOf([
+    line('\ufffd您好', 100, 700, 10, 300),
+    line('第二行正文内容够长，用来越过字符数下限。', 100, 685, 10, 300),
+    line('第三行正文内容也够长，继续补足字数。', 100, 670, 10, 300),
+    line('第四行正文。', 100, 655, 10, 300),
+    line('第五行正文。', 100, 640, 10, 300),
+  ]);
+  eq('单行替换字符即判不可用', checkTextLayer(oneBad).usable, false);
+
   eq('无文本层不可用', checkTextLayer(pageOf([])).usable, false);
 }
 
@@ -136,7 +185,6 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('行数 2', tables[0].rows, 2);
   eq('闭合率 1', tables[0].closure, 1);
 
-  // 页面外框只有 2×2 条线，不该判成表格
   const frame: Rule[] = [
     { x1: 50, y1: 50, x2: 545, y2: 50 },
     { x1: 50, y1: 800, x2: 545, y2: 800 },
@@ -145,7 +193,6 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   ];
   eq('页面外框不判为表格', detectTables(pageOf([line('正文', 100, 400)], frame)).length, 0);
 
-  // 无框线：一行行文本不该判成表格
   const textOnly = pageOf([line('项目 数量 单价', 100, 700, 10, 200), line('硬件 2 3', 100, 685, 10, 120)]);
   eq('无框线不误判', detectTables(textOnly).length, 0);
 }
@@ -155,6 +202,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('数学字体判为公式', looksLikeFormula({ ...line('E = mc', 100, 700, 10, 60), fontKey: 'ABCDEF+CambriaMath' }));
   check('多符号判为公式', looksLikeFormula(line('∑ ∫ x dx', 100, 700)));
   check('普通正文不是公式', !looksLikeFormula(line('这是一段普通的中文正文内容。', 100, 700, 10, 200)));
+  check('带汉字的短行不是公式', !looksLikeFormula(line('价格 ≥ 5 元', 100, 700, 10, 60)));
 
   const formulas = detectFormulas(
     pageOf([line('E = mc²', 100, 700, 10, 60), line('∫₀^∞ e^{-x²} dx = √π/2', 100, 688, 10, 180), line('正文', 100, 650, 10, 30)])
@@ -162,6 +210,25 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('相邻公式行合成 1 个区域', formulas.length, 1);
   const r = formulas[0];
   check('区域上下沿覆盖两行的 baseline', r.y <= 688 && r.y + r.height >= 700, r);
+}
+
+// ---------------------------------------------------------------- 行归属
+{
+  const long = line('这一行从正文区一直延伸到表格里，大部分在表格外', 80, 690, 10, 480);
+  const rect = { x: 300, y: 660, width: 245, height: 60 };
+  eq('只有小部分落在框内的长行不算表格内容', linesInRect([long], rect).length, 0);
+
+  const inside = line('表格里的单元格文字', 320, 690, 10, 120);
+  eq('大部分落在框内的行算表格内容', linesInRect([inside], rect).length, 1);
+}
+
+// ---------------------------------------------------------------- 区域去重
+{
+  const table: Region = { kind: 'table', rect: { x: 100, y: 660, width: 300, height: 40 }, lineIndexes: [0, 1] };
+  const formula: Region = { kind: 'formula', rect: { x: 120, y: 665, width: 200, height: 30 }, lineIndexes: [0] };
+  const kept = dedupeRegions([formula, table]);
+  eq('重叠时保留表格', kept.length, 1);
+  eq('留下的是表格', kept[0].kind, 'table');
 }
 
 // ---------------------------------------------------------------- 拼装与替换
@@ -184,9 +251,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('替换计数', ok.applied.tables, 1);
   check('替换块与正文之间有空行', /\n\n<table>/.test(ok.markdown) || ok.markdown.startsWith('<table>'));
 
-  const failed = assemblePage(page, [
-    { kind: 'table', rect: tableRect, replacement: '', ok: false },
-  ]);
+  const failed = assemblePage(page, [{ kind: 'table', rect: tableRect, replacement: '', ok: false }]);
   check('失败时保留原文', failed.markdown.includes('项目 数量'), failed.markdown);
   eq('失败计数', failed.applied.failed, 1);
   check('失败给 warning', failed.warnings.length > 0);
@@ -205,10 +270,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   for (const y of ys) rules.push({ x1: 100, y1: y, x2: 300, y2: y });
   for (const x of xs) rules.push({ x1: x, y1: 660, x2: x, y2: 700 });
 
-  const page = pageOf(
-    [line('表头', 110, 690, 10, 40), line('数据', 110, 670, 10, 40), line('正文', 100, 600, 10, 40)],
-    rules
-  );
+  const page = pageOf([line('表头', 110, 690, 10, 40), line('数据', 110, 670, 10, 40), line('正文', 100, 600, 10, 40)], rules);
   const regions = detectRegions(page);
   eq('区域数 1（表格）', regions.length, 1);
   eq('表格覆盖 2 行', regions[0].lineIndexes.length, 2);
@@ -219,6 +281,138 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
 {
   const lines = [line('第一行结尾没有标点', 100, 700, 10, 180), line('第二行接着写。', 100, 688, 10, 120)];
   eq('段内两行拼成一句', paragraphText(lines, [0, 1]), '第一行结尾没有标点第二行接着写。');
+}
+
+// ---------------------------------------------------------------- 抽取（假 pdfjs 页面）
+{
+  const OPS = {
+    constructPath: 91,
+    moveTo: 13,
+    lineTo: 14,
+    curveTo: 15,
+    curveTo2: 16,
+    curveTo3: 17,
+    rectangle: 19,
+    closePath: 18,
+    strokedOps: [20, 21, 24, 25],
+    fillOps: [22, 23],
+  };
+  const textItems = [
+    { str: '标题', transform: [22, 0, 0, 22, 72, 760], width: 44, fontName: 'g_d0_f1' },
+    { str: '正文第一行', transform: [10, 0, 0, 10, 72, 700], width: 50, fontName: 'g_d0_f2' },
+    { str: '续写片段', transform: [10, 0, 0, 10, 122, 700], width: 40, fontName: 'g_d0_f2' },
+  ];
+  // 描边的矩形 → 框线；填充的矩形 → 底色，必须被丢掉
+  const STROKE = 20;
+  const FILL = 22;
+  const fnArray = [OPS.constructPath, STROKE, OPS.constructPath, FILL];
+  const argsArray = [
+    [[OPS.rectangle], [0, 0, 0, 0], [100, 660, 300, 700]],
+    null,
+    [[OPS.rectangle], [0, 0, 0, 0], [120, 670, 200, 690]],
+    null,
+  ];
+  const fakePage = {
+    getViewport: () => ({ width: 595, height: 842 }),
+    getTextContent: async () => ({ items: textItems }),
+    getOperatorList: async () => ({ fnArray, argsArray }),
+  };
+  const page = await extractPageText(fakePage, { ops: OPS });
+  eq('抽取行数', page.lines.length, 2);
+  eq('标题字号', Math.round(page.lines[0].size), 22);
+  eq('同一 baseline 的两个片段合并', page.lines[1].text, '正文第一行续写片段');
+  eq('只有描边的矩形算框线（4 条）', page.rules.length, 4);
+  check('页面尺寸来自 viewport', page.pageWidth === 595 && page.pageHeight === 842);
+}
+
+// ---------------------------------------------------------------- LaTeX 形状门
+{
+  check('正常 LaTeX 通过', looksLikeLatex('E = mc^{2}'));
+  check('带反斜杠命令通过', looksLikeLatex('\\sum_{i=1}^{n} x_i'));
+  check('普通文字被拒', !looksLikeLatex('E = mc²'));
+  check('花括号不配平被拒', !looksLikeLatex('\\frac{a}{b'));
+  check('空串被拒', !looksLikeLatex('   '));
+  check('过长被拒', !looksLikeLatex('\\sum ' + 'x'.repeat(500)));
+}
+
+// ---------------------------------------------------------------- 编排与回退
+{
+  const page = pageOf([
+    line('第一段正文，讲一件事。', 100, 720, 10, 200),
+    line('第二段正文，又讲一件事。', 100, 700, 10, 200),
+    line('第三段正文，再讲一件事。', 100, 680, 10, 200),
+  ]);
+  const crop = { kind: 'table' as const, rect: { x: 90, y: 690, width: 200, height: 20 }, dataUrl: 'stub' };
+
+  const throwing = await runTextLayerPage({
+    label: 'p1',
+    pageText: page,
+    crops: [crop],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => {
+      throw new Error('IPC 断了');
+    },
+  });
+  check('identify 抛错时回退整页 OCR', 'fallback' in throwing && throwing.fallback.includes('IPC 断了'), throwing);
+
+  const notOk = await runTextLayerPage({
+    label: 'p1',
+    pageText: page,
+    crops: [crop],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: false, error: '运行时缺失' }),
+  });
+  check('identify 返回失败时回退', 'fallback' in notOk && notOk.fallback.includes('运行时缺失'), notOk);
+
+  const badGate = await runTextLayerPage({
+    label: 'p1',
+    pageText: pageOf([line('\ufffd', 100, 700)]),
+    crops: [],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: true, results: [] }),
+  });
+  check('质量门不过时回退', 'fallback' in badGate, badGate);
+
+  const wrapped = (file: string, markdown: string) => ({
+    file,
+    task: 'document',
+    markdown,
+    summary: { chars: markdown.length, lines: 1, nonEmpty: 1, headings: 0, latexBlocks: 0, inlineLatex: 0, tables: 0 },
+    timings: { wallMs: 10, promptTokens: 100, cachedTokens: null, predictedTokens: 10, prefillTps: 1000, decodeTps: 100 },
+    attempts: [],
+    finishReason: 'stop',
+    degenerated: false,
+    warnings: [],
+    raw: markdown,
+  });
+
+  const happy = await runTextLayerPage({
+    label: 'p1',
+    pageText: page,
+    crops: [crop],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: true, results: [wrapped('p1 table#0', '<table><tr><td>a</td></tr></table>')] }),
+  });
+  check('成功时返回结果并标记来源', 'result' in happy && happy.result.source === 'textlayer', happy);
+
+  const notLatex = await runTextLayerPage({
+    label: 'p1',
+    pageText: pageOf([
+      line('E = mc²', 100, 700, 10, 60),
+      line('这一页有足够多的正文，否则会被质量门当成空页拦下来。', 100, 680, 10, 300),
+      line('第二行正文同样要够长，才轮得到公式替换那段逻辑。', 100, 660, 10, 300),
+    ]),
+    crops: [{ kind: 'formula' as const, rect: { x: 96, y: 694, width: 80, height: 20 }, dataUrl: 'stub' }],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: true, results: [wrapped('p1 formula#0', 'E = mc²')] }),
+  });
+  check('公式结果不像 LaTeX 时不替换', 'result' in notLatex && notLatex.result.markdown.includes('E = mc²'), 'result' in notLatex ? notLatex.result.markdown : notLatex);
+  check('并且给出 warning', 'result' in notLatex && notLatex.result.warnings.some((w) => w.includes('不像 LaTeX')));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

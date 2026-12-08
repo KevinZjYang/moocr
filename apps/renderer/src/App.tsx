@@ -364,10 +364,12 @@ export default function App(): JSX.Element {
       try {
         /** 文本层页在本地出正文，只有表格/公式区域送模型；其余（含扫描件）走整页 OCR */
         const localResults = new Map<string, PageResult>();
+        /** 文本层用不了的页：回退 OCR，并把原因挂到该页结果的 warnings 上 */
+        const fallbackReasons = new Map<string, string>();
         if (task === 'document') {
           for (const t of targets) {
             if (!t.textLayer || t.forceOcr || !t.crops) continue;
-            const r = await runTextLayerPage({
+            const outcome = await runTextLayerPage({
               label: t.label,
               pageText: t.textLayer,
               crops: t.crops,
@@ -375,7 +377,8 @@ export default function App(): JSX.Element {
               parallel,
               identify: (req) => api.identify(req) as Promise<{ ok: boolean; results?: PageResult[]; error?: string }>,
             });
-            if (r) localResults.set(t.key, r as PageResult);
+            if ('result' in outcome) localResults.set(t.key, outcome.result as PageResult);
+            else fallbackReasons.set(t.key, outcome.fallback);
           }
         }
 
@@ -421,16 +424,19 @@ export default function App(): JSX.Element {
           prev.map((i) => {
             if (!ocrKeys.has(i.key)) return i;
             const r = byLabel.get(labelByKey.get(i.key) ?? '');
-            return r
-              ? { ...i, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined }
-              : i;
+            if (!r) return i;
+            const reason = fallbackReasons.get(i.key);
+            const withReason: PageResult = reason ? { ...r, warnings: [...r.warnings, `本页回退整页 OCR：${reason}`] } : r;
+            return { ...i, result: withReason, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };
           })
         );
       } catch (err) {
         const msg = (err as Error).message;
         setNotice(msg);
         setItems((prev) =>
-          prev.map((i) => (targetKeys.has(i.key) ? { ...i, status: 'error', error: msg } : i))
+          prev.map((i) =>
+            targetKeys.has(i.key) && i.status === 'running' ? { ...i, status: 'error', error: msg } : i
+          )
         );
       } finally {
         // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
@@ -752,11 +758,14 @@ export default function App(): JSX.Element {
                 <span className="acts">
                   {it.textLayer && (
                     <button
-                      title={it.forceOcr ? '这一页当前强制走 OCR，点击改回优先用文本层' : '这一页当前优先用文本层，点击强制走 OCR'}
+                      title={it.forceOcr ? '这一页当前强制走 OCR，点击改回优先用文本层并重跑' : '这一页当前优先用文本层，点击强制走 OCR 并重跑'}
                       className={it.forceOcr ? 'on' : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setItem(it.key, { forceOcr: !it.forceOcr });
+                        const next = { ...it, forceOcr: !it.forceOcr };
+                        setItem(it.key, { forceOcr: next.forceOcr });
+                        // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
+                        void run([next]);
                       }}
                     >
                       {it.forceOcr ? '模' : '文'}

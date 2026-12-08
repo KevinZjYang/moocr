@@ -88,7 +88,10 @@ for (let n = 1; n <= doc.numPages; n++) {
   const regions = gate.usable ? detectRegions(pageText) : [];
   const crops = regions.map((r, i) => ({ kind: r.kind, rect: r.rect, dataUrl: `stub:${n}:${i}` }));
 
-  const result = gate.usable ? await runTextLayerPage({ label: `p${n}`, pageText, crops, identify, preset: 'standard', parallel: 1 }) : null;
+  const outcome = gate.usable
+    ? await runTextLayerPage({ label: `p${n}`, pageText, crops, identify, preset: 'standard', parallel: 1 })
+    : { fallback: gate.reasons.join('、') };
+  const result = 'result' in outcome ? outcome.result : null;
   const ms = Date.now() - t0;
   textLayerTotal += ms;
 

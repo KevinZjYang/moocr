@@ -52,8 +52,12 @@ export function checkTextLayer(page: PageText, opts: GateOptions = {}): GateResu
   const chars = page.lines.reduce((n, l) => n + [...l.text.replace(/\s/g, '')].length, 0);
   const bad = page.lines.filter((l) => isBadLine(l.text)).length;
   const badLineRatio = lines ? bad / lines : 1;
+  // 替换字符与裸 CID 是「字体缺 ToUnicode」的铁证：出现一次就整页不可信，
+  // 不跟乱码行占比混在一起算（一页 5 行里坏 1 行也会被 20% 阈值放行）。
+  const hardDamage = page.lines.filter((l) => l.text.includes('\ufffd') || CID_MARK.test(l.text)).length;
 
   if (!page.hasTextLayer || lines === 0) reasons.push('没有文本层');
+  if (hardDamage > 0) reasons.push(`有 ${hardDamage} 行出现替换字符或裸 CID 标记`);
   if (chars < cfg.minChars) reasons.push(`有效字符只有 ${chars}`);
   if (lines < cfg.minLines) reasons.push(`只有 ${lines} 行文本`);
   if (badLineRatio > cfg.maxBadLineRatio) {
