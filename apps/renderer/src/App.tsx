@@ -424,7 +424,10 @@ export default function App(): JSX.Element {
           prev.map((i) => {
             if (!ocrKeys.has(i.key)) return i;
             const r = byLabel.get(labelByKey.get(i.key) ?? '');
-            if (!r) return i;
+            if (!r) {
+              // 没有结果的页不能留在 running：run() 会过滤掉 running，用户再也重试不了
+              return { ...i, status: 'error' as const, error: '这一页没有返回结果，可以重试' };
+            }
             const reason = fallbackReasons.get(i.key);
             const withReason: PageResult = reason ? { ...r, warnings: [...r.warnings, `本页回退整页 OCR：${reason}`] } : r;
             return { ...i, result: withReason, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };

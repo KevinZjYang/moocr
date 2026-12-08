@@ -90,14 +90,32 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   // 正文 + 右侧旁注（纵向只在上面重叠）：不是双栏，不能重排
   const withNotes = [
     line('正文一', 80, 700, 10, 200),
-    line('图一', 330, 700, 10, 60),
-    line('正文二', 80, 660, 10, 200),
-    line('图二', 330, 690, 10, 60),
-    line('正文三', 80, 620, 10, 200),
-    line('图三', 330, 680, 10, 60),
+    line('图一', 330, 700, 10, 50),
+    line('正文二', 80, 680, 10, 200),
+    line('图二', 330, 680, 10, 50),
+    line('正文三', 80, 660, 10, 200),
+    line('正文四', 80, 640, 10, 200),
+    line('图三', 330, 640, 10, 50),
+    line('正文五', 80, 620, 10, 200),
   ];
   const same = orderLines(withNotes, 595);
   eq('正文 + 旁注不重排', same.map((l) => l.text).join(','), withNotes.map((l) => l.text).join(','));
+}
+
+{
+  // 结尾页常见：左栏排满、右栏只剩几行。两栏的行都填满各自栏宽，应当重排
+  const shortTail = [
+    line('左一', 80, 700, 10, 200),
+    line('右一', 330, 700, 10, 200),
+    line('左二', 80, 680, 10, 200),
+    line('左三', 80, 660, 10, 200),
+    line('右二', 330, 680, 10, 200),
+    line('左四', 80, 640, 10, 200),
+    line('左五', 80, 620, 10, 200),
+  ];
+  const ordered = orderLines(shortTail, 595);
+  eq('短尾双栏仍然重排：左栏先行', ordered.slice(0, 5).map((l) => l.text).join(','), '左一,左二,左三,左四,左五');
+  eq('短尾双栏：右栏跟在后面', ordered.slice(5).map((l) => l.text).join(','), '右一,右二');
 }
 
 // ---------------------------------------------------------------- 页眉页脚
@@ -138,6 +156,22 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
 {
   const lines = [line('第一行正文', 100, 700, 10, 200), line('缩进的新段落', 140, 686, 10, 160)];
   eq('首行缩进切段', segmentParagraphs(lines).length, 2);
+}
+
+{
+  // 页面上有一条通栏标题（比正文行宽得多）：不能因此把正文每一行都当成段落结束
+  const withBanner = [
+    line('这是一个跨栏的大标题', 60, 760, 20, 480),
+    line('正文第一行写满整行所以以句号结尾。', 100, 700, 10, 200),
+    line('正文第二行同样是满行宽，段落没结束。', 100, 686, 10, 200),
+    line('正文第三行也满行宽，继续说下去。', 100, 672, 10, 200),
+    line('正文第四行只有半行。', 100, 658, 10, 100),
+    line('另起一段的正文从这里开始。', 100, 630, 10, 200),
+  ];
+  const blocks = segmentParagraphs(withBanner);
+  eq('跨栏标题自成一段（行距大）', blocks[0].lines.join(','), '0');
+  eq('跨栏标题不影响正文切段：满行宽的正文行都留在同一段', blocks[1].lines.join(','), '1,2,3,4');
+  eq('半行收尾算段落结束，下一行另起一段', blocks[2].lines.join(','), '5');
 }
 
 // ---------------------------------------------------------------- 质量门
@@ -255,6 +289,21 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('失败时保留原文', failed.markdown.includes('项目 数量'), failed.markdown);
   eq('失败计数', failed.applied.failed, 1);
   check('失败给 warning', failed.warnings.length > 0);
+
+  // 框内行宽度不一（模拟单元格文字长短不同）：都必须被认领，不能有漏网的行重复输出
+  const mixed = pageOf([
+    line('表前的正文。', 100, 740, 10, 120),
+    line('单元格一比较长的一行文字', 120, 700, 10, 150),
+    line('短', 120, 688, 10, 30),
+    line('中等长度的单元格文字', 120, 676, 10, 100),
+    line('表后的正文。', 100, 640, 10, 120),
+  ]);
+  const dup = assemblePage(mixed, [
+    { kind: 'table', rect: { x: 110, y: 670, width: 200, height: 40 }, replacement: '<table><tr><td>x</td></tr></table>', ok: true },
+  ]);
+  eq('框内三行全部被认领', dup.applied.tables, 1);
+  check('替换后不再出现表格内的原始文字', !dup.markdown.includes('单元格一') && !dup.markdown.includes('中等长度'), dup.markdown);
+  check('表格前后的正文都保留', dup.markdown.includes('表前的正文') && dup.markdown.includes('表后的正文'), dup.markdown);
 
   const formula = assemblePage(pageOf([line('E = mc²', 100, 700, 10, 60)]), [
     { kind: 'formula', rect: { x: 96, y: 694, width: 76, height: 20 }, replacement: 'E = mc^{2}', ok: true },

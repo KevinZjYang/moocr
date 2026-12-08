@@ -175,11 +175,12 @@ function bounds(lines: TextLine[], idx: number[]): Rect {
 /**
  * 落在矩形内的行下标。
  *
- * 用「行的横向重叠比例」判定，而不是只看中心点：中心点落在框内就把整行删掉，
- * 会把从表格左侧一直延伸到表格里的长行整行吃掉（正文丢字）。
- * 反过来，只要行的大部分在框外，就认为它不是表格内容，保留原文。
+ * 判据两条，缺一不可：
+ *   1. 行中心在框内 —— 保证「框内的行都被认领」，否则没认领的行既被 HTML 替换不掉、
+ *      又会作为正文再输出一遍（重复内容）；
+ *   2. 行宽不超过框宽的 1.2 倍 —— 比表格宽得多的行是跨栏正文，换掉它会把正文吃掉。
  */
-export function linesInRect(lines: TextLine[], rect: Rect, minOverlap = 0.6): number[] {
+export function linesInRect(lines: TextLine[], rect: Rect, maxWidthRatio = 1.2): number[] {
   const out: number[] = [];
   const x1 = rect.x;
   const x2 = rect.x + rect.width;
@@ -187,12 +188,11 @@ export function linesInRect(lines: TextLine[], rect: Rect, minOverlap = 0.6): nu
   const y2 = rect.y + rect.height;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
+    const cx = l.x + l.width / 2;
     const cy = l.y + l.size / 2;
-    if (cy < y1 || cy > y2) continue;
-    const overlap = Math.min(l.x + l.width, x2) - Math.max(l.x, x1);
-    if (overlap <= 0) continue;
-    const ratio = overlap / Math.max(1, l.width);
-    if (ratio >= minOverlap) out.push(i);
+    if (cx < x1 || cx > x2 || cy < y1 || cy > y2) continue;
+    if (l.width > rect.width * maxWidthRatio) continue;
+    out.push(i);
   }
   return out;
 }

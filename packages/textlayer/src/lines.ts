@@ -128,7 +128,21 @@ export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
   const mid = (gapStart + gapEnd) / 2;
   const left = lines.filter((l) => l.x + l.width / 2 < mid);
   const right = lines.filter((l) => l.x + l.width / 2 >= mid);
-  if (left.length < 3 || right.length < 3) return lines;
+  if (left.length < 2 || right.length < 2) return lines;
+
+  // 关键判据：**每一侧的行要基本填满自己那一栏**，且**两侧栏宽要相近**。
+  // 真双栏是两端对齐的，行宽接近栏宽、两栏宽度也差不多；
+  // 「正文 + 右侧旁注/图注」的旁注是窄行，一栏宽 200 一栏宽 50，比值就露出来了。
+  // 用这两条替代「纵向高度接近」：既能排除全长旁注，又不漏结尾页那种右栏只剩几行的双栏。
+  const widest = (list: TextLine[]) => Math.max(...list.map((l) => l.width));
+  const fillsColumn = (list: TextLine[]) => {
+    const w = widest(list);
+    return w > 0 && median(list.map((l) => l.width)) >= w * 0.6;
+  };
+  if (!fillsColumn(left) || !fillsColumn(right)) return lines;
+  const wl = widest(left);
+  const wr = widest(right);
+  if (Math.min(wl, wr) / Math.max(wl, wr) < 0.5) return lines;
 
   const ys = (list: TextLine[]) => ({
     top: Math.max(...list.map((l) => l.y)),
@@ -136,14 +150,8 @@ export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
   });
   const l = ys(left);
   const r = ys(right);
-  const lext = l.top - l.bottom;
-  const rext = r.top - r.bottom;
   const overlap = Math.min(l.top, r.top) - Math.max(l.bottom, r.bottom);
-  const shorter = Math.min(lext, rext) || 1;
-  // 纵向要真重叠，而且两栏高度要接近：否则是「正文 + 右侧旁注/图注」，
-  // 重排会把旁注整体搬到正文之后（读起来就错位了）。
-  if (overlap < shorter * 0.5) return lines;
-  if (shorter / (Math.max(lext, rext) || 1) < 0.4) return lines;
+  if (overlap <= 0) return lines;
 
   const byY = (a: TextLine, b: TextLine) => b.y - a.y;
   return [...left.sort(byY), ...right.sort(byY)];
@@ -189,7 +197,9 @@ export interface ParagraphBlock {
  */
 export function segmentParagraphs(lines: TextLine[]): ParagraphBlock[] {
   if (!lines.length) return [];
-  const bodyWidth = Math.max(...lines.map((l) => l.width));
+  // 正文宽度取「行宽中位数」，不能取最大值：页面上只要有一条跨栏标题或通栏图注，
+  // 最大值就会变成那条线，于是所有正文行都不算「满行宽」，切段立刻退回一句话一段。
+  const bodyWidth = median(lines.map((l) => l.width));
   const blocks: ParagraphBlock[] = [];
   let cur: number[] = [0];
 
@@ -210,4 +220,11 @@ export function segmentParagraphs(lines: TextLine[]): ParagraphBlock[] {
   }
   blocks.push({ kind: 'paragraph', lines: cur });
   return blocks;
+}
+
+function median(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
