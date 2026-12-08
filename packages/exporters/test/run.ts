@@ -111,6 +111,12 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('html ul', html.includes('<ul><li>a</li><li>b</li></ul>'));
   ok('html page label', html.includes('page-label'));
   ok('html no script', !/<script/i.test(html));
+
+  // 空标题必须回落：传空串会写出一个空标签页
+  const emptyTitle = toHtmlDocument([{ label: 'p', markdown: 'x' }], { title: '' });
+  ok('html 空标题回落成默认标题', emptyTitle.includes('<title>moocr 识别结果</title>'), 'no default title');
+  const keptTitle = toHtmlDocument([{ label: 'p', markdown: 'x' }], { title: 'layout-3p' });
+  ok('html 用了传入的标题', keptTitle.includes('<title>layout-3p</title>'));
 }
 
 // ---- XSS：模型输出里的标签必须被转义 ----

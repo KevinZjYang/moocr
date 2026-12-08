@@ -321,7 +321,6 @@ pre.code code { background: none; padding: 0; }
 figure { margin: 1.2em 0; text-align: center; }
 figure img { max-width: 100%; height: auto; }
 figcaption { margin-top: .5em; font-size: .88em; color: #6b7280; }
-.page-sep { margin: 3em 0 1.5em; border: 0; border-top: 1px dashed #c8ccd2; }
 .page-label { font-size: .8em; color: #8b939f; letter-spacing: .04em; text-transform: uppercase; }
 .page-label.page-break { break-before: page; page-break-before: always; padding-top: 1em; }
 @media (prefers-color-scheme: dark) {
@@ -329,7 +328,6 @@ figcaption { margin-top: .5em; font-size: .88em; color: #6b7280; }
   th, td { border-color: #3a4048; } th { background: #22262c; }
   code, pre.code { background: #22262c; }
   .math-block { background: #1d2126; border-left-color: #3a4048; }
-  .page-sep { border-top-color: #3a4048; }
 }
 `;
 
@@ -345,7 +343,9 @@ export interface HtmlDoc {
 
 /** 导出为独立可打开的 HTML 文件（无外链、无脚本）。 */
 export function toHtml(doc: HtmlDoc): string {
-  const { markdown, title = 'moocr 识别结果', pageMode = 'merge' } = doc;
+  const { markdown, pageMode = 'merge' } = doc;
+  // 调用方传空串时也要回落：`<title></title>` 是空标签页，不是我们想要的默认标题
+  const title = (doc.title ?? '').trim() || 'moocr 识别结果';
   const body = renderBlocks(markdown, pageMode);
 
   return `<!DOCTYPE html>

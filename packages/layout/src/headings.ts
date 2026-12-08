@@ -8,6 +8,7 @@
  * 比少一个标题更破坏文档结构。所有判定都有长度与标点的安全阀。
  */
 import type { PageStructure } from './types.ts';
+import { FIGURE_CAPTION } from './figures.ts';
 import {
   existingHeadingLevel,
   isStructuralBlock,
@@ -38,11 +39,6 @@ const KNOWN_HEADINGS =
 /** 标题候选的最大长度；再长基本是正文 */
 const MAX_HEADING_CHARS = 60;
 
-/**
- * 归一化：只保留字母、数字与汉字。
- * 「1. Introduction」与模型转写出的「1、Introduction」要能对上，所以标点与空白全部丢弃。
- */
-
 /** 全文档正文字号：出现行数最多的字号，并列取小的那个。 */
 export function bodyFontSize(pages: PageStructure[]): number {
   const counts = new Map<number, number>();
@@ -61,11 +57,25 @@ export function bodyFontSize(pages: PageStructure[]): number {
   return best;
 }
 
+/** 段首编号的首段数字，用于判断「连续编号」 */
+function leadingNumber(text: string): number | null {
+  const m = stripHeadingMark(text).match(/^(\d+)(?:[.、)）]|\s)/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * 编号层级。
+ *
+ * 四位数以上当成年份/页码而不是章节号 —— 「2023 年我们做了三件事」是正文，
+ * 不是一级标题。
+ */
 function numberingLevel(text: string): 1 | 2 | 3 | null {
   if (CN_CHAPTER.test(text)) return 1;
   if (CN_SECTION.test(text)) return 2;
   const m = text.match(NUMBERING);
   if (!m) return null;
+  const head = m[1].split('.')[0];
+  if (head.length >= 4) return null;
   const dots = (m[1].match(/\./g) ?? []).length;
   return Math.min(3, dots + 1) as 1 | 2 | 3;
 }
@@ -131,6 +141,8 @@ export function inferHeadings(pages: PageStructure[]): HeadingHint[][] {
     const seen = new Set<string>();
 
     for (const line of candidates) {
+      // 图注不是标题：它常常带粗体或比正文稍大，只靠字号过滤不可靠
+      if (FIGURE_CAPTION.test(line.text.trim())) continue;
       const key = normalizeHeading(line.text);
       if (!key || seen.has(key)) continue;
       seen.add(key);
@@ -145,12 +157,6 @@ export function inferHeadings(pages: PageStructure[]): HeadingHint[][] {
   }
 
   return raw;
-}
-
-/** 段首编号的首段数字，用于判断「连续编号」 */
-function leadingNumber(text: string): number | null {
-  const m = stripHeadingMark(text).match(/^(\d+)(?:[.、)）]|\s)/);
-  return m ? Number(m[1]) : null;
 }
 
 /**
@@ -175,8 +181,10 @@ function markListLike(paragraphs: string[]): Set<number> {
 
 export interface PromoteOptions {
   /**
-   * 没有字号线索时，是否允许按编号/常见标题词兜底。
-   * 扫描件只能靠它；有文字层的页默认也开着，但安全阀更严。
+   * 没有字号线索时是否允许按编号/常见标题词兜底。
+   *
+   * 默认只在「这一页一条字号候选都没有」时启用：有文字层的页已经有字号档可依，
+   * 再跑兜底会把「2023 年我们做了三件事」这类正文误提成标题。扫描件没有字号，才靠它。
    */
   allowPattern?: boolean;
 }
@@ -206,6 +214,8 @@ export function promoteHeadings(
     const key = normalizeHeading(h.text);
     if (key && !byText.has(key)) byText.set(key, h);
   }
+  // 有候选就按候选来；一条都没有（多半是扫描件）才用模式兜底
+  const patternAllowed = allowPattern && byText.size === 0;
 
   const paragraphs = splitParagraphs(markdown);
   const plan: PendingParagraph[] = paragraphs.map((text) => ({ text, level: null }));
@@ -229,7 +239,7 @@ export function promoteHeadings(
     }
 
     // 2) 兜底：编号 / 常见标题词
-    if (!hit && allowPattern && plausibleHeading(firstLine)) {
+    if (!hit && patternAllowed && plausibleHeading(firstLine)) {
       const byNumber = numberingLevel(firstLine);
       if (byNumber && !listLike.has(i)) {
         hit = { level: byNumber };

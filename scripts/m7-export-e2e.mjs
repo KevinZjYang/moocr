@@ -208,13 +208,25 @@ ok('keep 模式插了分页分隔', (mdKeep.match(/\n\n---/g) ?? []).length >= 2
 
 const htmlKeep = toHtmlDocument(pages, { title: 'layout-3p', pageMode: 'keep' });
 fs.writeFileSync(path.join(OUT, 'layout-keep.html'), htmlKeep, 'utf8');
-ok('html keep 模式加分页样式', htmlKeep.includes('page-label page-break'));
+const keepLabelClasses = [...htmlKeep.matchAll(/<div class="(page-label[^"]*)" data-page="/g)].map((m) => m[1]);
+ok('html keep 有页标签', keepLabelClasses.length === 3, keepLabelClasses.join(' | '));
+ok(
+  'html keep 首页标签不带分页（否则前面多一张空白页）',
+  keepLabelClasses[0] === 'page-label',
+  keepLabelClasses.join(' | ')
+);
+ok(
+  'html keep 后续页标签带分页',
+  keepLabelClasses.slice(1).every((c) => c.includes('page-break')),
+  keepLabelClasses.join(' | ')
+);
 
 const docxKeep = await toDocxBuffer(pages, { title: 'layout-3p', pageMode: 'keep' });
 fs.writeFileSync(path.join(OUT, 'layout-keep.docx'), docxKeep);
 const keepXml = readZipEntry(docxKeep, 'word/document.xml') ?? '';
 const breakCount = (keepXml.match(/<w:pageBreakBefore/g) ?? []).length;
-ok('docx keep 模式每页一个分页符', breakCount >= 2, `pageBreakBefore=${breakCount}`);
+// 精确等于「页数 - 1」：写成 >= 2 就放过了「首页也分页 → 多一张空白页」这个回归
+ok('docx keep 模式恰好每页一个分页符', breakCount === 2, `pageBreakBefore=${breakCount}`);
 ok('keep 模式保留两张表', (mdKeep.match(/<table/g) ?? []).length === 2);
 
 // ---------------------------------------------------------------- 扫描件退化

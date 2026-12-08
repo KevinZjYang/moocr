@@ -484,9 +484,9 @@ ipcMain.handle(
     try {
       const pages = (req.pages ?? []).filter((p) => p && typeof p.markdown === 'string');
       if (pages.length === 0) return { ok: false, error: '没有可导出的内容' };
-      const opts = { title: '', pageMode: req.pageMode ?? 'merge' };
-
       const base = (req.defaultName ?? 'moocr').replace(/[\\/:*?"<>|]/g, '_');
+      // title 用文件名：HTML 的 <title> 与 DOCX 的题头都靠它（传空串会盖掉导出器的默认值）
+      const opts = { title: base, pageMode: req.pageMode ?? 'merge' };
       const ext = req.format;
 
       let target = '';
@@ -507,7 +507,6 @@ ipcMain.handle(
         target = res.filePath;
       }
 
-      const title = base;
       if (req.format === 'md') {
         await fs.promises.writeFile(target, toMarkdown(pages, opts), 'utf8');
       } else if (req.format === 'html') {

@@ -281,11 +281,15 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
       case 'page': {
         const breakHere = pageMode === 'keep' && pageSeen > 0;
         pageSeen++;
+        // 页标签本身常常已经带页码（`xx.pdf p2`），别再拼一遍
+        const label = (b.text ?? '').trim();
+        const alreadyNumbered = label ? new RegExp(`p${b.level}\\s*$`, 'i').test(label) : false;
+        const text = !label ? `p${b.level}` : alreadyNumbered ? label : `p${b.level} · ${label}`;
         out.push(
           new Paragraph({
             children: [
               new TextRun({
-                text: b.text ? `p${b.level} · ${b.text}` : `p${b.level}`,
+                text,
                 bold: true,
                 size: 18,
                 color: '6B7280',

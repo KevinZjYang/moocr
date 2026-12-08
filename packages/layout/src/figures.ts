@@ -11,7 +11,7 @@ import type { PageStructure } from './types.ts';
 import { normalizeText, splitParagraphs, joinParagraphs } from './paragraphs.ts';
 
 /** 图注行：Figure / Fig / 图 + 编号 */
-const FIGURE_CAPTION = /^(图|圖|figure|fig(?:ure)?\.?)\s*([0-9]+|[一二三四五六七八九十百]+)\s*[.、:：\-–—]?/i;
+export const FIGURE_CAPTION = /^(图|圖|figure|fig(?:ure)?\.?)\s*([0-9]+|[一二三四五六七八九十百]+)\s*[.、:：\-–—]?/i;
 
 export interface FigureCaption {
   text: string;
@@ -54,6 +54,11 @@ function placeholderMarkdown(caption: string, pageNo?: number): string {
 export interface PlaceFiguresOptions {
   /** 页码（从 1 开始），只用于占位文案 */
   pageNo?: number;
+  /**
+   * 抽不到图时是否留占位。只有「这一页确实来自 PDF」时才该留 ——
+   * 单张图片输入没有原页，说「原页有图」是错的。
+   */
+  allowPlaceholders?: boolean;
 }
 
 /**
@@ -68,6 +73,7 @@ export function placeFigures(
   opts: PlaceFiguresOptions = {}
 ): { markdown: string; placed: number; placeholders: number } {
   const images = structure.images;
+  const allowPlaceholders = opts.allowPlaceholders !== false;
 
   if (images.length === 0 && !structure.hasTextLayer && !/[图圖]|figure|fig\./i.test(markdown)) {
     // 扫描件且文本里连图注都没有：没什么可补的
@@ -109,6 +115,7 @@ export function placeFigures(
 
   // 图注多出来的：原页有图注但没抽出图（扫描件），原位留占位
   for (let i = pairs; i < captionTexts.length; i++) {
+    if (!allowPlaceholders) break;
     const block = placeholderMarkdown(captionTexts[i], opts.pageNo);
     const at = findCaptionParagraph(captionTexts[i]);
     if (at >= 0) {

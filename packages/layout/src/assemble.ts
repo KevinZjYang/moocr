@@ -27,11 +27,21 @@ export interface AssembleOptions {
   pageMode?: PageMode;
 }
 
-/** 行首句末标点：有它说明这段话讲完了，不用和下一页续接 */
-const TERMINAL = /[。．.！!？?…；;：:，,、）”)\]】」』"'”’]$/;
+/**
+ * 行末句末标点：有它说明这段话讲完了，不用和下一页续接。
+ *
+ * 逗号、顿号**不算**终止：中文段落被页边界切开时，上一页常常正断在逗号上
+ * （「本文提出了新方法，」/「该方法效果最好。」），把它们当终止等于让续接对中文永远不生效。
+ */
+const TERMINAL = /[。．.！!？?…；;：:”）)\]】」』"'”’]$/;
 /** 图注行：图注本身常常没有句末标点，不能被误当成"断在半句上" */
 const CAPTION_LIKE = /^(图|圖|figure|fig\.|table|表)\s*\d+/i;
-const CJK = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+/**
+ * 判断一个字符是不是「不需要空格分隔」的东亚字符。
+ *
+ * 必须把全角标点也算进来：中文段落断在「，」上时，续接后不能出现「新方法， 该方法」这种空格。
+ */
+const CJK = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]/;
 const LIST_LIKE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)/;
 const ROW = /<tr[^>]*>[\s\S]*?<\/tr>/gi;
 const CELL = /<(td|th)[^>]*>([\s\S]*?)<\/\1>/gi;
@@ -45,10 +55,16 @@ function firstLine(text: string): string {
   return (text.split('\n')[0] ?? '').trim();
 }
 
+function lastLine(text: string): string {
+  const lines = text.split('\n');
+  return (lines[lines.length - 1] ?? '').trim();
+}
+
 function canMergeParagraphs(prev: string, next: string): boolean {
   if (isStructuralBlock(prev) || isStructuralBlock(next)) return false;
   if (existingHeadingLevel(prev) > 0 || existingHeadingLevel(next) > 0) return false;
-  if (LIST_LIKE.test(next)) return false;
+  // 两侧都不能是列表：上一页以列表收尾时，下一页的正文不是这个列表项的延续
+  if (LIST_LIKE.test(firstLine(next)) || LIST_LIKE.test(lastLine(prev))) return false;
   if (CAPTION_LIKE.test(firstLine(prev))) return false;
   if (TERMINAL.test(prev.trimEnd())) return false;
   return true;
@@ -112,7 +128,11 @@ export function assembleDocument(pages: AssemblePage[], opts: AssembleOptions = 
     const only = pages[0];
     const structure = only.structure ?? emptyStructure();
     const promoted = promoteHeadings(only.markdown, inferHeadings([structure])[0] ?? []).markdown;
-    const placed = placeFigures(promoted, structure, { pageNo: only.pageNo ?? 1 }).markdown;
+    const placed = placeFigures(promoted, structure, {
+      pageNo: only.pageNo ?? 1,
+      // 单张图片输入没有原页，不该冒出「原页有图」的占位
+      allowPlaceholders: !!only.structure,
+    }).markdown;
     return placed.endsWith('\n') ? placed : `${placed}\n`;
   }
 
@@ -120,7 +140,12 @@ export function assembleDocument(pages: AssemblePage[], opts: AssembleOptions = 
   const hints = inferHeadings(structures);
   const pageParagraphs = pages.map((p, i) => {
     const promoted = promoteHeadings(p.markdown, hints[i] ?? []);
-    return splitParagraphs(placeFigures(promoted.markdown, structures[i], { pageNo: p.pageNo ?? i + 1 }).markdown);
+    return splitParagraphs(
+      placeFigures(promoted.markdown, structures[i], {
+        pageNo: p.pageNo ?? i + 1,
+        allowPlaceholders: !!p.structure,
+      }).markdown
+    );
   });
 
   const flat: FlatItem[] = [];

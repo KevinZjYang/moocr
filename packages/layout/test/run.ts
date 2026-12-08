@@ -204,6 +204,21 @@ check(
 const noPattern = promoteHeadings(scanMarkdown, [], { allowPattern: false });
 eq('allowPattern=false 不提升', noPattern.promoted, 0);
 
+// 有候选的页不再按编号兜底：否则「2023 年我们做了三件事」这类正文会被提成标题
+const yearFallback = promoteHeadings('2023 年我们做了三件事', []);
+eq('年份开头的正文不提升', yearFallback.promoted, 0);
+
+const withHints = promoteHeadings('2. 实验设置\n\n正文。', [
+  { level: 1, text: 'Something Else Entirely', source: 'size' },
+]);
+eq('有候选时不再按编号兜底', withHints.promoted, 0);
+
+// 图注即使字号偏大也不当标题
+const captionHint = inferHeadings([
+  page([line('Figure 1: results', 12, 120), line('body text one', 10, 300), line('body text two', 10, 300)]),
+]);
+eq('图注字号偏大也不当标题', captionHint[0].length, 0);
+
 // 公式与表格块不动
 const structural = promoteHeadings(
   ['1. 引言', '', '\\[E = mc^2\\]', '', '<table class="otsl-table"><tbody><tr><td>a</td></tr></tbody></table>'].join('\n'),
@@ -389,6 +404,24 @@ const nextIsList = assembleDocument([
 ]);
 check('下页开头是列表时不续接', !nextIsList.includes('半句上，1.'), nextIsList);
 
+// 上页以列表收尾：不续接（下一页的正文不是这个列表项的延续）
+const prevIsList = assembleDocument([
+  { label: 'a', markdown: '- 列表项一\n- 列表项二', structure: page([]) },
+  { label: 'b', markdown: '继续的正文段落。', structure: page([]) },
+]);
+check('上页以列表收尾时不续接', !prevIsList.includes('- 列表项二继续的正文段落。'), prevIsList);
+
+// 上页以逗号结尾：这是中文最常见的断页位置，必须续接
+const endsWithComma = assembleDocument([
+  { label: 'a', markdown: '本文提出了一个新方法，', structure: page([]) },
+  { label: 'b', markdown: '该方法在三个数据集上都更好。', structure: page([]) },
+]);
+check(
+  '逗号结尾仍然续接',
+  endsWithComma.includes('本文提出了一个新方法，该方法在三个数据集上都更好。'),
+  endsWithComma
+);
+
 console.log('\n[assemble] 拼接细节');
 
 eq('连字符断词直接接上', joinContinuation('informa-', 'tion continues'), 'information continues');
@@ -405,6 +438,10 @@ eq('表头不同不合并', diffHead, null);
 // 单页不插页锚点
 const single = assembleDocument([{ label: 'only', markdown: '# T\n\nbody', structure: page([]) }]);
 check('单页不插页锚点', !single.includes('<!-- page'), single);
+
+// 单张图片输入没有原页：不能冒出「原页有图」的占位
+const imageInput = assembleDocument([{ label: 'shot.png', markdown: '图 1 Quick settings panel\n\n正文。' }]);
+check('单张图片不出现原页占位', !imageInput.includes('[图 ·'), imageInput);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
