@@ -1,5 +1,5 @@
 /**
- * PDF 逐页转位图 + 抽结构提示。
+ * PDF 逐页转位图 + 抽文本层 + 抽内嵌图片。
  *
  * 为什么在渲染进程做：pdfjs 需要 canvas，主进程没有 DOM。
  * 代价是每页的 PNG/JPEG 要经 IPC 传给主进程识别（走 dataURL）。
@@ -8,23 +8,60 @@
  * 准确率反而更高（630 tok 得 97%），所以长边压到 1600 足够；
  * 更大的位图只会让 prefill 超线性变慢。
  *
- * 同一趟里还要抽结构提示（字号/行坐标/内嵌图）：模型不输出这些，
- * 而导出时要靠它把标题层级和图片补回流式文档。见 docs/compose/spec/flow-structure.md。
+ * 同一趟里做三件事，operator list 与 canvas 都只碰一次：
+ *   1. 文本层（见 docs/compose/spec/textlayer-first.md）：有文本层的页不必再让模型认字，
+ *      只需要把表格与公式这两类文本层表达不了的区域裁成小图交给模型；
+ *   2. 内嵌图片（见 docs/compose/spec/flow-structure.md）：模型不输出图片，
+ *      导出时要靠它把图表补回流式文档；
+ *   3. 整页位图：扫描件与回退路径用。
  */
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { extractStructure, type DecodedBitmap } from '../../../packages/layout/src/extract.ts';
+import {
+  detectRegions,
+  extractPageText,
+  type PageText,
+  type Rect,
+  type RegionKind,
+} from '../../../packages/textlayer/src/index.ts';
+import { extractImages, withImages, type DecodedBitmap } from '../../../packages/layout/src/extract.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
+/** pdfjs 的路径指令编号：每个构建一致，但由调用方传入、不在包里写死 */
+const PATH_OPS = {
+  constructPath: pdfjs.OPS.constructPath,
+  moveTo: pdfjs.OPS.moveTo,
+  lineTo: pdfjs.OPS.lineTo,
+  curveTo: pdfjs.OPS.curveTo,
+  curveTo2: pdfjs.OPS.curveTo2,
+  curveTo3: pdfjs.OPS.curveTo3,
+  rectangle: pdfjs.OPS.rectangle,
+  closePath: pdfjs.OPS.closePath,
+  strokedOps: [pdfjs.OPS.stroke, pdfjs.OPS.closeStroke, pdfjs.OPS.fillStroke, pdfjs.OPS.eoFillStroke],
+  fillOps: [pdfjs.OPS.fill, pdfjs.OPS.eoFill],
+};
+
+export interface PdfCrop {
+  kind: RegionKind;
+  /** PDF 用户空间坐标（已外扩） */
+  rect: Rect;
+  /** PNG data URI，供主进程做局部识别 */
+  dataUrl: string;
+}
 
 export interface PdfPageImage {
   pageNo: number;
   dataUrl: string;
   width: number;
   height: number;
-  /** 该页的结构提示；扫描件为 hasTextLayer=false */
+  /** 该页的结构提示（文本层 + 内嵌图）；扫描件 hasTextLayer=false */
   structure: PageStructure;
+  /** 该页的文本层；与 structure 共用同一份行数据 */
+  textLayer: PageText;
+  /** 需要局部 OCR 的区域（表格 / 公式），已裁好图 */
+  crops: PdfCrop[];
 }
 
 export interface RenderPdfOptions {
@@ -36,7 +73,9 @@ export interface RenderPdfOptions {
   onPage?: (pageNo: number, total: number) => void;
   /** 最多渲染多少页（防御超大文档），默认 200 */
   maxPages?: number;
-  /** 是否抽结构提示，默认 true */
+  /** 是否抽文本层与裁剪区域，默认 true */
+  textLayer?: boolean;
+  /** 是否抽内嵌图片，默认 true */
   structure?: boolean;
 }
 
@@ -102,8 +141,15 @@ async function encodeBitmap(bitmap: DecodedBitmap, maxEdge: number): Promise<str
 }
 
 export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): Promise<PdfPageImage[]> {
-  const { maxEdge = 1600, quality = 0.9, onPage, maxPages = 200, structure = true } = opts;
-  const extractOpts = {
+  const {
+    maxEdge = 1600,
+    quality = 0.9,
+    onPage,
+    maxPages = 200,
+    textLayer = true,
+    structure = true,
+  } = opts;
+  const imageOpts = {
     imageXObjectCode: pdfjs.OPS.paintImageXObject,
     inlineImageCode: pdfjs.OPS.paintInlineImageXObject,
     encodeImage: encodeBitmap,
@@ -130,23 +176,74 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+    // 渲染必须先于文本层抽取：浏览器构建里先 getOperatorList 再 render，
+    // render 的 promise 会一直不 resolve（pdf.js 的 intent state 互相等待）。
+    // 裁表格/公式区域本来就是在渲染之后从同一张 canvas 上裁，顺序不受影响。
     await page.render({ canvasContext: ctx, viewport }).promise;
 
-    // 结构抽不出来不该让这一页失败：extractStructure 内部已兜底成空结构
-    const pageStructure = structure
-      ? await extractStructure(page, extractOpts)
-      : { hasTextLayer: false, pageWidth: 0, pageHeight: 0, lines: [], images: [] };
+    const pageText = textLayer
+      ? await extractPageText(page, { ops: PATH_OPS }).catch(() => ({
+          hasTextLayer: false,
+          pageWidth: base.width,
+          pageHeight: base.height,
+          lines: [],
+          rules: [],
+        }))
+      : { hasTextLayer: false, pageWidth: base.width, pageHeight: base.height, lines: [], rules: [] };
+
+    const crops: PdfCrop[] = [];
+    if (textLayer && pageText.hasTextLayer) {
+      for (const region of detectRegions(pageText)) {
+        const cropped = cropRegion(canvas, viewport, region.rect);
+        if (cropped) crops.push({ kind: region.kind, rect: region.rect, dataUrl: cropped });
+      }
+    }
+
+    // 内嵌图片抽不出来不该让这一页失败：extractImages 内部已兜底成空数组
+    const images = structure ? await extractImages(page, pageText, imageOpts) : [];
 
     out.push({
       pageNo: n,
       dataUrl: canvas.toDataURL('image/jpeg', quality),
       width: canvas.width,
       height: canvas.height,
-      structure: pageStructure,
+      structure: withImages(pageText, images),
+      textLayer: pageText,
+      crops,
     });
     page.cleanup();
   }
 
   await doc.destroy();
   return out;
+}
+
+/**
+ * 从已渲染的整页 canvas 上裁一块。
+ *
+ * 坐标要从 PDF 用户空间换到 canvas 像素：viewport.convertToViewportRectangle 给出
+ * 的是视口坐标（已含 scale 与页面旋转），再夹到画布范围内。
+ * 太小的裁片（< 8px）直接丢掉——那多半是误检的细线。
+ */
+function cropRegion(
+  canvas: HTMLCanvasElement,
+  viewport: { convertToViewportRectangle(r: number[]): number[] },
+  rect: Rect
+): string | null {
+  const [vx0, vy0, vx1, vy1] = viewport.convertToViewportRectangle([rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]);
+  const x = Math.max(0, Math.floor(Math.min(vx0, vx1)));
+  const y = Math.max(0, Math.floor(Math.min(vy0, vy1)));
+  const w = Math.min(canvas.width - x, Math.ceil(Math.abs(vx1 - vx0)));
+  const h = Math.min(canvas.height - y, Math.ceil(Math.abs(vy1 - vy0)));
+  if (w < 8 || h < 8) return null;
+
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const g = tmp.getContext('2d', { alpha: false });
+  if (!g) return null;
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, w, h);
+  g.drawImage(canvas, x, y, w, h, 0, 0, w, h);
+  return tmp.toDataURL('image/png');
 }

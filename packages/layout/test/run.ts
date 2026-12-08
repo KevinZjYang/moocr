@@ -13,7 +13,7 @@ import {
 } from '../src/headings.ts';
 import { figureCaptions, placeFigures } from '../src/figures.ts';
 import { assembleDocument, joinContinuation, mergeTables } from '../src/assemble.ts';
-import type { PageStructure, StructureImage, StructureLine } from '../src/types.ts';
+import type { PageStructure, StructureImage, TextLine } from '../src/types.ts';
 
 let pass = 0;
 let fail = 0;
@@ -33,12 +33,12 @@ function eq(name: string, actual: unknown, expected: unknown) {
   check(name, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected });
 }
 
-function line(text: string, size: number, width = 200, y = 700): StructureLine {
+function line(text: string, size: number, width = 200, y = 700): TextLine {
   return { text, size, x: 70, y, width };
 }
 
-function page(lines: StructureLine[], images: StructureImage[] = []): PageStructure {
-  return { hasTextLayer: lines.length > 0, pageWidth: 595, pageHeight: 842, lines, images };
+function page(lines: TextLine[], images: StructureImage[] = []): PageStructure {
+  return { hasTextLayer: lines.length > 0, pageWidth: 595, pageHeight: 842, lines, rules: [], images };
 }
 
 /** fixtures/synth/layout-3p.pdf 三页的实测结构（只取关键行） */
@@ -345,7 +345,7 @@ check('追加的图没有 alt 图注', extra.markdown.trimEnd().endsWith(`![图]
 // 扫描件：没有文字层，图注从识别文本里认，原位留占位
 const scan = placeFigures(
   ['第三章 方法', '', '图 1 系统结构', '', '正文继续。'].join('\n'),
-  { hasTextLayer: false, pageWidth: 595, pageHeight: 842, lines: [], images: [] },
+  { hasTextLayer: false, pageWidth: 595, pageHeight: 842, lines: [], rules: [], images: [] },
   { pageNo: 7 }
 );
 eq('扫描件按图注留 1 个占位', [scan.placed, scan.placeholders], [0, 1]);

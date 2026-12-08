@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView';
 import { MenuBar, type ThemeMode } from './MenuBar';
-import { renderPdf } from './pdf';
+import { renderPdf, type PdfCrop } from './pdf';
+import { runTextLayerPage } from './textlayer-run';
+import type { PageText } from '../../../packages/textlayer/src/index.ts';
 import { applyTheme, readTheme, saveTheme } from './theme';
 import { RuntimePanel, type RuntimeProgressView, type RuntimeStatusView } from './RuntimePanel';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
@@ -35,6 +37,9 @@ interface PageResult {
   degenerated: boolean;
   warnings: string[];
   json?: unknown;
+  /** 本页正文来源：OCR / PDF 文本层（文本层页只有表格与公式走模型） */
+  source?: 'ocr' | 'textlayer';
+  patchSummary?: { tables: number; formulas: number; failed: number };
 }
 
 interface Item {
@@ -47,8 +52,14 @@ interface Item {
   name: string;
   pageNo?: number;
   dataUrl?: string;
-  /** PDF 页的结构提示（字号/行坐标/内嵌图），导出时用于还原标题层级与图表 */
+  /** PDF 页的结构提示（文本层 + 内嵌图），导出时用于还原标题层级与图表 */
   structure?: PageStructure;
+  /** PDF 页的文本层（图片没有这一项）；与 structure 共用同一份行数据 */
+  textLayer?: PageText;
+  /** 文本层页里需要局部 OCR 的区域，图已裁好 */
+  crops?: PdfCrop[];
+  /** 用户对某页强制走 OCR，忽略文本层 */
+  forceOcr?: boolean;
   result?: PageResult;
   error?: string;
   status: 'idle' | 'loading' | 'running' | 'done' | 'error';
@@ -224,6 +235,8 @@ export default function App(): JSX.Element {
             pageNo: pg.pageNo,
             dataUrl: pg.dataUrl,
             structure: pg.structure,
+            textLayer: pg.textLayer,
+            crops: pg.crops,
             status: 'idle',
           }));
           setItems((prev) => {
@@ -345,8 +358,6 @@ export default function App(): JSX.Element {
       }
 
       const targetKeys = new Set(targets.map((t) => t.key));
-      /** 结果回来时按 label 找回对应的 item key，避免依赖数组下标 */
-      const keyByLabel = new Map(targets.map((t) => [t.label, t.key]));
 
       setBusy(true);
       setNotice(null);
@@ -357,8 +368,40 @@ export default function App(): JSX.Element {
       );
 
       try {
+        /** 文本层页在本地出正文，只有表格/公式区域送模型；其余（含扫描件）走整页 OCR */
+        const localResults = new Map<string, PageResult>();
+        /** 文本层用不了的页：回退 OCR，并把原因挂到该页结果的 warnings 上 */
+        const fallbackReasons = new Map<string, string>();
+        if (task === 'document') {
+          for (const t of targets) {
+            if (!t.textLayer || t.forceOcr || !t.crops) continue;
+            const outcome = await runTextLayerPage({
+              label: t.label,
+              pageText: t.textLayer,
+              crops: t.crops,
+              preset,
+              parallel,
+              identify: (req) => api.identify(req) as Promise<{ ok: boolean; results?: PageResult[]; error?: string }>,
+            });
+            if ('result' in outcome) localResults.set(t.key, outcome.result as PageResult);
+            else fallbackReasons.set(t.key, outcome.fallback);
+          }
+        }
+
+        const ocrTargets = targets.filter((t) => !localResults.has(t.key));
+        if (localResults.size > 0) {
+          setItems((prev) =>
+            prev.map((i) => {
+              const r = localResults.get(i.key);
+              return r ? { ...i, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined } : i;
+            })
+          );
+        }
+        if (ocrTargets.length === 0) return;
+
+        const ocrKeys = new Set(ocrTargets.map((t) => t.key));
         const res = await api.identify({
-          targets: targets.map((t) => ({
+          targets: ocrTargets.map((t) => ({
             label: t.label,
             path: t.pageNo ? undefined : t.path,
             imageUri: t.dataUrl,
@@ -376,27 +419,33 @@ export default function App(): JSX.Element {
           }
           setNotice(res.error);
           setItems((prev) =>
-            prev.map((i) => (targetKeys.has(i.key) ? { ...i, status: 'error', error: res.error } : i))
+            prev.map((i) => (ocrKeys.has(i.key) ? { ...i, status: 'error', error: res.error } : i))
           );
           return;
         }
         const byLabel = new Map<string, PageResult>();
         for (const r of res.results as PageResult[]) byLabel.set(r.file, r);
+        const labelByKey = new Map(ocrTargets.map((t) => [t.key, t.label]));
         setItems((prev) =>
           prev.map((i) => {
-            const key = keyByLabel.get(i.label);
-            if (!key || key !== i.key) return i;
-            const r = byLabel.get(i.label);
-            return r
-              ? { ...i, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined }
-              : i;
+            if (!ocrKeys.has(i.key)) return i;
+            const r = byLabel.get(labelByKey.get(i.key) ?? '');
+            if (!r) {
+              // 没有结果的页不能留在 running：run() 会过滤掉 running，用户再也重试不了
+              return { ...i, status: 'error' as const, error: '这一页没有返回结果，可以重试' };
+            }
+            const reason = fallbackReasons.get(i.key);
+            const withReason: PageResult = reason ? { ...r, warnings: [...r.warnings, `本页回退整页 OCR：${reason}`] } : r;
+            return { ...i, result: withReason, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };
           })
         );
       } catch (err) {
         const msg = (err as Error).message;
         setNotice(msg);
         setItems((prev) =>
-          prev.map((i) => (targetKeys.has(i.key) ? { ...i, status: 'error', error: msg } : i))
+          prev.map((i) =>
+            targetKeys.has(i.key) && i.status === 'running' ? { ...i, status: 'error', error: msg } : i
+          )
         );
       } finally {
         // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
@@ -731,6 +780,21 @@ export default function App(): JSX.Element {
                   </span>
                 </span>
                 <span className="acts">
+                  {it.textLayer && (
+                    <button
+                      title={it.forceOcr ? '这一页当前强制走 OCR，点击改回优先用文本层并重跑' : '这一页当前优先用文本层，点击强制走 OCR 并重跑'}
+                      className={it.forceOcr ? 'on' : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const next = { ...it, forceOcr: !it.forceOcr };
+                        setItem(it.key, { forceOcr: next.forceOcr });
+                        // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
+                        void run([next]);
+                      }}
+                    >
+                      {it.forceOcr ? '模' : '文'}
+                    </button>
+                  )}
                   <button
                     title="重新识别这一页"
                     disabled={busy && it.status === 'running'}
@@ -781,6 +845,15 @@ export default function App(): JSX.Element {
                   <button className="inline-action" onClick={() => current && void run([current])}>
                     按当前设置重跑
                   </button>
+                </div>
+              )}
+              {result.source === 'textlayer' && (
+                <div className="banner info">
+                  本页正文来自 PDF 文本层，没有经过模型认字
+                  {result.patchSummary && result.patchSummary.tables + result.patchSummary.formulas > 0
+                    ? `；局部 OCR：表格 ${result.patchSummary.tables}、公式 ${result.patchSummary.formulas}`
+                    : ''}
+                  。
                 </div>
               )}
               <div className="meta">{meta?.map((m) => <span key={m}>{m}</span>)}</div>

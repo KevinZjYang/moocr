@@ -394,6 +394,17 @@ select {
   color: var(--warn-fg);
 }
 
+/* 文本层来源提示：中性信息，不抢「需重跑」的黄色警告位置 */
+.banner.info {
+  background: var(--chip-bg, rgba(127, 127, 127, 0.12));
+  color: var(--fg-muted, inherit);
+}
+
+.acts button.on {
+  font-weight: 700;
+  opacity: 1;
+}
+
 .banner code {
   font-family: var(--mono);
   background: var(--code-strong);

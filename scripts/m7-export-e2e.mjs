@@ -13,8 +13,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { extractStructure } from '../packages/layout/src/extract.ts';
-import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../packages/exporters/src/index.ts';
+import { extractPageText } from '../packages/textlayer/src/index.ts';
+import { extractImages, withImages } from '../packages/layout/src/extract.ts';
+import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../packages/exporters/src/index.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const PDF = path.join(ROOT, 'fixtures/synth/layout-3p.pdf');
@@ -66,7 +67,21 @@ function readZipEntry(zip, name) {
   return null;
 }
 
-/** 把 PDF 三页抽成结构提示 */
+/** pdfjs 路径指令编号，由调用方注入（与 apps/renderer/src/pdf.ts 一致） */
+const PATH_OPS = {
+  constructPath: pdfjs.OPS.constructPath,
+  moveTo: pdfjs.OPS.moveTo,
+  lineTo: pdfjs.OPS.lineTo,
+  curveTo: pdfjs.OPS.curveTo,
+  curveTo2: pdfjs.OPS.curveTo2,
+  curveTo3: pdfjs.OPS.curveTo3,
+  rectangle: pdfjs.OPS.rectangle,
+  closePath: pdfjs.OPS.closePath,
+  strokedOps: [pdfjs.OPS.stroke, pdfjs.OPS.closeStroke, pdfjs.OPS.fillStroke, pdfjs.OPS.eoFillStroke],
+  fillOps: [pdfjs.OPS.fill, pdfjs.OPS.eoFill],
+};
+
+/** 把 PDF 三页抽成结构提示（文本层走 textlayer，图片走 layout） */
 async function readStructures() {
   const data = new Uint8Array(fs.readFileSync(PDF));
   // node 里没有 canvas：用 fixture 里那张真 PNG 充当编码结果。
@@ -79,12 +94,20 @@ async function readStructures() {
   const out = [];
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n);
-    const st = await extractStructure(page, {
+    const viewport = page.getViewport({ scale: 1 });
+    const pageText = await extractPageText(page, { ops: PATH_OPS }).catch(() => ({
+      hasTextLayer: false,
+      pageWidth: viewport.width,
+      pageHeight: viewport.height,
+      lines: [],
+      rules: [],
+    }));
+    const images = await extractImages(page, pageText, {
       imageXObjectCode: pdfjs.OPS.paintImageXObject,
       inlineImageCode: pdfjs.OPS.paintInlineImageXObject,
       encodeImage: async () => realPng,
     });
-    out.push(st);
+    out.push(withImages(pageText, images));
     page.cleanup();
   }
   await doc.destroy();

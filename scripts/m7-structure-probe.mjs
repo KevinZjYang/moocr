@@ -1,6 +1,8 @@
 /**
- * T1 验收探针：把 fixtures 里的 PDF 过一遍结构抽取，打印每页的字号分档与图片。
+ * T1 验收探针：把 fixtures 里的 PDF 过一遍结构抽取（文本层 + 内嵌图片），
+ * 打印每页的字号分档与图片。
  *
+ * 文本层走 packages/textlayer（与界面同一条路径），图片走 packages/layout。
  * 用 pdfjs 的 legacy 构建（node 没有 canvas），图片编码优先走 sharp，
  * 拿不到 sharp 就用桩并明确标注「dataURL 未真正编码」。
  *
@@ -9,13 +11,28 @@
  */
 import fs from 'node:fs';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { extractStructure } from '../packages/layout/src/extract.ts';
+import { extractPageText } from '../packages/textlayer/src/index.ts';
+import { extractImages, withImages } from '../packages/layout/src/extract.ts';
 
 const files = process.argv.slice(2);
 if (files.length === 0) {
   console.error('用法: node scripts/m7-structure-probe.mjs <pdf> [pdf...]');
   process.exit(2);
 }
+
+/** pdfjs 路径指令编号，由调用方注入（与 apps/renderer/src/pdf.ts 一致） */
+const PATH_OPS = {
+  constructPath: pdfjs.OPS.constructPath,
+  moveTo: pdfjs.OPS.moveTo,
+  lineTo: pdfjs.OPS.lineTo,
+  curveTo: pdfjs.OPS.curveTo,
+  curveTo2: pdfjs.OPS.curveTo2,
+  curveTo3: pdfjs.OPS.curveTo3,
+  rectangle: pdfjs.OPS.rectangle,
+  closePath: pdfjs.OPS.closePath,
+  strokedOps: [pdfjs.OPS.stroke, pdfjs.OPS.closeStroke, pdfjs.OPS.fillStroke, pdfjs.OPS.eoFillStroke],
+  fillOps: [pdfjs.OPS.fill, pdfjs.OPS.eoFill],
+};
 
 let sharp = null;
 for (const spec of ['sharp', process.env.MIMO_NODE_MODULES ? `${process.env.MIMO_NODE_MODULES}/sharp/lib/index.js` : null]) {
@@ -39,7 +56,7 @@ async function encodeImage(bitmap, maxEdge) {
   const px = width * height;
   let rgb;
   if (kind === 3 || data.length === px * 4) {
-    rgb = Buffer.from(data.buffer ?? data, (data.byteOffset ?? 0), px * 4);
+    rgb = Buffer.from(data.buffer ?? data, data.byteOffset ?? 0, px * 4);
     rgb = await sharp(rgb, { raw: { width, height, channels: 4 } })
       .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
       .png()
@@ -65,7 +82,7 @@ async function encodeImage(bitmap, maxEdge) {
   return null;
 }
 
-const opts = {
+const imageOpts = {
   imageXObjectCode: pdfjs.OPS.paintImageXObject,
   inlineImageCode: pdfjs.OPS.paintInlineImageXObject,
   encodeImage,
@@ -80,14 +97,24 @@ for (const file of files) {
 
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n);
-    const st = await extractStructure(page, opts);
+    const viewport = page.getViewport({ scale: 1 });
+    const pageText = await extractPageText(page, { ops: PATH_OPS }).catch(() => ({
+      hasTextLayer: false,
+      pageWidth: viewport.width,
+      pageHeight: viewport.height,
+      lines: [],
+      rules: [],
+    }));
+    const images = await extractImages(page, pageText, imageOpts);
+    const st = withImages(pageText, images);
+
     const hist = new Map();
     for (const l of st.lines) hist.set(l.size, (hist.get(l.size) ?? 0) + 1);
     const sizes = [...hist.entries()].sort((a, b) => b[0] - a[0]);
 
     console.log(
       `  p${n} ${Math.round(st.pageWidth)}x${Math.round(st.pageHeight)} ` +
-        `hasTextLayer=${st.hasTextLayer} lines=${st.lines.length} images=${st.images.length}`
+        `hasTextLayer=${st.hasTextLayer} lines=${st.lines.length} rules=${st.rules.length} images=${st.images.length}`
     );
     console.log(`      字号：${sizes.map(([s, c]) => `${s}pt×${c}`).join(' · ') || '（无）'}`);
     for (const l of st.lines.slice(0, 4)) {

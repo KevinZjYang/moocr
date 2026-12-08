@@ -50,6 +50,10 @@ export interface PageResult {
   json?: unknown;
   /** 命中本地结果缓存：timings 是首次识别的，不代表本次耗时 */
   cached?: boolean;
+  /** 本页正文来源：模型识别 / PDF 文本层（文本层页只有表格与公式走模型） */
+  source?: 'ocr' | 'textlayer';
+  /** 文本层页里局部 OCR 的统计 */
+  patchSummary?: { tables: number; formulas: number; failed: number };
 }
 
 export interface PageRequest {

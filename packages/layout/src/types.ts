@@ -1,22 +1,13 @@
 /**
  * 结构提示的数据形状。
  *
- * 这里只有 PDF 能提供的信息（文字层的字号与坐标、内嵌图片），
- * 不包含任何识别结果 —— 它唯一的用途是导出时给流式文档补结构。
- *
- * 刻意不 import pdfjs：本包必须能在 node 里直接单测，
- * pdfjs 只在渲染进程里被调用。
+ * 行数据直接复用 packages/textlayer 的 PageText（同一趟解析出来的字符、坐标、字号、
+ * 矢量框线），这里只多挂一项「页内嵌图片」。两份包各解析一遍 PDF 文本层是浪费：
+ * 打开 PDF 时 operator list 只该走一次。
  */
+import type { PageText } from '../../textlayer/src/types.ts';
 
-export interface StructureLine {
-  text: string;
-  /** 字号（pt），取 transform 的纵向缩放 */
-  size: number;
-  /** PDF 用户空间坐标，原点在左下角 */
-  x: number;
-  y: number;
-  width: number;
-}
+export type { TextLine } from '../../textlayer/src/types.ts';
 
 export interface StructureImage {
   /** 页面内的出现顺序，从 0 开始 */
@@ -29,16 +20,12 @@ export interface StructureImage {
   areaRatio: number;
 }
 
-export interface PageStructure {
-  /** false = 扫描件或纯图片页，没有任何结构提示 */
-  hasTextLayer: boolean;
-  pageWidth: number;
-  pageHeight: number;
-  lines: StructureLine[];
+/** 一页的结构提示：文本层 + 页内嵌图片 */
+export interface PageStructure extends PageText {
   images: StructureImage[];
 }
 
 /** 空结构：图片文件与扫描件都用它，调用方不必区分「没有」和「空」。 */
 export function emptyStructure(): PageStructure {
-  return { hasTextLayer: false, pageWidth: 0, pageHeight: 0, lines: [], images: [] };
+  return { hasTextLayer: false, pageWidth: 0, pageHeight: 0, lines: [], rules: [], images: [] };
 }

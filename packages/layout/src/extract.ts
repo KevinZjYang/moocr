@@ -1,18 +1,13 @@
 /**
- * 从 pdfjs 的一页里抽结构提示。
+ * 从一页 PDF 里把内嵌图片抽出来，补进结构提示。
  *
- * 只依赖 pdfjs 的「形状」而不是它的模块，所以渲染进程和 node 探针
- * 可以各自用自己的 pdfjs 构建来调用同一份逻辑（渲染进程用普通构建，
- * node 用 legacy 构建），不用把 pdfjs 拖进本包的依赖里。
+ * 文本层（字符/坐标/字号/框线）由 packages/textlayer 抽好传进来，这里只负责图片：
+ * 同一个 operator list 只走一次，避免两个包各解析一遍 PDF。
+ *
+ * pdfjs 以「形状」注入，所以本包不 import pdfjs，node 里可以直接单测。
  */
-import type { PageStructure, StructureImage, StructureLine } from './types.ts';
-
-/** pdfjs 文本层 item 里我们用到的那几个字段 */
-interface TextItemLike {
-  str?: string;
-  transform?: number[];
-  width?: number;
-}
+import type { PageText } from '../../textlayer/src/types.ts';
+import type { PageStructure, StructureImage } from './types.ts';
 
 /** pdfjs 解码出来的位图 */
 export interface DecodedBitmap {
@@ -31,13 +26,11 @@ export interface DecodedBitmap {
 
 /** pdfjs PDFPageProxy 里我们用到的方法（便于在 node 里用假对象测） */
 export interface PdfPageLike {
-  getViewport(params: { scale: number }): { width: number; height: number };
-  getTextContent(): Promise<{ items: unknown[] }>;
   getOperatorList(): Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
   objs: { get(objId: string, callback: (image: unknown) => void): void };
 }
 
-export interface ExtractStructureOptions {
+export interface ExtractImagesOptions {
   /** pdfjs OPS.paintImageXObject 的数值；各构建一致但不写死 */
   imageXObjectCode: number;
   /** pdfjs OPS.paintInlineImageXObject 的数值 */
@@ -55,29 +48,6 @@ export interface ExtractStructureOptions {
 /** PDF 的 pt 换算成 px（96 dpi），用于把位图面积与页面面积放在同一个量纲上 */
 const PT_TO_PX = 96 / 72;
 
-function round1(n: number): number {
-  return Math.round(n * 10) / 10;
-}
-
-function toLines(items: unknown[]): StructureLine[] {
-  const out: StructureLine[] = [];
-  for (const raw of items) {
-    const it = raw as TextItemLike;
-    if (typeof it.str !== 'string' || !it.transform || it.transform.length < 6) continue;
-    const text = it.str.trim();
-    if (!text) continue;
-    const [a, b, c, d] = it.transform;
-    out.push({
-      text,
-      size: round1(Math.hypot(c, d) || Math.hypot(a, b)),
-      x: round1(it.transform[4]),
-      y: round1(it.transform[5]),
-      width: round1(it.width ?? 0),
-    });
-  }
-  return out;
-}
-
 function decodeBitmap(raw: unknown): DecodedBitmap | null {
   const img = raw as DecodedBitmap | null;
   if (!img || typeof img !== 'object') return null;
@@ -86,20 +56,25 @@ function decodeBitmap(raw: unknown): DecodedBitmap | null {
   return img;
 }
 
-async function toImages(
+export async function extractImages(
   page: PdfPageLike,
-  ops: { fnArray: number[]; argsArray: unknown[][] },
-  opts: ExtractStructureOptions,
-  size: { width: number; height: number },
-  hasTextLayer: boolean
+  pageText: PageText,
+  opts: ExtractImagesOptions
 ): Promise<StructureImage[]> {
-  const pageWidth = size.width;
-  const pageHeight = size.height;
   const { imageXObjectCode, inlineImageCode, encodeImage } = opts;
   const maxEdge = opts.maxEdge ?? 1600;
   const minAreaRatio = opts.minAreaRatio ?? 0.02;
   const maxImages = opts.maxImages ?? 20;
+  const pageWidth = pageText.pageWidth;
+  const pageHeight = pageText.pageHeight;
   const pagePxArea = pageWidth * PT_TO_PX * pageHeight * PT_TO_PX || 1;
+
+  let ops: { fnArray: number[]; argsArray: unknown[][] };
+  try {
+    ops = await page.getOperatorList();
+  } catch {
+    return [];
+  }
 
   const picked: { order: number; bitmap: DecodedBitmap; areaRatio: number }[] = [];
   const seen = new Set<string>();
@@ -137,15 +112,13 @@ async function toImages(
     if (areaRatio < minAreaRatio) continue;
     // 没有文本层时，页面内容基本是"一张大图 + 边缘留白"：这张图就是扫描稿本身，
     // 不是插图。它的文字已经通过 OCR 进了正文，再贴一次只会重复一页纸。
-    if (!hasTextLayer && areaRatio > 0.4) continue;
+    if (!pageText.hasTextLayer && areaRatio > 0.4) continue;
     picked.push({ order: i, bitmap, areaRatio });
   }
 
   // 超大页可能塞几十张图；留最大的那些，顺序仍按出现先后
   const kept =
-    picked.length > maxImages
-      ? [...picked].sort((a, b) => b.areaRatio - a.areaRatio).slice(0, maxImages)
-      : picked;
+    picked.length > maxImages ? [...picked].sort((a, b) => b.areaRatio - a.areaRatio).slice(0, maxImages) : picked;
   kept.sort((a, b) => a.order - b.order);
 
   const out: StructureImage[] = [];
@@ -163,42 +136,7 @@ async function toImages(
   return out;
 }
 
-export async function extractStructure(
-  page: PdfPageLike,
-  opts: ExtractStructureOptions
-): Promise<PageStructure> {
-  const viewport = page.getViewport({ scale: 1 });
-  const pageWidth = viewport.width;
-  const pageHeight = viewport.height;
-
-  let lines: StructureLine[] = [];
-  try {
-    const tc = await page.getTextContent();
-    lines = toLines(tc.items ?? []);
-  } catch {
-    // 坏 PDF 的文本层可能抛异常；结构提示是增强项，不能因此让整页失败
-    lines = [];
-  }
-
-  let images: StructureImage[] = [];
-  try {
-    const ops = await page.getOperatorList();
-    images = await toImages(
-      page,
-      ops,
-      opts,
-      { width: pageWidth, height: pageHeight },
-      lines.length > 0
-    );
-  } catch {
-    images = [];
-  }
-
-  return {
-    hasTextLayer: lines.length > 0,
-    pageWidth: round1(pageWidth),
-    pageHeight: round1(pageHeight),
-    lines,
-    images,
-  };
+/** 把文本层与图片合成一页的结构提示 */
+export function withImages(pageText: PageText, images: StructureImage[]): PageStructure {
+  return { ...pageText, images };
 }
