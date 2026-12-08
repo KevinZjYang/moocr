@@ -27,7 +27,10 @@ export interface HeadingHint {
 /** 归一化后比较（标点与空白全部丢弃）；与 paragraphs.normalizeText 同一实现 */
 export const normalizeHeading = normalizeText;
 
-/** 句末标点：出现在末尾说明这是一段话，不是标题 */
+/**
+ * 句末标点：出现在末尾说明这是一段话，不是标题。
+ * 注意与 assemble.ts 的同名常量用途不同：那边判断"要不要跨页续接"，逗号不算终止；这里判断"像不像标题"，逗号算。
+ */
 const TERMINAL = /[。．.！!？?…；;：:,，、）)\]】」』"'”’]$/;
 /** `1`、`1.2`、`1.2.3` 开头的编号标题 */
 const NUMBERING = /^(\d+(?:\.\d+)*)[.、)）]?(?:\s+|(?=[^\d.\s]))/;
@@ -113,7 +116,12 @@ export function inferHeadings(pages: PageStructure[]): HeadingHint[][] {
     const first = pages[0];
     const limit = first.pageWidth > 0 ? first.pageWidth * 0.9 : Infinity;
     const cands = first.lines.filter(
-      (l) => l.size >= body * 1.12 && l.width < limit && plausibleHeading(l.text)
+      (l) =>
+        l.size >= body * 1.12 &&
+        l.width < limit &&
+        plausibleHeading(l.text) &&
+        // 大号图注（「图 1 系统总体架构」）不能认成文档标题，否则全篇标题都会跟着下沉
+        !FIGURE_CAPTION.test(l.text.trim())
     );
     const topSize = cands.reduce((m, l) => Math.max(m, l.size), 0);
     for (const l of cands) {

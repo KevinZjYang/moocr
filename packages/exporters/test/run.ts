@@ -205,6 +205,23 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('docx 无图时不崩', noImage.subarray(0, 2).toString('hex') === '504b');
 }
 
+// ---- 页标签：页码只出现一次 ----
+{
+  const suffixLabel = await toDocxBuffer([
+    { label: 'layout-3p.pdf p1', markdown: 'a' },
+    { label: 'layout-3p.pdf p2', markdown: 'b' },
+  ]);
+  const xml = readZipEntry(suffixLabel, 'word/document.xml') ?? '';
+  ok('docx 页标签不重复拼页码', xml.includes('p1 · layout-3p.pdf') && !xml.includes('p1 · layout-3p.pdf p1'), xml.slice(0, 200));
+
+  const prefixLabel = await toDocxBuffer([
+    { label: 'p1 混合排版', markdown: 'a' },
+    { label: 'p2 表格', markdown: 'b' },
+  ]);
+  const xml2 = readZipEntry(prefixLabel, 'word/document.xml') ?? '';
+  ok('docx 前缀式页标签也不重复', xml2.includes('p1 · 混合排版') && !xml2.includes('p1 · p1 混合排版'), xml2.slice(0, 200));
+}
+
 console.log(`${passed} passed, ${fails.length} failed`);
 if (fails.length) {
   for (const f of fails) console.log(`  FAIL ${f}`);

@@ -219,6 +219,17 @@ const captionHint = inferHeadings([
 ]);
 eq('图注字号偏大也不当标题', captionHint[0].length, 0);
 
+// 首页那个最大字号的行如果是图注，不能认成文档标题（否则全篇标题跟着下沉）
+const bigCaptionTitle = inferHeadings([
+  page([
+    line('图 1 系统总体架构', 24, 200),
+    line('1 引言', 15, 100),
+    line('body text one', 10, 300),
+    line('body text two', 10, 300),
+  ]),
+]);
+eq('大号图注不当文档标题（标题不下沉）', bigCaptionTitle[0].map((h) => h.level), [1]);
+
 // 公式与表格块不动
 const structural = promoteHeadings(
   ['1. 引言', '', '\\[E = mc^2\\]', '', '<table class="otsl-table"><tbody><tr><td>a</td></tr></tbody></table>'].join('\n'),
@@ -421,6 +432,16 @@ check(
   endsWithComma.includes('本文提出了一个新方法，该方法在三个数据集上都更好。'),
   endsWithComma
 );
+
+// 破折号结尾同样不加空格
+eq('破折号结尾不加空格', joinContinuation('下面要说的是——', '真正的结论。'), '下面要说的是——真正的结论。');
+
+// 下页开头是图注/占位块：不续接（逗号结尾让这条路径变得可达）
+const nextIsCaption = assembleDocument([
+  { label: 'a', markdown: '本节报告总体情况，', structure: page([]) },
+  { label: 'b', markdown: '图 2 总体架构', structure: page([]) },
+]);
+check('下页开头是图注时不续接', !nextIsCaption.includes('总体情况，图 2'), nextIsCaption);
 
 console.log('\n[assemble] 拼接细节');
 

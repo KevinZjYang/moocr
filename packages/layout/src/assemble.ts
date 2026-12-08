@@ -34,14 +34,19 @@ export interface AssembleOptions {
  * （「本文提出了新方法，」/「该方法效果最好。」），把它们当终止等于让续接对中文永远不生效。
  */
 const TERMINAL = /[。．.！!？?…；;：:”）)\]】」』"'”’]$/;
-/** 图注行：图注本身常常没有句末标点，不能被误当成"断在半句上" */
-const CAPTION_LIKE = /^(图|圖|figure|fig\.|table|表)\s*\d+/i;
+/**
+ * 图注行：图注本身常常没有句末标点，不能被误当成"断在半句上"。
+ * 也认我们自己写的占位块（`[图 · p2 …]`），否则会被上一页的正文吸过去。
+ */
+const CAPTION_LIKE = /^\[?(图|圖|figure|fig\.|table|表)\s*[·\d]/i;
 /**
  * 判断一个字符是不是「不需要空格分隔」的东亚字符。
  *
- * 必须把全角标点也算进来：中文段落断在「，」上时，续接后不能出现「新方法， 该方法」这种空格。
+ * 必须把中日韩标点、全角标点以及破折号/省略号这些通用标点都算进来：
+ * 中文段落断在「，」或「——」上时，续接后不能出现「新方法， 该方法」这种空格。
  */
-const CJK = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]/;
+const CJK =
+  /[\u2010-\u2027\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]/;
 const LIST_LIKE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)/;
 const ROW = /<tr[^>]*>[\s\S]*?<\/tr>/gi;
 const CELL = /<(td|th)[^>]*>([\s\S]*?)<\/\1>/gi;
@@ -65,7 +70,8 @@ function canMergeParagraphs(prev: string, next: string): boolean {
   if (existingHeadingLevel(prev) > 0 || existingHeadingLevel(next) > 0) return false;
   // 两侧都不能是列表：上一页以列表收尾时，下一页的正文不是这个列表项的延续
   if (LIST_LIKE.test(firstLine(next)) || LIST_LIKE.test(lastLine(prev))) return false;
-  if (CAPTION_LIKE.test(firstLine(prev))) return false;
+  // 图注两侧都不能续接：图注既不承接上文，也不该被下一页正文接上
+  if (CAPTION_LIKE.test(firstLine(prev)) || CAPTION_LIKE.test(firstLine(next))) return false;
   if (TERMINAL.test(prev.trimEnd())) return false;
   return true;
 }
