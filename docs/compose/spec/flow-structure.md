@@ -1,6 +1,6 @@
 ---
 feature: flow-structure
-status: in-progress
+status: delivered
 updated: 2026-12-08
 source: feat/flow-structure
 ---
@@ -8,7 +8,25 @@ source: feat/flow-structure
 # 流式文档结构保真
 
 ## Report
-[Not finalized yet]
+
+**What was built** — PDF 拆页时同时抽出结构提示（逐行字号与坐标、内嵌图片），导出时把它注入流式文档：字号分档 + 编号推断标题层级（含文档标题下沉、图注与列表保护）、按图注把内嵌图插回、跨页段落与重复表头表格续接、每页一条不可见页锚点；导出菜单新增「保留原分页」，默认不勾 = 跨页续接。结构提示不进识别结果、不进缓存，只在导出请求里随页传递；结果区显示不变。旧行为里"拿文件名当 `## 标题`"退场，改为页锚点注释。
+
+**Verification** — 全部命令在 `.worktrees/flow-structure` 下执行：
+
+| 命令 | 结果 |
+|---|---|
+| `node packages/postprocess/test/run.ts` | PASS 56 |
+| `node packages/core/test/run.ts` | PASS 44 |
+| `node packages/layout/test/run.ts` | PASS 79 |
+| `node packages/exporters/test/run.ts` | PASS 47 |
+| `node scripts/m7-structure-probe.mjs` | PASS 字号 22/15/13/10/9pt 分档；纯图片 PDF 降级为 `hasTextLayer=false`、0 图 |
+| `node scripts/m7-export-e2e.mjs` | PASS 27 断言 |
+| `node scripts/build-main.mjs` / `build-renderer.mjs` | PASS |
+| LibreOffice docx→PDF 数页数 | merge 2 页 / keep 3 页（= 源页数，无空白首页） |
+| 真实 Electron + 真模型（CDP，`scripts/m7-ui-check.mjs`） | PASS 9 项：3 页拆页、识别 802/302/341 字、导出菜单有「保留原分页」且可勾 |
+| 27 份真实识别结果批量导出 | PASS 27 页锚点、3 张表、docx 合法 |
+
+**已知未覆盖**：导出菜单最后一步会弹系统保存对话框，脚本里没自动化那一下；该 IPC 处理函数的等价路径由 e2e 与载荷观测覆盖。
 
 ## [S1] Problem
 
@@ -144,12 +162,12 @@ addPaths(PDF)            renderer    renderPdf() 同时产出 PageStructure
 
 ## Tasks
 
-- [ ] T1: `PageStructure` 抽取（`apps/renderer/src/pdf.ts` + 新 fixture） — acceptance: 探针脚本对 `fixtures/synth/layout-3p.pdf` 输出两页的行数与字号分档（22/15/13/10/9 pt 各归其位），图片 dataURL 非空；对 `fixtures/synth/sample-3p.pdf`（纯图片 PDF）报告 `hasTextLayer=false` 且 `images=[]` (covers: S2.1)
-- [ ] T2: 标题推断与提升（`packages/layout/src/headings.ts`） — acceptance: `packages/layout/test/run.ts` 断言 22/15/13 pt 三层被推断为 H1/H2/H3、无 `#` 的 markdown 提升后含三行标题、正文段不被提升、`2.1 实验` 按编号判为 H2、`参考文献` 判为 H1、超长混合段落被安全阀跳过 (covers: S2.2)
-- [ ] T3: 图片插回与三格式渲染（`packages/layout/src/figures.ts` + `splitBlocks` 的 `image` 块 + html/docx 渲染） — acceptance: md 产物含 `![Figure 1:` 且 src 是 data URI；html 产物含 `<figure>`，图注只出现一次（紧随其后的段落是同一条图注时不额外输出 `<figcaption>`）；docx 解压后 `word/media/` 至少 1 个文件；扫描件导出含 `[图 · p` 占位，单张图片输入不含 (covers: S2.3)
-- [ ] T4: 跨页续接与 `pageMode`（`packages/layout/src/assemble.ts`） — acceptance: 构造跨页断句在 merge 下并成一段且句子只出现一次、keep 下保持两段；**断在中文逗号上也要接**；上页以列表/图注收尾时不接；跨页重复表头在 merge 下合并为一张表且表头只出现一次、行落在 `tbody` 内；keep 模式 docx 的分页符数量恰好等于「页数 − 1」 (covers: S2.4)
-- [ ] T5: IPC 与 UI 开关（`apps/desktop/src/main.ts` 导出处理 + `App.tsx` 勾选项 + preload 类型） — acceptance: 导出下拉出现「保留原分页」勾选，勾选后导出的 docx 页数等于源页数（转 PDF 数页验证），不勾则页数更少 (covers: S2.6)
-- [ ] T6: fixture 生成脚本 + 端到端脚本 + 文档（`scripts/m7-make-layout-pdf.py`、`scripts/m7-export-e2e.mjs`、README） — acceptance: 一条命令产出三种格式并对 T3/T4 的关键结构做断言；README 补一段说明与已知限制 (covers: S2.3, S2.4)
+- [x] T1: `PageStructure` 抽取（`apps/renderer/src/pdf.ts` + 新 fixture） — acceptance: 探针脚本对 `fixtures/synth/layout-3p.pdf` 输出两页的行数与字号分档（22/15/13/10/9 pt 各归其位），图片 dataURL 非空；对 `fixtures/synth/sample-3p.pdf`（纯图片 PDF）报告 `hasTextLayer=false` 且 `images=[]` (covers: S2.1)
+- [x] T2: 标题推断与提升（`packages/layout/src/headings.ts`） — acceptance: `packages/layout/test/run.ts` 断言 22/15/13 pt 三层被推断为 H1/H2/H3、无 `#` 的 markdown 提升后含三行标题、正文段不被提升、`2.1 实验` 按编号判为 H2、`参考文献` 判为 H1、超长混合段落被安全阀跳过 (covers: S2.2)
+- [x] T3: 图片插回与三格式渲染（`packages/layout/src/figures.ts` + `splitBlocks` 的 `image` 块 + html/docx 渲染） — acceptance: md 产物含 `![Figure 1:` 且 src 是 data URI；html 产物含 `<figure>`，图注只出现一次（紧随其后的段落是同一条图注时不额外输出 `<figcaption>`）；docx 解压后 `word/media/` 至少 1 个文件；扫描件导出含 `[图 · p` 占位，单张图片输入不含 (covers: S2.3)
+- [x] T4: 跨页续接与 `pageMode`（`packages/layout/src/assemble.ts`） — acceptance: 构造跨页断句在 merge 下并成一段且句子只出现一次、keep 下保持两段；**断在中文逗号上也要接**；上页以列表/图注收尾时不接；跨页重复表头在 merge 下合并为一张表且表头只出现一次、行落在 `tbody` 内；keep 模式 docx 的分页符数量恰好等于「页数 − 1」 (covers: S2.4)
+- [x] T5: IPC 与 UI 开关（`apps/desktop/src/main.ts` 导出处理 + `App.tsx` 勾选项 + preload 类型） — acceptance: 导出下拉出现「保留原分页」勾选，勾选后导出的 docx 页数等于源页数（转 PDF 数页验证），不勾则页数更少 (covers: S2.6)
+- [x] T6: fixture 生成脚本 + 端到端脚本 + 文档（`scripts/m7-make-layout-pdf.py`、`scripts/m7-export-e2e.mjs`、README） — acceptance: 一条命令产出三种格式并对 T3/T4 的关键结构做断言；README 补一段说明与已知限制 (covers: S2.3, S2.4)
 
 ## Journey log
 
