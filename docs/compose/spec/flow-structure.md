@@ -2,7 +2,7 @@
 feature: flow-structure
 status: delivered
 updated: 2026-12-08
-source: feat/flow-structure
+source: https://github.com/KevinZjYang/moocr/pull/2
 ---
 
 # 流式文档结构保真
