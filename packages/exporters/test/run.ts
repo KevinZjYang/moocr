@@ -6,6 +6,7 @@ import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../src/index.ts';
+import { escapeOmmlText } from '../src/math-omml.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../../..');
@@ -179,6 +180,26 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('docx 坏公式仍产出文件', buf.subarray(0, 2).toString('hex') === '504b');
   const xml = readZipEntry(buf, 'word/document.xml') ?? '';
   ok('docx 坏公式回退文本', xml.includes('undefinedmacro') || /<m:oMath[ >]/.test(xml));
+}
+
+// ---- 公式里的裸 `<` 必须转义，否则 xmldom 拒收、整份导出失败 ----
+{
+  eq('转义 m:t 里的裸 <', escapeOmmlText('<m:t>a<b</m:t>'), '<m:t>a&lt;b</m:t>');
+  eq('不重复转义已有实体', escapeOmmlText('<m:t>a&amp;b</m:t>'), '<m:t>a&amp;b</m:t>');
+  eq(
+    '不动属性值里的字符',
+    escapeOmmlText('<m:oMath m:val="a<b"><m:t>x</m:t></m:oMath>'),
+    '<m:oMath m:val="a<b"><m:t>x</m:t></m:oMath>'
+  );
+
+  // 真实场景：模型吐出含 `<` 的公式，导出不能挂
+  const md = '行内 $a < b$ 与块公式：\n\n\\[x < y + 1\\]\n\n后面还有正文。';
+  const buf = await toDocxBuffer([{ label: 'p', markdown: md }]);
+  const xml = readZipEntry(buf, 'word/document.xml') ?? '';
+  ok('含 < 的公式不报错', buf.subarray(0, 2).toString('hex') === '504b');
+  ok('含 < 的公式仍转成 OMML', /<m:oMath[ >]/.test(xml));
+  ok('文本里的 < 被转义', xml.includes('a&lt;b') || xml.includes('x&lt;y'), xml.slice(0, 300));
+  ok('公式后的正文还在', xml.includes('后面还有正文'));
 }
 
 // ---- 图片：结构还原插回的 data URI 图 ----

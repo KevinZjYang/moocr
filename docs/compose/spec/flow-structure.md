@@ -177,3 +177,4 @@ addPaths(PDF)            renderer    renderPdf() 同时产出 PageStructure
 - **图注会被导出两遍（踩坑）**：图片按图注插在段落之前，导出时又给 `<figure>` 配了 figcaption，于是图注出现了两次。改成导出侧判断「紧随其后的段落是不是同一条图注」，是就不出 figcaption。
 - **keep 模式多出一张空白页（踩坑）**：第一页的页标签也带了 `pageBreakBefore`，Word/LibreOffice 会在文档开头先断一次页。修好后 3 页 PDF 导出的 DOCX 正好 3 页 —— 这条只有真的把 docx 转成 PDF 数页数才会发现。
 - **续接规则被测试样本"骗过"（评审发现）**：我原来把逗号、顿号当成句末标点，而 fixture 的断句恰好断在英文单词中间（"…continues on the"），测试全绿但中文最常见的断页位置（断在逗号上）根本不会续接。教训：断句规则的测试样本必须覆盖中文标点，英文 fixture 会掩盖这类错误。同一个评审还发现「上一页以列表收尾」会把下一页正文吸进列表项 —— 排除条件必须两侧都判。
+- **一条公式能把整份导出搞挂（用户实测发现）**：公式里出现裸 `<`（`a < b`）时，temml/mathml2omml 会把 `<` 原样写进 `<m:t>`，docx 交给 xmldom 解析报 `Invalid XML: attribute of <b<> without a value`，整个导出失败。修法是两层：`<m:t>` 内的文本先转义，`ImportedXmlComponent.fromXmlString` 外面再兜一层 try/catch（转不出来退回纯文本）。教训：`latexToOmml` 自己 try/catch 了，但**调用方随后还有一次 XML 解析**，那一步没兜住，等于前面的防护白做。

@@ -70,6 +70,18 @@ function loose(s: string): string {
   return s.replace(/<[^>]*>/g, '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
 }
 
+/**
+ * OMML 塞进 docx 时还要被 xmldom 解析一次，解析失败会抛异常 ——
+ * 一条公式写得不对不能把整份文档的导出拖垮，所以这里兜住，调用方退回纯文本。
+ */
+function ommlComponent(omml: string): ImportedXmlComponent | null {
+  try {
+    return ImportedXmlComponent.fromXmlString(withMathNs(omml));
+  } catch {
+    return null;
+  }
+}
+
 /** 把一段纯文本按 **粗体** / *斜体* / `代码` 拆成 TextRun */
 function styledRuns(text: string, base: { font?: string; size?: number } = {}): TextRun[] {
   const runs: TextRun[] = [];
@@ -102,7 +114,8 @@ async function inlineRuns(text: string, base: { font?: string; size?: number } =
       continue;
     }
     const omml = await latexToOmml(part.text, false);
-    if (omml) runs.push(ImportedXmlComponent.fromXmlString(withMathNs(omml)));
+    const comp = omml ? ommlComponent(omml) : null;
+    if (comp) runs.push(comp);
     else runs.push(new TextRun({ text: `$${part.text}$`, font: MONO, ...base }));
   }
   return runs.length ? runs : [new TextRun({ text: '', ...base })];
@@ -133,10 +146,11 @@ async function mathParagraphs(tex: string): Promise<Paragraph[]> {
 
   for (const row of rows) {
     const omml = await latexToOmml(row, true);
-    if (omml) {
+    const comp = omml ? ommlComponent(omml) : null;
+    if (comp) {
       out.push(
         new Paragraph({
-          children: [ImportedXmlComponent.fromXmlString(withMathNs(omml))],
+          children: [comp],
           alignment: AlignmentType.CENTER,
           spacing: { before: 120, after: 120 },
         })
