@@ -1,11 +1,17 @@
 /**
  * 极简 Markdown 渲染器：只支持模型实际会输出的结构。
  *
- * 安全边界：全文走 React 元素，唯一用 innerHTML 的是表格，而且必须先过
- * sanitizeTableHtml —— 只允许 table/thead/tbody/tr/th/td + colspan/rowspan。
+ * 公式走 temml（LaTeX → MathML，离线、不联网、无需额外字体），
+ * 渲染不出来就退回原文，不能让一条坏公式把整页预览搞挂。
+ *
+ * 安全边界：全文走 React 元素，两处 innerHTML 例外——
+ *   1. 表格：必须先过 sanitizeTableHtml，只允许 table/thead/tbody/tr/th/td + colspan/rowspan；
+ *   2. 公式：只允许 temml 产出的 MathML，过 sanitizeMath 去掉脚本与链接。
  * 模型输出是不可信数据，不做白名单就等于在 Electron 里执行任意 HTML。
  */
 import React from 'react';
+import temml from 'temml';
+import 'temml/dist/Temml-Local.css';
 
 const CELL_TAGS = /^<(\/?)(table|thead|tbody|tr|th|td)((?:\s+(?:colspan|rowspan|class)="[^"]*")*)\s*(\/?)>$/;
 
@@ -29,10 +35,49 @@ export function sanitizeTableHtml(html: string): string | null {
   return bad ? null : out;
 }
 
-/** 行内：`code`、**粗体**、*斜体*、$公式$ */
+/**
+ * 公式 HTML 的白名单清洗。
+ *
+ * temml 的模板自己只产 MathML，但 `\text{}`、`\href{}` 这些入口吃的是模型文本，
+ * 所以照样去掉脚本、内联事件与链接（包一层链接在公式里没有意义）。
+ */
+export function sanitizeMath(html: string): string | null {
+  if (/<\s*(script|style|iframe|object|embed|link|meta)\b/i.test(html)) return null;
+  const cleaned = html
+    .replace(/<\s*a\b[^>]*>/gi, '')
+    .replace(/<\/\s*a\s*>/gi, '')
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s(?:href|src|xlink:href)\s*=\s*("javascript:[^"]*"|'javascript:[^']*')/gi, '');
+  return cleaned;
+}
+
+/** 同一页里同一条公式会重复渲染很多次（比如公式编号），结果按 tex 缓存 */
+const mathCache = new Map<string, string | null>();
+
+function renderMath(tex: string, display: boolean): string | null {
+  const src = tex.trim();
+  if (!src) return null;
+  const key = `${display ? 'd' : 'i'}:${src}`;
+  const hit = mathCache.get(key);
+  if (hit !== undefined) return hit;
+
+  let out: string | null = null;
+  try {
+    const html = temml.renderToString(src, { displayMode: display, throwOnError: false, annotate: false });
+    out = html && html.includes('<math') ? sanitizeMath(html) : null;
+  } catch {
+    out = null;
+  }
+
+  if (mathCache.size > 800) mathCache.clear();
+  mathCache.set(key, out);
+  return out;
+}
+
+/** 行内：`code`、**粗体**、*斜体*、$公式$、\(公式\) */
 function inline(text: string, keyBase: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\$[^$\n]+\$)/g;
+  const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\$[^$\n]+\$)|(\\\([\s\S]+?\\\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
@@ -43,7 +88,15 @@ function inline(text: string, keyBase: string): React.ReactNode[] {
     if (m[1]) nodes.push(<code key={k}>{tok.slice(1, -1)}</code>);
     else if (m[2]) nodes.push(<strong key={k}>{tok.slice(2, -2)}</strong>);
     else if (m[3]) nodes.push(<em key={k}>{tok.slice(1, -1)}</em>);
-    else nodes.push(<span key={k} className="math-inline">{tok}</span>);
+    else {
+      const tex = m[4] ? tok.slice(1, -1) : tok.slice(2, -2);
+      const html = renderMath(tex, false);
+      if (html) {
+        nodes.push(<span key={k} className="math-inline math-rendered" dangerouslySetInnerHTML={{ __html: html }} />);
+      } else {
+        nodes.push(<code key={k}>{tex}</code>);
+      }
+    }
     last = m.index + tok.length;
   }
   if (last < text.length) nodes.push(text.slice(last));
@@ -72,10 +125,18 @@ function renderBlock(block: string, idx: number, olStart = 1): React.ReactNode {
     return React.createElement(Tag, { key }, inline(heading[2], key));
   }
 
-  // 整块 LaTeX：\[ ... \]
-  if (/^\\\[[\s\S]*\\\]$/.test(block.trim()) || /^\$\$[\s\S]*\$\$$/.test(block.trim())) {
+  // 整块 LaTeX：\[ ... \] 或 $$ ... $$
+  const blockMath = block.trim().match(/^\\\[([\s\S]*)\\\]$|^\$\$([\s\S]*)\$\$$/);
+  if (blockMath) {
+    const tex = (blockMath[1] ?? blockMath[2] ?? '').trim();
+    const html = renderMath(tex, true);
+    if (html) {
+      return (
+        <div key={key} className="math-block math-rendered" dangerouslySetInnerHTML={{ __html: html }} />
+      );
+    }
     return (
-      <pre key={key} className="math-block">
+      <pre key={key} className="math-block" title="这条公式渲染失败，按原文显示">
         {block.trim()}
       </pre>
     );

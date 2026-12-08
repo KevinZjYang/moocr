@@ -700,6 +700,13 @@ main > * {
   color: var(--math-fg);
 }
 
+/* 渲染成 MathML 之后不再走等宽字体与源码配色 */
+.markdown .math-inline.math-rendered {
+  font-family: inherit;
+  font-size: 1.02em;
+  color: inherit;
+}
+
 .math-block {
   margin: 0.9em 0;
   padding: 10px 14px;
@@ -713,6 +720,30 @@ main > * {
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* 公式渲染成功：不再套"源码盒子"，让它像正文里的公式那样排版 */
+.math-block.math-rendered {
+  margin: 1.1em 0;
+  padding: 0;
+  background: transparent;
+  border-left: 0;
+  border-radius: 0;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  color: inherit;
+  text-align: center;
+  white-space: normal;
+  word-break: normal;
+}
+
+.markdown math {
+  font-size: 1.05em;
+}
+
+.markdown math[display='block'] {
+  margin: 0.2em 0;
 }
 
 .table-wrap {
