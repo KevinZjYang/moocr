@@ -4,6 +4,7 @@ import type {
   DownloadProgress,
   RuntimeStatus,
 } from '../../../packages/runtime/src/index.ts';
+import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 export interface IdentifyTarget {
   label: string;
@@ -46,8 +47,10 @@ export interface Api {
   >;
   export(req: {
     format: 'md' | 'html' | 'docx';
-    pages: { label: string; markdown: string }[];
+    pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
     defaultName?: string;
+    /** keep = 保留原分页；merge（默认）= 跨页续接 */
+    pageMode?: 'merge' | 'keep';
     savePath?: string;
   }): Promise<{ ok: true; path: string } | { ok: false; error?: string; canceled?: boolean }>;
   reveal(filePath: string): Promise<void>;

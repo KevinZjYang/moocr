@@ -36,12 +36,23 @@ function inline(text: string): string {
 }
 
 interface Block {
-  kind: 'table' | 'math' | 'code' | 'heading' | 'ul' | 'ol' | 'p';
+  kind: 'table' | 'math' | 'code' | 'heading' | 'ul' | 'ol' | 'image' | 'page' | 'p';
   level?: number;
   lines?: string[];
   html?: string;
   text?: string;
+  /** image 块：alt 是图注，src 是 data URI */
+  alt?: string;
+  src?: string;
 }
+
+/** `![alt](src)` 独占一行 */
+const IMAGE_LINE = /^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$/;
+/**
+ * 页锚点 `<!-- page 3: sample.pdf p3 -->`。
+ * 格式由 packages/layout/src/assemble.ts 的 pageAnchor() 产生，两边必须一致。
+ */
+const PAGE_ANCHOR_LINE = /^<!--\s*page\s+(\d+)\s*:\s*([\s\S]*?)\s*-->\s*$/;
 
 /** 导出给 docx 等其它格式复用，避免分块规则分叉。 */
 export function splitBlocks(markdown: string): Block[] {
@@ -120,6 +131,22 @@ export function splitBlocks(markdown: string): Block[] {
       continue;
     }
 
+    // 图片独占一行（结构还原时插回的图表）
+    const image = line.match(IMAGE_LINE);
+    if (image) {
+      blocks.push({ kind: 'image', alt: image[1], src: image[2] });
+      i++;
+      continue;
+    }
+
+    // 页锚点（多页组装时插入）
+    const anchor = line.match(PAGE_ANCHOR_LINE);
+    if (anchor) {
+      blocks.push({ kind: 'page', level: Number(anchor[1]), text: anchor[2] });
+      i++;
+      continue;
+    }
+
     if (/^\s*[-*+]\s+/.test(line)) {
       const buf: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -147,6 +174,8 @@ export function splitBlocks(markdown: string): Block[] {
       !/^\s*<table[\s>]/i.test(lines[i]) &&
       !/^\s*(\\\[|\$\$|```)/.test(lines[i]) &&
       !/^(#{1,6})\s+/.test(lines[i]) &&
+      !IMAGE_LINE.test(lines[i]) &&
+      !PAGE_ANCHOR_LINE.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i])
     ) {
@@ -158,11 +187,20 @@ export function splitBlocks(markdown: string): Block[] {
   return blocks;
 }
 
-function renderBlocks(markdown: string): string {
+/** 去掉标点与空白，只用于比较两段文字是不是同一句话 */
+function looseText(s: string): string {
+  return s.replace(/<[^>]*>/g, '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+}
+
+function renderBlocks(markdown: string, pageMode: PageMode): string {
   const out: string[] = [];
+  const blocks = splitBlocks(markdown);
   // 有序列表常被空行拆成多块，跨块延续编号，否则会渲染成 1. 1. 1.
   let olNext = 1;
-  for (const b of splitBlocks(markdown)) {
+  // 第一页的标签不能加强制分页，否则打印时前面会多出一张空白页
+  let pageSeen = 0;
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const b = blocks[bi];
     if (b.kind === 'heading') olNext = 1;
     switch (b.kind) {
       case 'table':
@@ -177,6 +215,24 @@ function renderBlocks(markdown: string): string {
       case 'heading':
         out.push(`<h${b.level}>${inline(b.text ?? '')}</h${b.level}>`);
         break;
+      case 'image': {
+        // data URI 里的 base64 不含 & 与引号，escape 仍照做以防模型写出奇怪的东西
+        const alt = escapeHtml(b.alt ?? '');
+        // 图片是按图注插入的，紧随其后的段落往往就是那条图注本身：
+        // 这种情况不再输出 figcaption，否则图注会出现两遍
+        const next = blocks[bi + 1];
+        const nextText = next && next.lines ? next.lines.join('\n') : '';
+        const duplicated = !!alt && !!nextText && looseText(nextText) === looseText(b.alt ?? '');
+        const cap = alt && !duplicated ? `<figcaption>${alt}</figcaption>` : '';
+        out.push(`<figure><img src="${escapeHtml(b.src ?? '')}" alt="${alt}">${cap}</figure>`);
+        break;
+      }
+      case 'page': {
+        const cls = pageMode === 'keep' && pageSeen > 0 ? 'page-label page-break' : 'page-label';
+        pageSeen++;
+        out.push(`<div class="${cls}" data-page="${b.level ?? 0}">${escapeHtml(b.text ?? '')}</div>`);
+        break;
+      }
       case 'ul':
         out.push(`<ul>${(b.lines ?? []).map((l) => `<li>${inline(l)}</li>`).join('')}</ul>`);
         break;
@@ -262,8 +318,12 @@ pre.code code { background: none; padding: 0; }
 .math-inline, .math-block { font-family: "Cambria Math", "Latin Modern Math", serif; }
 .math-block { margin: 1em 0; padding: 10px 14px; background: #f8f9fb; border-left: 3px solid #d0d5dd;
   white-space: pre-wrap; overflow-x: auto; }
+figure { margin: 1.2em 0; text-align: center; }
+figure img { max-width: 100%; height: auto; }
+figcaption { margin-top: .5em; font-size: .88em; color: #6b7280; }
 .page-sep { margin: 3em 0 1.5em; border: 0; border-top: 1px dashed #c8ccd2; }
 .page-label { font-size: .8em; color: #8b939f; letter-spacing: .04em; text-transform: uppercase; }
+.page-label.page-break { break-before: page; page-break-before: always; padding-top: 1em; }
 @media (prefers-color-scheme: dark) {
   body { background: #16181c; color: #e6e8eb; }
   th, td { border-color: #3a4048; } th { background: #22262c; }
@@ -273,30 +333,20 @@ pre.code code { background: none; padding: 0; }
 }
 `;
 
-export interface HtmlPage {
-  label: string;
-  markdown: string;
-}
+export type PageMode = 'merge' | 'keep';
 
-export interface HtmlOptions {
+export interface HtmlDoc {
+  /** 已组装好的正文（含页锚点、图片、标题标记） */
+  markdown: string;
   title?: string;
-  /** 多页时是否插入分页标签（默认 true） */
-  pageLabels?: boolean;
+  /** keep = 每页另起一页 */
+  pageMode?: PageMode;
 }
 
 /** 导出为独立可打开的 HTML 文件（无外链、无脚本）。 */
-export function toHtml(pages: HtmlPage[], opts: HtmlOptions = {}): string {
-  const { title = 'moocr 识别结果', pageLabels = true } = opts;
-  const multi = pages.length > 1;
-  const body = pages
-    .map((p, idx) => {
-      const inner = renderBlocks(p.markdown);
-      if (!multi) return inner;
-      const head = pageLabels ? `<div class="page-label">${escapeHtml(p.label)}</div>` : '';
-      const sep = idx > 0 ? '<hr class="page-sep">' : '';
-      return `${sep}${head}\n${inner}`;
-    })
-    .join('\n');
+export function toHtml(doc: HtmlDoc): string {
+  const { markdown, title = 'moocr 识别结果', pageMode = 'merge' } = doc;
+  const body = renderBlocks(markdown, pageMode);
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">

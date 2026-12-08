@@ -3,8 +3,12 @@
  * 重点：文本必须 escape、表格标签必须原样保留、docx 必须是合法 zip。
  */
 import zlib from 'node:zlib';
+import fs from 'node:fs';
+import path from 'node:path';
 import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../src/index.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '../../..');
 
 /** 从内存里的 zip 取一个条目（只需支持 stored / deflate，够读 docx） */
 function readZipEntry(zip: Buffer, name: string): string | null {
@@ -77,8 +81,18 @@ function eq(name: string, actual: unknown, expected: unknown): void {
     { label: 'p1', markdown: 'one' },
     { label: 'p2', markdown: 'two' },
   ]);
-  ok('md multi has labels', multi.includes('## p1') && multi.includes('## p2'));
-  ok('md multi has rule', multi.includes('\n---\n'));
+  ok('md multi 用页锚点标页码', multi.includes('<!-- page 1: p1 -->') && multi.includes('<!-- page 2: p2 -->'), multi);
+  ok('md multi 不再拿文件名冒充标题', !multi.includes('## p1'), multi);
+
+  const kept = toMarkdown(
+    [
+      { label: 'p1', markdown: 'one' },
+      { label: 'p2', markdown: 'two' },
+    ],
+    { pageMode: 'keep' }
+  );
+  ok('md keep 模式插分页分隔', kept.includes('\n\n---'), kept);
+  ok('md merge 模式不插分隔', !multi.includes('\n\n---'), multi);
 
   const withTitle = toMarkdown([{ label: 'p1', markdown: 'x' }], { title: 'T' });
   eq('md single ignores title', withTitle.trim(), 'x');
@@ -159,6 +173,30 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('docx 坏公式仍产出文件', buf.subarray(0, 2).toString('hex') === '504b');
   const xml = readZipEntry(buf, 'word/document.xml') ?? '';
   ok('docx 坏公式回退文本', xml.includes('undefinedmacro') || /<m:oMath[ >]/.test(xml));
+}
+
+// ---- 图片：结构还原插回的 data URI 图 ----
+// 用真实 fixture 的 PNG（结构还原产出的图就是 PNG 字节）
+{
+  const png = fs.readFileSync(path.join(ROOT, 'fixtures/synth/table-simple.png'));
+  const src = `data:image/png;base64,${png.toString('base64')}`;
+  const md = `Figure 1: embedded table screenshot\n\n![Figure 1: embedded table screenshot](${src})\n\n正文继续。`;
+
+  const html = toHtmlDocument([{ label: 'p1', markdown: md }]);
+  ok('html 输出 figure', html.includes('<figure>'), html.slice(0, 200));
+  ok('html 输出 img 且是 data URI', html.includes('src="data:image/png;base64,'), 'no data uri');
+  ok('html 图注进 figcaption', html.includes('<figcaption>Figure 1: embedded table screenshot</figcaption>'));
+  ok('html 图片不进正文段落', !/<p>!\[/.test(html));
+
+  const docx = await toDocxBuffer([{ label: 'p1', markdown: md }]);
+  const xml = readZipEntry(docx, 'word/document.xml') ?? '';
+  ok('docx 嵌入图片对象', /<w:drawing/.test(xml) && /a:blip/.test(xml), xml.slice(0, 300));
+  ok('docx 打包了 media 文件', docx.includes(Buffer.from('word/media/', 'utf8')));
+  ok('docx 图注是独立段落', xml.includes('Figure 1: embedded table screenshot'));
+
+  // 图注在但没有图（扫描件/早期结果）：留可见标记，不能崩
+  const noImage = await toDocxBuffer([{ label: 'p2', markdown: '![正文里的图]()' }]);
+  ok('docx 无图时不崩', noImage.subarray(0, 2).toString('hex') === '504b');
 }
 
 console.log(`${passed} passed, ${fails.length} failed`);

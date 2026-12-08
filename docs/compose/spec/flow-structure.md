@@ -1,0 +1,153 @@
+---
+feature: flow-structure
+status: designed
+updated: 2026-02-14
+source: feat/flow-structure
+---
+
+# 流式文档结构保真
+
+## Report
+[Not finalized yet]
+
+## [S1] Problem
+
+PDF 识别结果导出成文档后"结构丢了"，用户的原话是"原 PDF 文件的版式会丢失"。落到代码上是四处具体的损失：
+
+1. **标题层级全是平的。** 模型从不输出 `#`（实测 `out/mix-en-zh.md` 的「1. 引言 Introduction」是纯文本、`out/dense-equations.md` 29 行无一个标题、`out/zh-two-col.md` 整页并成一段）。而导出层反过来拿文件名当标题：`packages/exporters/src/index.ts:26` 给每页套 `## {label}`，等于往文档结构里掺进让标题全部同级、混入「x.pdf p3」这种噪声。
+2. **图表整个消失。** `document` prompt 只要正文（`packages/core/src/prompts.ts:9`），模型不吐图片、不吐占位，`docs/CAPABILITY.md` §2 D 级也确认它不输出任何坐标。于是导出物里图注文字在、图没了，读者不知道那里原本有张图。
+3. **跨页处结构被撕断。** 每页单独识别（`apps/renderer/src/pdf.ts` → `runPage`），上一页末尾的半句和下一页开头的半句各自成段，跨页表格各成一张表。
+4. **DOCX 没有分页。** `packages/exporters/src/docx.ts:245` 只插一段灰色页标签，正文从头流到尾。
+
+结论：问题不在导出格式，而在**模型输出里本来就没有结构信息**。要补结构，必须从 PDF 本身取。
+
+## [S2] Design
+
+### [S2.1] 结构提示 PageStructure 的来源与形状
+
+pdfjs 已经是依赖，拆页时已持有 `PDFDocumentProxy`（`apps/renderer/src/pdf.ts:38`）。同一趟里多抽两样东西，落成纯数据 `PageStructure`：
+
+```ts
+interface StructureLine { text: string; size: number; x: number; y: number; width: number }
+interface StructureImage { index: number; dataUrl: string; width: number; height: number; areaRatio: number }
+interface PageStructure {
+  hasTextLayer: boolean;   // false = 扫描件/纯图片，无结构提示
+  pageWidth: number; pageHeight: number;
+  lines: StructureLine[];
+  images: StructureImage[];
+}
+```
+
+- `size` 取 `textContent` item 的 `Math.hypot(transform[2], transform[3])`。实测探针对 22/15/13/10/9 pt 分档干净可辨。
+- 不加粗体标记：粗体需要从字体资源名反查，可靠度低，而层级判定只靠字号与编号（见 S2.2）就够了。
+- 图片：遍历 `getOperatorList()`，在 `OPS.paintImageXObject` / `paintInlineImageXObject` 处记 `index`，用 `page.objs.get(objId)` 取位图，转 canvas → PNG dataURL。
+  - 位图有两种形态：node 侧（无画布）是原始像素（`kind=2/3` + `data`），渲染进程里 pdfjs 走 worker + 离屏画布给的是 `ImageBitmap`。编码器两种都要认。
+  - 过滤：`areaRatio < 0.02`（图标、分隔线、页眉 logo）丢弃；同一 `objId` 只取一次；单页最多 20 张。
+  - 没有文本层时，铺满整页（`areaRatio > 0.8`）的那张图是这一页的扫描稿本身，不是插图，丢弃。
+  - 缩放：最长边压到 1600 px，与拆页光栅化的口径一致，避免导出物被大图撑爆。
+- 结构提示**只来自 PDF**。图片文件与扫描件 `hasTextLayer=false`、`images=[]`，走启发式兜底。
+
+### [S2.2] 标题层级推断（纯函数）
+
+`packages/layout/src/headings.ts`，输入多页 `PageStructure`，输出每页一组 `HeadingHint { level: 1|2|3; text: string; source }`。
+
+判定优先级 **编号 > 字号 > 模式**（编号带语义，比字号稳）：
+
+- 正文字号 = 全文档 `lines` 里出现次数最多的 `size`（并列取小）。
+- 字号档：`size >= body * 1.12` 且 `width < pageWidth * 0.9` 的行是候选；把候选字号去重降序，第 1 档 → H1，第 2 档 → H2，第 3 档起 → H3（最多 3 级）。
+- 编号档：`^(\d+(?:\.\d+)*)[.、\s]` → 层级 = 点段数 + 1（`1` → H1，`1.1` → H2）；`^第[一二三四五六七八九十百]+[章篇]` → H1；`^第[…]+节` → H2。编号档与字号档冲突时取编号档。
+- 无文本层兜底：`^(摘要|Abstract|关键词|Keywords|引言|前言|绪论|结论|参考文献|References|附录|致谢)\b` → H1；短行（< 24 字）且无句末标点 → H2。仅有字号信息时不启用短行规则。
+- 文档级修正：若首页存在「不编号的最大字号标题」，它就是文档标题（论文题目/封面标题），其余标题整体下沉一级。否则「Document Title」和「1 Introduction」会都落在 H1，层级被压平。
+- 有序列表保护：相邻且编号连续（n、n+1）的短段视为有序列表，不参与兜底提升 —— 只看「下一段」会漏掉列表最后一项。
+
+提升到 markdown：`promoteHeadings(markdown, hints)` 对每条 hint 在段落里做归一化匹配（去空白、去 markdown 前缀、全角转半角、只保留字母数字汉字）。
+
+匹配条件（比"相似度阈值"更严、更可预测）：
+- 段落归一化文本必须**以**候选标题开头（仅"包含"不算）；
+- 段落长度不超过 max(2 × 标题长度, 60 字) —— 模型常把标题和后面的正文并进一段，这时加 `#` 会把正文也变成标题。
+
+### [S2.3] 图片插回与占位
+
+`packages/layout/src/figures.ts`。图注行 = `lines` 里匹配 `^(图|圖|Figure|Fig\.|Table|表)\s*\d+` 的行，按 `y` 降序排成阅读顺序。
+
+- 图片数与图注数相等 → 按 `index` / 阅读顺序一一配对。
+- 不等 → 图片按序追加到该页末尾，标记未匹配图注。
+- 插入位置：在 markdown 里找到匹配该图注文本的段落，插在它**之前**；找不到则该图落到页末。
+- 落成 markdown 图片语法 `![图注](data:image/png;base64,…)`。三个导出格式共用同一份表示：
+  - HTML → `<figure><img><figcaption>`
+  - DOCX → `ImageRun`（base64 解码成 Buffer，尺寸从 PNG 的 IHDR 读，宽上限 560 px）
+  - Markdown → 原样保留 data URI（自包含优先，不为图片另建资产目录）
+- 图注去重：图片是按图注插入的，紧随其后的段落通常就是那条图注本身。这时 HTML/DOCX 不再输出 figcaption，否则图注会出现两遍。
+- 抽不到图（扫描件）但存在图注 → 在图注段落前插一行可见占位：`[图 · p3 原页有图，本页没有可抽取的内嵌图片]`。
+
+### [S2.4] 跨页续接与分页开关
+
+`packages/layout/src/assemble.ts`。导出时按页序扫描，规则只有两条，其余一律不动：
+
+- **段落续接**：上页最后一块是段落且末字符不在 `。．.！!？?…；;：:` 与右引号/右括号集合里；下页第一块也是段落（不是标题、列表、表格、图片、图注）→ 拼接成一段。连接符：两侧都是 CJK 时不加空格，英文补一个空格，连字符断词（`informa-` + `tion`）直接接上。
+- **表格续接**：上页最后一块是表格，下页第一块也是表格，列数相同，且下页首行单元格文本与本页首行逐格一致（跨页重复表头）→ 丢掉下页首行，其余行接到本页表格的 `</tbody>` 之前。
+- 图注块不参与续接：图注天然没有句末标点，不加这条会把它和下一页正文粘成一句。
+
+开关 `pageMode: 'merge' | 'keep'`，默认 `merge`（用户已确认）：
+
+| | merge（默认） | keep |
+|---|---|---|
+| 跨页续接 | 执行 | 不执行 |
+| Markdown | `<!-- page N: label -->` 注释 | 同左，且注释后加 `---` |
+| HTML | 灰色 `.page-label` | 同左，且（除首页外）该标签 `page-break-before: always` |
+| DOCX | 灰色小字页标签 | 同左，且（除首页外）该段 `pageBreakBefore: true` |
+
+第一页的页标签不能加分页符，否则打印/打开时前面会多出一张空白页。keep 模式导出的页数因此正好等于源页数（实测 3 页 PDF → 3 页 DOCX）。
+
+页锚点位置：续接发生时页锚点留在原位，也就是落在合并后的段落之后。合并段落的起点归属于前一页，锚点之后的文字才属于后一页 —— 页码依然单调递增，追溯不串页。
+
+### [S2.5] 页锚点与假标题的退场
+
+多页导出不再用 `## {label}` 当分段（`packages/exporters/src/index.ts:26` 的现行行为）。改为 `<!-- page N: label -->` 一行注释承载页码与来源，三种格式各自渲染成灰色小字。单页导出不插锚点。
+
+这样既去掉了"文件名冒充标题"的噪声，又保住了"这段文字来自哪一页"的可追溯性。
+
+### [S2.6] 数据流与接口
+
+结构提示**不进识别结果、不进缓存**，只在导出时使用（用户已确认）。链路：
+
+```
+addPaths(PDF)            renderer    renderPdf() 同时产出 PageStructure
+  → Item.structure                   挂在列表项上，生命周期同界面
+  → api.export({pages:[{label, markdown, structure}], pageMode})
+  → ipcMain 'export'      main        assembleDocument() + 既有导出器
+  → toMarkdown / toHtmlDocument / toDocxBuffer
+```
+
+- `packages/layout` 只放纯函数与类型，不 import pdfjs —— 这样能在 node 里直接单测。pdfjs 的对象以「形状」注入（`extract.ts` 的 `PdfPageLike`），node 探针与渲染进程各自传自己的 pdfjs 构建。
+- 渲染进程运行时引入 `extract.ts`（提取必须发生在有 pdfjs 的地方），推断/插图/组装仍只在主进程导出时执行。
+- `ExportPage` 增加可选 `structure?: PageStructure`；`ExportOptions` 增加 `pageMode?: 'merge' | 'keep'`。
+- `packages/postprocess/src/html.ts` 的 `splitBlocks` 新增两种块：`image`（`![alt](src)`）与 `page`（页锚点注释），HTML/DOCX 两个导出器各自实现渲染。
+- `identify` 的 IPC 与 `PageResult` 形状不变；`packages/cli` 不涉及（只处理图片、不导出）。
+
+## [S3] Out of Scope
+
+- **不做原页还原**：不生成"原页位图 + 文本层叠合"的可搜索 PDF，也不做绝对定位的版式重建。用户选的是流式增强。
+- **不引入版面检测模型**（PP-DocLayout 一类）。扫描件的标题只能靠正则 + 编号，识别不到就保持现状。
+- **不做字符级/块级坐标对照高亮**：模型无坐标（`docs/CAPABILITY.md` §2 D 级），此限制不变。
+- **结果区不显示富化后内容**：富化只发生在导出，界面仍是模型原文。
+- **不合并跨页公式块**：公式块跨页切分罕见，且合并后 LaTeX 可能不合法。
+- **不为 Markdown 导出另建资产目录**：图片以 data URI 内联，20 页带图纸的 md 会偏大，这是刻意的自包含取舍。
+- 繁体保留、竖排保真、韩语、跨页表格的**列结构变化**等既有能力限制不变。
+
+## Tasks
+
+- [ ] T1: `PageStructure` 抽取（`apps/renderer/src/pdf.ts` + 新 fixture） — acceptance: 探针脚本对 `fixtures/synth/layout-3p.pdf` 输出两页的行数与字号分档（22/15/13/10/9 pt 各归其位），图片 dataURL 非空；对 `fixtures/synth/sample-3p.pdf`（纯图片 PDF）报告 `hasTextLayer=false` 且 `images=[]` (covers: S2.1)
+- [ ] T2: 标题推断与提升（`packages/layout/src/headings.ts`） — acceptance: `packages/layout/test/run.ts` 断言 22/15/13 pt 三层被推断为 H1/H2/H3、无 `#` 的 markdown 提升后含三行标题、正文段不被提升、`2.1 实验` 按编号判为 H2、`参考文献` 判为 H1、超长混合段落被安全阀跳过 (covers: S2.2)
+- [ ] T3: 图片插回与三格式渲染（`packages/layout/src/figures.ts` + `splitBlocks` 的 `image` 块 + html/docx 渲染） — acceptance: md 产物含 `![Figure 1:` 且 src 是 data URI；html 产物含 `<figure>` 与 `<figcaption>`；docx 解压后 `word/media/` 至少 1 个文件；扫描件导出含 `[图 · p` 占位 (covers: S2.3)
+- [ ] T4: 跨页续接与 `pageMode`（`packages/layout/src/assemble.ts`） — acceptance: 构造跨页断句在 merge 下并成一段且句子只出现一次、keep 下保持两段；跨页重复表头在 merge 下合并为一张表且表头只出现一次；keep 模式 docx 含分页标记 (covers: S2.4)
+- [ ] T5: IPC 与 UI 开关（`apps/desktop/src/main.ts` 导出处理 + `App.tsx` 勾选项 + preload 类型） — acceptance: 导出下拉出现「保留原分页」勾选，勾选后导出的 docx 页数等于源页数（转 PDF 数页验证），不勾则页数更少 (covers: S2.6)
+- [ ] T6: fixture 生成脚本 + 端到端脚本 + 文档（`scripts/m7-make-layout-pdf.py`、`scripts/m7-export-e2e.mjs`、README） — acceptance: 一条命令产出三种格式并对 T3/T4 的关键结构做断言；README 补一段说明与已知限制 (covers: S2.3, S2.4)
+
+## Journey log
+
+- **为什么不走"原页叠字/版面重建"**：那两条路能让观感更接近原件，但需要每页多次 OCR 或引入版面模型；已测绘数据（`docs/CAPABILITY.md` §1.2）显示 prefill 随像素超线性增长，按块切分会把单页成本推高一个量级。用户明确选了"不要还原原页，但结构别丢"，所以本轮只补结构。
+- **为什么结构提示不做缓存**：`ResultCache` 是按图片内容寻址的（`apps/desktop/src/result-cache.ts:40`），结构提示来自 PDF 而非位图，塞进缓存会让带图文档的缓存体积翻几倍。它在打开时重算是毫秒级，不值得为它改缓存键。
+- **位图在两种环境里形态不同（踩坑）**：node 里 `page.objs.get()` 给的是原始像素，渲染进程里走 worker + 离屏画布给的是 `ImageBitmap`。只按原始像素写，界面上跑出来就是"标题回来了、图没了"，而且日志里看不出错 —— 叶子节点返回 null 被静默跳过。教训：图片抽取必须在真实渲染进程里验证一次，纯 node 测试会给出假绿灯。
+- **图注会被导出两遍（踩坑）**：图片按图注插在段落之前，导出时又给 `<figure>` 配了 figcaption，于是图注出现了两次。改成导出侧判断「紧随其后的段落是不是同一条图注」，是就不出 figcaption。
+- **keep 模式多出一张空白页（踩坑）**：第一页的页标签也带了 `pageBreakBefore`，Word/LibreOffice 会在文档开头先断一次页。修好后 3 页 PDF 导出的 DOCX 正好 3 页 —— 这条只有真的把 docx 转成 PDF 数页数才会发现。

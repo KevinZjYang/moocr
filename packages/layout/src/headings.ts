@@ -1,0 +1,256 @@
+/**
+ * 标题层级推断与提升。
+ *
+ * 模型从不输出 `#`（实测 out/mix-en-zh.md 的「1. 引言」是纯文本），
+ * 所以标题只能从 PDF 文字层反推：字号分档 + 编号语义 + 无文字层时的模式兜底。
+ *
+ * 贯穿始终的原则是「宁可少提，不可错提」：把正文错标成标题，
+ * 比少一个标题更破坏文档结构。所有判定都有长度与标点的安全阀。
+ */
+import type { PageStructure } from './types.ts';
+import {
+  existingHeadingLevel,
+  isStructuralBlock,
+  normalizeText,
+  splitParagraphs,
+  stripHeadingMark,
+} from './paragraphs.ts';
+
+export interface HeadingHint {
+  level: 1 | 2 | 3;
+  /** 来自文字层的原文 */
+  text: string;
+  source: 'numbering' | 'size' | 'pattern';
+}
+
+/** 归一化后比较（标点与空白全部丢弃）；与 paragraphs.normalizeText 同一实现 */
+export const normalizeHeading = normalizeText;
+
+/** 句末标点：出现在末尾说明这是一段话，不是标题 */
+const TERMINAL = /[。．.！!？?…；;：:,，、）)\]】」』"'”’]$/;
+/** `1`、`1.2`、`1.2.3` 开头的编号标题 */
+const NUMBERING = /^(\d+(?:\.\d+)*)[.、)）]?(?:\s+|(?=[^\d.\s]))/;
+const CN_CHAPTER = /^第[一二三四五六七八九十百零〇\d]+[章篇部]/;
+const CN_SECTION = /^第[一二三四五六七八九十百零〇\d]+节/;
+const KNOWN_HEADINGS =
+  /^(摘要|abstract|关键词|关键字|key\s?words?|引言|前言|绪论|导论|结论|结语|结束语|参考文献|references|bibliography|附录|致谢|acknowledg)/i;
+
+/** 标题候选的最大长度；再长基本是正文 */
+const MAX_HEADING_CHARS = 60;
+
+/**
+ * 归一化：只保留字母、数字与汉字。
+ * 「1. Introduction」与模型转写出的「1、Introduction」要能对上，所以标点与空白全部丢弃。
+ */
+
+/** 全文档正文字号：出现行数最多的字号，并列取小的那个。 */
+export function bodyFontSize(pages: PageStructure[]): number {
+  const counts = new Map<number, number>();
+  for (const p of pages) {
+    if (!p.hasTextLayer) continue;
+    for (const l of p.lines) counts.set(l.size, (counts.get(l.size) ?? 0) + 1);
+  }
+  let best = 0;
+  let bestCount = -1;
+  for (const [size, count] of counts) {
+    if (count > bestCount || (count === bestCount && size < best)) {
+      best = size;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+function numberingLevel(text: string): 1 | 2 | 3 | null {
+  if (CN_CHAPTER.test(text)) return 1;
+  if (CN_SECTION.test(text)) return 2;
+  const m = text.match(NUMBERING);
+  if (!m) return null;
+  const dots = (m[1].match(/\./g) ?? []).length;
+  return Math.min(3, dots + 1) as 1 | 2 | 3;
+}
+
+function clampLevel(n: number): 1 | 2 | 3 {
+  return Math.max(1, Math.min(3, Math.round(n))) as 1 | 2 | 3;
+}
+
+/** 一行能不能当标题候选：短、不以句末标点结尾、不是孤立符号 */
+function plausibleHeading(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 2 || t.length > MAX_HEADING_CHARS) return false;
+  if (TERMINAL.test(t)) return false;
+  if (!/[\p{L}\p{N}]/u.test(t)) return false;
+  return true;
+}
+
+/**
+ * 从多页结构推断每页的候选标题。
+ *
+ * 判定优先级：编号 > 字号 > （无文字层时的）模式兜底。
+ * 编号带语义，比字号稳；字号档只用来在没有编号时给出层级。
+ *
+ * 还有一个文档级修正：若首页存在「不编号的最大字号标题」，它就是文档标题
+ * （论文的题目、报告的封面标题），其余标题整体下沉一级 ——
+ * 否则「Document Title」和「1 Introduction」会都落在 H1，层级被压平。
+ */
+export function inferHeadings(pages: PageStructure[]): HeadingHint[][] {
+  const body = bodyFontSize(pages);
+  const raw: HeadingHint[][] = [];
+  const titleTexts = new Set<string>();
+
+  // 首页的最大字号、且不带编号的候选，认作文档标题
+  if (pages.length > 0 && pages[0].hasTextLayer && body > 0) {
+    const first = pages[0];
+    const limit = first.pageWidth > 0 ? first.pageWidth * 0.9 : Infinity;
+    const cands = first.lines.filter(
+      (l) => l.size >= body * 1.12 && l.width < limit && plausibleHeading(l.text)
+    );
+    const topSize = cands.reduce((m, l) => Math.max(m, l.size), 0);
+    for (const l of cands) {
+      if (l.size === topSize && !numberingLevel(l.text) && !CN_CHAPTER.test(l.text)) {
+        titleTexts.add(normalizeHeading(l.text));
+      }
+    }
+  }
+  const offset = titleTexts.size > 0 ? 1 : 0;
+
+  for (const page of pages) {
+    const hints: HeadingHint[] = [];
+    if (!page.hasTextLayer || body <= 0) {
+      raw.push(hints);
+      continue;
+    }
+
+    const limit = page.pageWidth > 0 ? page.pageWidth * 0.9 : Infinity;
+    const candidates = page.lines.filter(
+      (l) => l.size >= body * 1.12 && l.width < limit && plausibleHeading(l.text)
+    );
+
+    // 字号去重降序 → 第 1 档 H1、第 2 档 H2、其余 H3
+    const tiers = [...new Set(candidates.map((l) => l.size))].sort((a, b) => b - a);
+    const seen = new Set<string>();
+
+    for (const line of candidates) {
+      const key = normalizeHeading(line.text);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+
+      const byNumber = numberingLevel(line.text);
+      const base = byNumber ?? clampLevel(tiers.indexOf(line.size) + 1);
+      const isTitle = titleTexts.has(key);
+      const level = isTitle ? 1 : clampLevel(base + offset);
+      hints.push({ level, text: line.text, source: byNumber ? 'numbering' : 'size' });
+    }
+    raw.push(hints);
+  }
+
+  return raw;
+}
+
+/** 段首编号的首段数字，用于判断「连续编号」 */
+function leadingNumber(text: string): number | null {
+  const m = stripHeadingMark(text).match(/^(\d+)(?:[.、)）]|\s)/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * 连续编号的短段是有序列表，不是标题。
+ *
+ * 只看「下一段」会漏掉列表的最后一项（它后面没有下一项了），
+ * 所以先整体扫一遍，把相邻且编号连续的段落都标记出来。
+ */
+function markListLike(paragraphs: string[]): Set<number> {
+  const marked = new Set<number>();
+  for (let i = 0; i < paragraphs.length - 1; i++) {
+    const a = leadingNumber(paragraphs[i]);
+    const b = leadingNumber(paragraphs[i + 1]);
+    if (a === null || b === null) continue;
+    if (b !== a + 1) continue;
+    if (paragraphs[i].length > 80 || paragraphs[i + 1].length > 80) continue;
+    marked.add(i);
+    marked.add(i + 1);
+  }
+  return marked;
+}
+
+export interface PromoteOptions {
+  /**
+   * 没有字号线索时，是否允许按编号/常见标题词兜底。
+   * 扫描件只能靠它；有文字层的页默认也开着，但安全阀更严。
+   */
+  allowPattern?: boolean;
+}
+
+interface PendingParagraph {
+  text: string;
+  /** 同一段里的行，promote 时保留换行 */
+  level: number | null;
+}
+
+/**
+ * 把候选标题提升成 markdown 标题。
+ *
+ * 匹配条件（比"相似度阈值"更严、更可预测）：
+ *   1. 段落归一化文本必须**以**候选标题开头（不能只包含）；
+ *   2. 段落长度不超过 max(2 × 标题长度, 60 字) —— 模型常把标题和正文并成一段，
+ *      这时加 `#` 会把正文也变成标题，宁可不提。
+ */
+export function promoteHeadings(
+  markdown: string,
+  hints: HeadingHint[],
+  opts: PromoteOptions = {}
+): { markdown: string; promoted: number } {
+  const { allowPattern = true } = opts;
+  const byText = new Map<string, HeadingHint>();
+  for (const h of hints) {
+    const key = normalizeHeading(h.text);
+    if (key && !byText.has(key)) byText.set(key, h);
+  }
+
+  const paragraphs = splitParagraphs(markdown);
+  const plan: PendingParagraph[] = paragraphs.map((text) => ({ text, level: null }));
+  const listLike = markListLike(paragraphs);
+  let promoted = 0;
+
+  for (let i = 0; i < plan.length; i++) {
+    const p = plan[i];
+    if (p.level !== null || isStructuralBlock(p.text)) continue;
+    const firstLine = stripHeadingMark(p.text.split('\n')[0] ?? '');
+    const normPara = normalizeHeading(p.text);
+
+    // 1) 命中文字层推断出的标题
+    let hit: { level: 1 | 2 | 3 } | null = null;
+    for (const [key, hint] of byText) {
+      if (!normPara.startsWith(key)) continue;
+      const limit = Math.max(hint.text.length * 2, MAX_HEADING_CHARS);
+      if (p.text.length > limit) continue;
+      hit = { level: hint.level };
+      break;
+    }
+
+    // 2) 兜底：编号 / 常见标题词
+    if (!hit && allowPattern && plausibleHeading(firstLine)) {
+      const byNumber = numberingLevel(firstLine);
+      if (byNumber && !listLike.has(i)) {
+        hit = { level: byNumber };
+      } else if (KNOWN_HEADINGS.test(firstLine) && firstLine.length <= 24) {
+        hit = { level: 1 };
+      }
+    }
+
+    if (hit) {
+      p.level = hit.level;
+      promoted++;
+    }
+  }
+
+  const rebuilt = plan
+    .map((p) => {
+      if (p.level === null) return p.text;
+      const level = Math.max(p.level, existingHeadingLevel(p.text) || 1);
+      return `${'#'.repeat(level)} ${stripHeadingMark(p.text)}`;
+    })
+    .join('\n\n');
+
+  return { markdown: rebuilt + (markdown.endsWith('\n') ? '\n' : ''), promoted };
+}

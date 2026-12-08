@@ -16,6 +16,7 @@ import {
 import { RuntimeService, appRoot } from './runtime-service.ts';
 import type { ComponentId, RuntimeStatus } from '../../../packages/runtime/src/index.ts';
 import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../../../packages/exporters/src/index.ts';
+import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 const PRESETS: Record<string, number> = {
   fast: 1024,
@@ -472,8 +473,10 @@ ipcMain.handle(
     _e,
     req: {
       format: 'md' | 'html' | 'docx';
-      pages: { label: string; markdown: string }[];
+      pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
       defaultName?: string;
+      /** keep = 保留原分页（每页另起一页）；默认 merge = 跨页续接 */
+      pageMode?: 'merge' | 'keep';
       /** 仅自动化测试用：给了就跳过保存对话框（渲染进程受 CSP 与隔离约束，且内容只来自本机识别） */
       savePath?: string;
     }
@@ -481,6 +484,7 @@ ipcMain.handle(
     try {
       const pages = (req.pages ?? []).filter((p) => p && typeof p.markdown === 'string');
       if (pages.length === 0) return { ok: false, error: '没有可导出的内容' };
+      const opts = { title: '', pageMode: req.pageMode ?? 'merge' };
 
       const base = (req.defaultName ?? 'moocr').replace(/[\\/:*?"<>|]/g, '_');
       const ext = req.format;
@@ -505,11 +509,11 @@ ipcMain.handle(
 
       const title = base;
       if (req.format === 'md') {
-        await fs.promises.writeFile(target, toMarkdown(pages, { title }), 'utf8');
+        await fs.promises.writeFile(target, toMarkdown(pages, opts), 'utf8');
       } else if (req.format === 'html') {
-        await fs.promises.writeFile(target, toHtmlDocument(pages, { title }), 'utf8');
+        await fs.promises.writeFile(target, toHtmlDocument(pages, opts), 'utf8');
       } else {
-        const buf = await toDocxBuffer(pages, { title });
+        const buf = await toDocxBuffer(pages, opts);
         await fs.promises.writeFile(target, buf);
       }
       return { ok: true, path: target };

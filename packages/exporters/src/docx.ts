@@ -17,6 +17,7 @@ import {
   BorderStyle,
   Document,
   HeadingLevel,
+  ImageRun,
   ImportedXmlComponent,
   Packer,
   Paragraph,
@@ -26,9 +27,8 @@ import {
   TextRun,
   WidthType,
 } from 'docx';
-import { parseTableHtml, splitBlocks } from '../../postprocess/src/html.ts';
+import { parseTableHtml, splitBlocks, type PageMode } from '../../postprocess/src/html.ts';
 import { latexToOmml, splitInlineMath, withMathNs } from './math-omml.ts';
-import type { ExportPage, ExportOptions } from './index.ts';
 
 const HEADINGS = [
   HeadingLevel.HEADING_1,
@@ -41,8 +41,34 @@ const HEADINGS = [
 
 const MONO = 'Consolas';
 const SANS = 'Microsoft YaHei';
+/** 图片在 Word 里的最大宽度（px）≈ 14.8 cm，A4 默认页边距内安全 */
+const IMAGE_MAX_WIDTH = 560;
 
 type Run = TextRun | ImportedXmlComponent;
+
+/** `data:image/png;base64,...` → mime 与字节 */
+function parseDataUri(src: string): { mime: string; data: Buffer } | null {
+  const m = src.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+  if (!m) return null;
+  try {
+    return { mime: m[1].toLowerCase(), data: Buffer.from(m[2], 'base64') };
+  } catch {
+    return null;
+  }
+}
+
+/** 从 PNG 的 IHDR 里读原始尺寸（我们自己编码的图都是 PNG） */
+function pngSize(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 24 || buf.toString('ascii', 12, 16) !== 'IHDR') return null;
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/** 去掉标点与空白，只用于比较两段文字是不是同一句话 */
+function loose(s: string): string {
+  return s.replace(/<[^>]*>/g, '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+}
 
 /** 把一段纯文本按 **粗体** / *斜体* / `代码` 拆成 TextRun */
 function styledRuns(text: string, base: { font?: string; size?: number } = {}): TextRun[] {
@@ -168,13 +194,17 @@ async function tableFromHtml(html: string): Promise<Table | null> {
   });
 }
 
-async function blockChildren(markdown: string): Promise<(Paragraph | Table)[]> {
+async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Paragraph | Table)[]> {
   const out: (Paragraph | Table)[] = [];
   // 模型输出的有序列表常被空行拆成多个块（`1. 引言` / 空行 / 正文 / `2. 方法`），
   // 每块单独从 1 开始会变成「1. 1. 1.」。这里跨块延续编号，遇到非列表块才归零。
   let olNext = 1;
+  // 第一页的标签不能带 pageBreakBefore，否则文档开头会多出一张空白页
+  let pageSeen = 0;
+  const blocks = splitBlocks(markdown);
 
-  for (const b of splitBlocks(markdown)) {
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const b = blocks[bi];
     if (b.kind === 'heading') olNext = 1;
 
     switch (b.kind) {
@@ -187,6 +217,53 @@ async function blockChildren(markdown: string): Promise<(Paragraph | Table)[]> {
       case 'math':
         out.push(...(await mathParagraphs(b.text ?? '')));
         break;
+      case 'image': {
+        const parsed = parseDataUri(b.src ?? '');
+        const size = parsed ? pngSize(parsed.data) : null;
+        if (!parsed || !size) {
+          // 图注还在但图没了（早期结果或异常数据）：至少留一个可见标记
+          out.push(
+            new Paragraph({
+              children: [new TextRun({ text: b.alt ? `[图] ${b.alt}` : '[图]', font: SANS, color: '6B7280', size: 18 })],
+              alignment: AlignmentType.CENTER,
+              spacing: { before: 160, after: 160 },
+            })
+          );
+          break;
+        }
+        const scale = Math.min(1, IMAGE_MAX_WIDTH / size.width);
+        out.push(
+          new Paragraph({
+            children: [
+              new ImageRun({
+                type: 'png',
+                data: parsed.data,
+                transformation: {
+                  width: Math.round(size.width * scale),
+                  height: Math.round(size.height * scale),
+                },
+              }),
+            ],
+            alignment: AlignmentType.CENTER,
+            spacing: { before: 160, after: b.alt ? 40 : 160 },
+          })
+        );
+        // 图片与紧随其后的段落是同一句图注时，只保留段落，避免图注出现两遍
+        const nextBlock = blocks[bi + 1];
+        const nextText = nextBlock && nextBlock.lines ? nextBlock.lines.join('\n') : '';
+        const duplicated =
+          !!b.alt && !!nextText && loose(nextText) === loose(b.alt);
+        if (b.alt && !duplicated) {
+          out.push(
+            new Paragraph({
+              children: [new TextRun({ text: b.alt, italics: true, size: 18, color: '6B7280', font: SANS })],
+              alignment: AlignmentType.CENTER,
+              spacing: { after: 160 },
+            })
+          );
+        }
+        break;
+      }
       case 'code':
         for (const line of (b.text ?? '').split('\n')) {
           out.push(new Paragraph({ children: [new TextRun({ text: line, font: MONO, size: 20 })] }));
@@ -201,6 +278,26 @@ async function blockChildren(markdown: string): Promise<(Paragraph | Table)[]> {
           })
         );
         break;
+      case 'page': {
+        const breakHere = pageMode === 'keep' && pageSeen > 0;
+        pageSeen++;
+        out.push(
+          new Paragraph({
+            children: [
+              new TextRun({
+                text: b.text ? `p${b.level} · ${b.text}` : `p${b.level}`,
+                bold: true,
+                size: 18,
+                color: '6B7280',
+                font: SANS,
+              }),
+            ],
+            spacing: { before: 240, after: 120 },
+            ...(breakHere ? { pageBreakBefore: true } : {}),
+          })
+        );
+        break;
+      }
       case 'ul':
         for (const line of b.lines ?? []) {
           out.push(new Paragraph({ children: await inlineRuns(line, { font: SANS }), bullet: { level: 0 } }));
@@ -233,29 +330,26 @@ async function blockChildren(markdown: string): Promise<(Paragraph | Table)[]> {
   return out;
 }
 
-export async function toDocx(pages: ExportPage[], opts: ExportOptions = {}): Promise<Buffer> {
+export interface DocxDoc {
+  /** 已组装好的正文（含页锚点、图片、标题标记） */
+  markdown: string;
+  title?: string;
+  /** keep = 每页另起一页（硬分页符） */
+  pageMode?: PageMode;
+}
+
+export async function toDocx(doc: DocxDoc): Promise<Buffer> {
   const children: (Paragraph | Table)[] = [];
 
-  if (opts.title) {
+  if (doc.title) {
     children.push(
-      new Paragraph({ children: [new TextRun({ text: opts.title, bold: true, size: 32 })], spacing: { after: 240 } })
+      new Paragraph({ children: [new TextRun({ text: doc.title, bold: true, size: 32 })], spacing: { after: 240 } })
     );
   }
 
-  for (let idx = 0; idx < pages.length; idx++) {
-    const p = pages[idx];
-    if (pages.length > 1) {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: p.label, bold: true, size: 24, color: '6B7280' })],
-          spacing: { before: idx === 0 ? 0 : 320, after: 160 },
-        })
-      );
-    }
-    children.push(...(await blockChildren(p.markdown)));
-  }
+  children.push(...(await blockChildren(doc.markdown, doc.pageMode ?? 'merge')));
 
-  const doc = new Document({
+  const doc2 = new Document({
     styles: {
       default: {
         document: {
@@ -267,5 +361,5 @@ export async function toDocx(pages: ExportPage[], opts: ExportOptions = {}): Pro
     sections: [{ children }],
   });
 
-  return Packer.toBuffer(doc);
+  return Packer.toBuffer(doc2);
 }

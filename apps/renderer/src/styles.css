@@ -819,6 +819,24 @@ button.ghost:hover {
   background: var(--panel-3);
 }
 
+/* 导出菜单里的勾选项：保留原分页 */
+.dropdown .menu .menu-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+}
+.dropdown .menu .menu-check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .schema-panel {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
