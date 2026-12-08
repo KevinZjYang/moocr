@@ -2,7 +2,7 @@
 feature: textlayer-first
 status: delivered
 updated: 2026-12-08
-source: feat/textlayer-first
+source: https://github.com/KevinZjYang/moocr/pull/1
 ---
 
 # PDF 文本层优先
