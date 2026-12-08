@@ -135,8 +135,9 @@ async function toImages(
 
     const areaRatio = (bitmap.width * bitmap.height) / pagePxArea;
     if (areaRatio < minAreaRatio) continue;
-    // 没有文本层时，铺满整页的那张图就是这一页的扫描稿本身，不是插图
-    if (!hasTextLayer && areaRatio > 0.8) continue;
+    // 没有文本层时，页面内容基本是"一张大图 + 边缘留白"：这张图就是扫描稿本身，
+    // 不是插图。它的文字已经通过 OCR 进了正文，再贴一次只会重复一页纸。
+    if (!hasTextLayer && areaRatio > 0.4) continue;
     picked.push({ order: i, bitmap, areaRatio });
   }
 

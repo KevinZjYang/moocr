@@ -14,6 +14,8 @@ export interface NormalizeOptions {
   stripFences?: boolean;
   /** 是否压缩连续空行到最多一个空行（默认 true） */
   collapseBlankLines?: boolean;
+  /** 是否把「2. 4.7」这种条款号归一成「2.4.7」（默认 true） */
+  joinClauseNumbers?: boolean;
 }
 
 export interface NormalizeResult {
@@ -24,6 +26,19 @@ export interface NormalizeResult {
 
 const FENCE_RE = /^\s*```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n\s*```\s*$/;
 
+/**
+ * 条款号被写成 `2. 4.7`（数字、点、空格、数字）。
+ *
+ * 实测一整本 GB 55001 里有 50 行是这种写法：导出时 `2. ` 会被当成有序列表的序号，
+ * 正文变成列表项并被重新编号成 1、2、3，条款号直接错乱。
+ * 只认「点分三段以上」的形态，所以 `1. 5 人以上` 这种真列表项不会被误改。
+ */
+const SPACED_CLAUSE_RE = /^([ \t]*)(\d+)\.\s+(\d+\.\d+(?:\.\d+)*)/gm;
+
+export function joinSpacedClauseNumbers(text: string): string {
+  return text.replace(SPACED_CLAUSE_RE, '$1$2.$3');
+}
+
 export function stripCodeFence(text: string): string {
   const t = text.trim();
   const m = t.match(FENCE_RE);
@@ -31,12 +46,18 @@ export function stripCodeFence(text: string): string {
 }
 
 export function normalizeMarkdown(raw: string, opts: NormalizeOptions = {}): NormalizeResult {
-  const { convertOtsl = true, stripFences = true, collapseBlankLines = true } = opts;
+  const {
+    convertOtsl = true,
+    stripFences = true,
+    collapseBlankLines = true,
+    joinClauseNumbers = true,
+  } = opts;
   const warnings: string[] = [];
   const tables: OtslToHtmlResult[] = [];
 
   let text = raw.replace(/\r\n?/g, '\n');
   if (stripFences) text = stripCodeFence(text);
+  if (joinClauseNumbers) text = joinSpacedClauseNumbers(text);
 
   // 注意：`<nl>` 是 OTSL 的行分隔符，必须先交给 otslToHtml 处理，
   // 不能在分块前替换成换行 —— 否则整张表会被解析成单行。

@@ -219,6 +219,41 @@ const captionHint = inferHeadings([
 ]);
 eq('图注字号偏大也不当标题', captionHint[0].length, 0);
 
+// ---- 真实文档（GB 55001 71 页）踩到的三个误判 ----
+// 1) 术语表：条目之间隔着定义段，靠"相邻编号"抓不到，必须整页判断
+const glossary = [
+  '三、术语',
+  '',
+  '1 设计工作年限 design working life',
+  '',
+  '设计规定的结构或结构构件不需进行大修即可按预定目的使用的年限。',
+  '',
+  '2 设计状况 design situations',
+  '',
+  '代表一定时段内实际情况的一组设计条件，设计应做到在该组条件下结构不超越有关的极限状态。',
+  '',
+  '3 持久设计状况 persistent design situation',
+  '',
+  '在结构使用过程中一定出现，且持续期很长的设计状况。',
+].join('\n');
+const glossaryOut = promoteHeadings(glossary, []);
+check('术语表条目不被提成标题', glossaryOut.promoted === 0, glossaryOut.markdown);
+
+// 2) 目录行：带省略号 + 页码，永远不是标题
+const toc = '2.1 基本要求 …… 2\n\n附录 A 符号 …… 27';
+const tocOut = promoteHeadings(toc, []);
+check('目录行不被提成标题', tocOut.promoted === 0, tocOut.markdown);
+const tocHint = inferHeadings([
+  page([line('2.1 基本要求 …… 2', 14, 200), line('body text one', 10, 300), line('body two', 10, 300)]),
+]);
+eq('目录行在字号路径上也不当标题', tocHint[0].length, 0);
+
+// 3) 扫描件兜底：层级太深（条款 2.5.3）或太长的一律不提
+const clauseOnly = promoteHeadings('2.5.3 岩土性能指标和地基承载力、桩基承载力等，应通过原位测试确定', []);
+eq('深编号条款在兜底里不提升', clauseOnly.promoted, 0);
+const chapterOnly = promoteHeadings('2 基本规定\n\n正文内容。\n\n2.1 基本要求\n\n正文内容。', []);
+check('兜底仍能认出章与节', chapterOnly.markdown.includes('# 2 基本规定') && chapterOnly.markdown.includes('## 2.1 基本要求'), chapterOnly.markdown);
+
 // 首页那个最大字号的行如果是图注，不能认成文档标题（否则全篇标题跟着下沉）
 const bigCaptionTitle = inferHeadings([
   page([

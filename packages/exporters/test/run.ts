@@ -5,8 +5,8 @@
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
-import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../src/index.ts';
-import { escapeOmmlText } from '../src/math-omml.ts';
+import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../src/index.ts';
+import { escapeOmmlText, normalizeMathGlyphs } from '../src/math-omml.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../../..');
@@ -202,6 +202,17 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('公式后的正文还在', xml.includes('后面还有正文'));
 }
 
+// ---- 冷门不等号归一：⩾/⩽ 很多字体没有字形，会显示成空心方块 ----
+{
+  eq('⩾ 归一到 ≥', normalizeMathGlyphs('i⩾1'), 'i≥1');
+  eq('⩽ 归一到 ≤', normalizeMathGlyphs('x⩽y'), 'x≤y');
+  eq('常见写法不动', normalizeMathGlyphs('a ≥ b ≤ c'), 'a ≥ b ≤ c');
+
+  const buf = await toDocxBuffer([{ label: 'p', markdown: '\\[\\sum_{i \\geqslant 1} G_{ik}\\]' }]);
+  const xml = readZipEntry(buf, 'word/document.xml') ?? '';
+  ok('docx 里不再出现 ⩾', !xml.includes('\u2A7E'), 'still has U+2A7E');
+}
+
 // ---- 图片：结构还原插回的 data URI 图 ----
 // 用真实 fixture 的 PNG（结构还原产出的图就是 PNG 字节）
 {
@@ -241,6 +252,33 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ]);
   const xml2 = readZipEntry(prefixLabel, 'word/document.xml') ?? '';
   ok('docx 前缀式页标签也不重复', xml2.includes('p1 · 混合排版') && !xml2.includes('p1 · p1 混合排版'), xml2.slice(0, 200));
+}
+
+// ---- Markdown 图片旁置 ----
+{
+  const png = fs.readFileSync(path.join(ROOT, 'fixtures/synth/table-simple.png'));
+  const src = `data:image/png;base64,${png.toString('base64')}`;
+  const md = `正文\n\n![图 1 示意](${src})\n\n后续`;
+  const { markdown, assets } = splitMarkdownAssets(md, '报告.assets');
+  ok('图片被抽成旁置文件', assets.length === 1 && markdown.includes('![图 1 示意](报告.assets/img-1.png)'), markdown.slice(0, 120));
+  ok('旁置文件是原始字节', assets[0]?.data.equals(png), `${assets[0]?.data.length} vs ${png.length}`);
+  ok('md 里不再有 base64', !markdown.includes('base64'), markdown.slice(0, 120));
+
+  const none = splitMarkdownAssets('没有图片的正文', 'x.assets');
+  ok('没有图片时不产生资产', none.assets.length === 0 && none.markdown === '没有图片的正文');
+}
+
+// ---- keep 模式：分隔线不在第一页开头 ----
+{
+  const md = toMarkdown(
+    [
+      { label: 'a.pdf p1', markdown: '第一页' },
+      { label: 'a.pdf p2', markdown: '第二页' },
+    ],
+    { pageMode: 'keep' }
+  );
+  ok('第一页之前没有 ---', !md.trimStart().startsWith('---'), md.slice(0, 40));
+  ok('页之间有 ---', /<!-- page 2[\s\S]{0,40}-->\n\n---/.test(md), md);
 }
 
 console.log(`${passed} passed, ${fails.length} failed`);

@@ -45,7 +45,10 @@ export function toMarkdown(pages: ExportPage[], opts: ExportOptions = {}): strin
   const body = assemble(pages, opts);
   if (body.length === 0) return opts.title ? `# ${opts.title}\n` : '';
   if (opts.pageMode === 'keep') {
-    return body.replace(/^(<!-- page [\s\S]*?-->)$/gm, '$1\n\n---');
+    // 分隔线插在第 2 页起的锚点之后：第 1 页开头不该先来一条横线
+    return body.replace(/^(<!-- page (\d+)[\s\S]*?-->)$/gm, (all, _m, n: string) =>
+      Number(n) > 1 ? `${all}\n\n---` : all
+    );
   }
   return body;
 }
@@ -68,3 +71,4 @@ export async function toDocxBuffer(pages: ExportPage[], opts: ExportOptions = {}
 }
 
 export { toHtml };
+export { splitMarkdownAssets, type MarkdownAsset } from './assets.ts';

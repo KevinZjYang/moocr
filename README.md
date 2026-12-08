@@ -116,6 +116,7 @@ npm run ocr -- receipt.jpg --task kie --preset accurate --json
 - `Ctrl+Shift+O` 全局热键截屏框选，截完自动识别
 - 结果缓存：同一张图 + 同一设置再跑一次是毫秒级
 - 导出 Markdown / HTML / DOCX（公式是 Word 原生公式对象，不是 LaTeX 源码）；导出菜单里的「保留原分页」勾上则每页另起一页，不勾则跨页续接
+- 导出的 Markdown 把图片写到同级的 `<文件名>.assets/` 目录，正文只留相对路径（长文档里内联 base64 会让 md 膨胀几倍）；HTML 与 DOCX 仍单文件内嵌
 
 ![过期标记与单文件操作](docs/flow-stale.png)
 

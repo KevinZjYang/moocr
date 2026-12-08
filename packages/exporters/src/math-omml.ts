@@ -67,6 +67,19 @@ export function escapeOmmlText(omml: string): string {
 }
 
 /**
+ * 把冷门不等号归一到常见写法。
+ *
+ * temml 把 `\geqslant` 编成 `⩾`(U+2A7E)、`\leqslant` 编成 `⩽`(U+2A7D)，
+ * 这两个字符很多字体没有字形（LibreOffice 里直接显示成空心方块），
+ * 而 Word + Cambria Math 才有。归一到 `≥`/`≤` 语义不变、覆盖面大得多。
+ */
+const GLYPH_FALLBACK: Record<string, string> = { '⩾': '≥', '⩽': '≤', '≧': '≥', '≦': '≤' };
+
+export function normalizeMathGlyphs(text: string): string {
+  return text.replace(/[⩾⩽≧≦]/g, (c) => GLYPH_FALLBACK[c] ?? c);
+}
+
+/**
  * @param tex LaTeX 源（不含 $ / \[ \] 分隔符）
  * @param display 是否独立成行公式
  * @returns OMML 片段；失败返回 null
@@ -82,7 +95,7 @@ export async function latexToOmml(tex: string, display: boolean): Promise<string
     const toOmml = await loadMml2Omml();
     const omml = toOmml(mathml);
     if (!omml || !String(omml).includes('<m:oMath')) return null;
-    return escapeOmmlText(String(omml).trim());
+    return normalizeMathGlyphs(escapeOmmlText(String(omml).trim()));
   } catch {
     return null;
   }

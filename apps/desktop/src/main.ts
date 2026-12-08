@@ -15,7 +15,7 @@ import {
 } from '../../../packages/inference/src/server.ts';
 import { RuntimeService, appRoot } from './runtime-service.ts';
 import type { ComponentId, RuntimeStatus } from '../../../packages/runtime/src/index.ts';
-import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../../../packages/exporters/src/index.ts';
+import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../../../packages/exporters/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 const PRESETS: Record<string, number> = {
@@ -485,8 +485,8 @@ ipcMain.handle(
       const pages = (req.pages ?? []).filter((p) => p && typeof p.markdown === 'string');
       if (pages.length === 0) return { ok: false, error: '没有可导出的内容' };
       const base = (req.defaultName ?? 'moocr').replace(/[\\/:*?"<>|]/g, '_');
-      // title 用文件名：HTML 的 <title> 与 DOCX 的题头都靠它（传空串会盖掉导出器的默认值）
-      const opts = { title: base, pageMode: req.pageMode ?? 'merge' };
+      // HTML 的 <title> 用文件名；DOCX 不带题头（正文自己的标题已经是 H1，再加一行文件名是噪声）
+      const opts = { pageMode: req.pageMode ?? 'merge' };
       const ext = req.format;
 
       let target = '';
@@ -508,9 +508,19 @@ ipcMain.handle(
       }
 
       if (req.format === 'md') {
-        await fs.promises.writeFile(target, toMarkdown(pages, opts), 'utf8');
+        // 图片旁置：md 里只留相对路径，不然一本带图的规范光 base64 就几百 KB
+        const stem = path.basename(target, path.extname(target));
+        const { markdown, assets } = splitMarkdownAssets(toMarkdown(pages, opts), `${stem}.assets`);
+        if (assets.length > 0) {
+          const dir = path.join(path.dirname(target), `${stem}.assets`);
+          await fs.promises.mkdir(dir, { recursive: true });
+          for (const a of assets) {
+            await fs.promises.writeFile(path.join(path.dirname(target), a.path), a.data);
+          }
+        }
+        await fs.promises.writeFile(target, markdown, 'utf8');
       } else if (req.format === 'html') {
-        await fs.promises.writeFile(target, toHtmlDocument(pages, opts), 'utf8');
+        await fs.promises.writeFile(target, toHtmlDocument(pages, { ...opts, title: base }), 'utf8');
       } else {
         const buf = await toDocxBuffer(pages, opts);
         await fs.promises.writeFile(target, buf);

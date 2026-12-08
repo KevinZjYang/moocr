@@ -54,6 +54,9 @@ export function sanitizeMath(html: string): string | null {
 /** 同一页里同一条公式会重复渲染很多次（比如公式编号），结果按 tex 缓存 */
 const mathCache = new Map<string, string | null>();
 
+/** ⩾/⩽ 这类冷门不等号很多字体没有字形，归一到 ≥/≤（与 DOCX 导出保持一致） */
+const GLYPH_FALLBACK: Record<string, string> = { '⩾': '≥', '⩽': '≤', '≧': '≥', '≦': '≤' };
+
 function renderMath(tex: string, display: boolean): string | null {
   const src = tex.trim();
   if (!src) return null;
@@ -64,7 +67,8 @@ function renderMath(tex: string, display: boolean): string | null {
   let out: string | null = null;
   try {
     const html = temml.renderToString(src, { displayMode: display, throwOnError: false, annotate: false });
-    out = html && html.includes('<math') ? sanitizeMath(html) : null;
+    const safe = html && html.includes('<math') ? sanitizeMath(html) : null;
+    out = safe ? safe.replace(/[⩾⩽≧≦]/g, (c) => GLYPH_FALLBACK[c] ?? c) : null;
   } catch {
     out = null;
   }

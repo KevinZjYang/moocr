@@ -164,6 +164,21 @@ check('markdown: LaTeX 未被破坏', ln.markdown.includes('\\[E=mc^2\\]') && ln
 const pure = normalizeMarkdown('这是一行纯文本，没有 markdown 结构。');
 eq('纯文本原样保留', pure.markdown, '这是一行纯文本，没有 markdown 结构。');
 
+// ---- 条款号被写成「2. 4.7」：归一成 2.4.7，否则导出时会被当成有序列表重新编号 ----
+{
+  const spaced = normalizeMarkdown('2. 4.7 作用组合的效应设计值，应按下列规定确定。');
+  eq('条款号归一', spaced.markdown, '2.4.7 作用组合的效应设计值，应按下列规定确定。');
+
+  const deep = normalizeMarkdown('1. 0.1 为在工程建设中贯彻落实建筑方针。');
+  eq('三段条款号归一', deep.markdown, '1.0.1 为在工程建设中贯彻落实建筑方针。');
+
+  const realList = normalizeMarkdown('1. 5 人以上的会议室应设置两个出口。');
+  eq('真列表项不动', realList.markdown, '1. 5 人以上的会议室应设置两个出口。');
+
+  const multi = normalizeMarkdown('2. 4.7 第一段。\n\n3. 2.2 第二段。');
+  eq('多行都归一', multi.markdown, '2.4.7 第一段。\n\n3.2.2 第二段。');
+}
+
 // ---------------------------------------------------------------- splitBlocks 的块边界
 // 模型常把整页公式压成单行 `\[\begin{array}{l} A \\ B \end{array}\]`，
 // 早先的实现会一路吞到文件末尾没有闭合标记的行为止，把后面的段落一起吃掉。

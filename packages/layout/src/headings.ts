@@ -42,6 +42,16 @@ const KNOWN_HEADINGS =
 /** 标题候选的最大长度；再长基本是正文 */
 const MAX_HEADING_CHARS = 60;
 
+/**
+ * 目录行：`2.1 基本要求 …… 2`。
+ * 判断"另一个标题"很不可靠，但"标题后面跟着省略号加页码"几乎只可能是目录。
+ */
+const TOC_LINE = /(?:…+|\.{3,}|·{3,}|-{3,})\s*\d+\s*$/;
+
+/** 兜底（扫描件）时，正文条款号会被当成标题：只认层级 ≤2 且很短的行 */
+const MAX_PATTERN_HEADING_CHARS = 20;
+const MAX_PATTERN_DEPTH = 2;
+
 /** 全文档正文字号：出现行数最多的字号，并列取小的那个。 */
 export function bodyFontSize(pages: PageStructure[]): number {
   const counts = new Map<number, number>();
@@ -87,11 +97,12 @@ function clampLevel(n: number): 1 | 2 | 3 {
   return Math.max(1, Math.min(3, Math.round(n))) as 1 | 2 | 3;
 }
 
-/** 一行能不能当标题候选：短、不以句末标点结尾、不是孤立符号 */
+/** 一行能不能当标题候选：短、不以句末标点结尾、不是孤立符号、不是目录行 */
 function plausibleHeading(text: string): boolean {
   const t = text.trim();
   if (t.length < 2 || t.length > MAX_HEADING_CHARS) return false;
   if (TERMINAL.test(t)) return false;
+  if (TOC_LINE.test(t)) return false;
   if (!/[\p{L}\p{N}]/u.test(t)) return false;
   return true;
 }
@@ -170,20 +181,33 @@ export function inferHeadings(pages: PageStructure[]): HeadingHint[][] {
 /**
  * 连续编号的短段是有序列表，不是标题。
  *
- * 只看「下一段」会漏掉列表的最后一项（它后面没有下一项了），
- * 所以先整体扫一遍，把相邻且编号连续的段落都标记出来。
+ * 两层判断：
+ *   1. 相邻且编号连续（n、n+1）的一对，两个都算列表项 —— 只看"下一段"会漏掉最后一项；
+ *   2. 整页有 ≥3 个编号开头的段落、且多数递增 → 这一页就是清单（术语表、符号表、
+ *      条款内的枚举），全部按列表处理。术语表的条目之间隔着定义段，
+ *      单看相邻关系抓不到，必须看整页。
  */
 function markListLike(paragraphs: string[]): Set<number> {
   const marked = new Set<number>();
+  const numbers = paragraphs.map((p) => leadingNumber(p));
+
   for (let i = 0; i < paragraphs.length - 1; i++) {
-    const a = leadingNumber(paragraphs[i]);
-    const b = leadingNumber(paragraphs[i + 1]);
+    const a = numbers[i];
+    const b = numbers[i + 1];
     if (a === null || b === null) continue;
     if (b !== a + 1) continue;
     if (paragraphs[i].length > 80 || paragraphs[i + 1].length > 80) continue;
     marked.add(i);
     marked.add(i + 1);
   }
+
+  const numbered = numbers.map((n, i) => ({ n, i })).filter((x) => x.n !== null) as { n: number; i: number }[];
+  if (numbered.length >= 3) {
+    let rising = 0;
+    for (let k = 1; k < numbered.length; k++) if (numbered[k].n > numbered[k - 1].n) rising++;
+    if (rising / (numbered.length - 1) >= 0.6) for (const x of numbered) marked.add(x.i);
+  }
+
   return marked;
 }
 
@@ -249,7 +273,11 @@ export function promoteHeadings(
     // 2) 兜底：编号 / 常见标题词
     if (!hit && patternAllowed && plausibleHeading(firstLine)) {
       const byNumber = numberingLevel(firstLine);
-      if (byNumber && !listLike.has(i)) {
+      const bare = stripHeadingMark(firstLine).replace(/^(\d+(?:\.\d+)*)[.、)）]?\s*/, '');
+      // 层级太深的编号是条款正文（2.5.3 …），长句也不是标题 —— 兜底只有在这一页
+      // 完全没有字号线索（扫描件）时才跑，必须比字号路径更保守
+      const headingish = byNumber !== null && byNumber <= MAX_PATTERN_DEPTH && bare.length <= MAX_PATTERN_HEADING_CHARS;
+      if (headingish && !listLike.has(i)) {
         hit = { level: byNumber };
       } else if (KNOWN_HEADINGS.test(firstLine) && firstLine.length <= 24) {
         hit = { level: 1 };

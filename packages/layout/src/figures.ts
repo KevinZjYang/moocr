@@ -126,8 +126,10 @@ export function placeFigures(
     placeholders++;
   }
 
-  // 图片多出来的：没有图注可锚定，追加到页末
+  // 图片多出来的：没有图注可锚定，追加到页末。
+  // 面积过半又没有图注的图多半是整页扫描稿/装订边，插进正文只会添乱。
   for (let i = pairs; i < images.length; i++) {
+    if (images[i].areaRatio > 0.5) continue;
     append.push(imageMarkdown(null, images[i].dataUrl));
   }
 

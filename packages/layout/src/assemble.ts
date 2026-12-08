@@ -133,7 +133,11 @@ export function assembleDocument(pages: AssemblePage[], opts: AssembleOptions = 
   if (pages.length === 1) {
     const only = pages[0];
     const structure = only.structure ?? emptyStructure();
-    const promoted = promoteHeadings(only.markdown, inferHeadings([structure])[0] ?? []).markdown;
+    const promoted = promoteHeadings(only.markdown, inferHeadings([structure])[0] ?? [], {
+      // 有文字层的页一律以字号为准：这一页"没有字号候选"不等于"没有标题"，
+      // 更不该让编号兜底去猜（术语表、目录、条款页都栽在这里）
+      allowPattern: !structure.hasTextLayer,
+    }).markdown;
     const placed = placeFigures(promoted, structure, {
       pageNo: only.pageNo ?? 1,
       // 单张图片输入没有原页，不该冒出「原页有图」的占位
@@ -145,7 +149,9 @@ export function assembleDocument(pages: AssemblePage[], opts: AssembleOptions = 
   const structures = pages.map((p) => p.structure ?? emptyStructure());
   const hints = inferHeadings(structures);
   const pageParagraphs = pages.map((p, i) => {
-    const promoted = promoteHeadings(p.markdown, hints[i] ?? []);
+    const promoted = promoteHeadings(p.markdown, hints[i] ?? [], {
+      allowPattern: !structures[i].hasTextLayer,
+    });
     return splitParagraphs(
       placeFigures(promoted.markdown, structures[i], {
         pageNo: p.pageNo ?? i + 1,
