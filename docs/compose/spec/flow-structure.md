@@ -1,7 +1,7 @@
 ---
 feature: flow-structure
-status: designed
-updated: 2026-02-14
+status: in-progress
+updated: 2026-12-08
 source: feat/flow-structure
 ---
 
