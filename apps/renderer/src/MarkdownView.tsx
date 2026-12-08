@@ -78,6 +78,32 @@ function renderMath(tex: string, display: boolean): string | null {
   return out;
 }
 
+/**
+ * 表格单元格里的公式。
+ *
+ * 表格走的是 innerHTML 白名单那条路，绕过了 inline()，所以单元格里的
+ * `\(L_{0} \leqslant 50\)` 会原样显示成源码。这里在注入前把文本节点里的公式换成 MathML。
+ * 只处理标签之间的文本（`>…<`），属性值不碰。
+ *
+ * 注意单元格文本是转义过的（`50 &lt; L`），公式源码必须先还原成 `<` 再交给 temml，
+ * 否则会渲染出字面的 `&lt;`。
+ */
+function renderMathInHtml(html: string): string {
+  const inlineMath = /\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g;
+  return html.replace(/>([^<]*)</g, (_m, text: string) => {
+    const replaced = text.replace(inlineMath, (all, paren: string | undefined, dollar: string | undefined) => {
+      const tex = (paren ?? dollar ?? '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&amp;/g, '&')
+        .trim();
+      return renderMath(tex, false) ?? all;
+    });
+    return `>${replaced}<`;
+  });
+}
+
 /** 行内：`code`、**粗体**、*斜体*、$公式$、\(公式\) */
 function inline(text: string, keyBase: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
@@ -113,7 +139,13 @@ function renderBlock(block: string, idx: number, olStart = 1): React.ReactNode {
   if (block.startsWith('<table')) {
     const safe = sanitizeTableHtml(block);
     if (safe) {
-      return <div key={key} className="table-wrap" dangerouslySetInnerHTML={{ __html: safe }} />;
+      return (
+        <div
+          key={key}
+          className="table-wrap"
+          dangerouslySetInnerHTML={{ __html: renderMathInHtml(safe) }}
+        />
+      );
     }
     return (
       <pre key={key} className="raw-block" title="表格 HTML 未通过白名单校验，按原文显示">

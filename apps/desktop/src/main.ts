@@ -33,6 +33,9 @@ const PORT = 8090;
 // dev 运行时 Electron 默认把 userData 放在 .../Electron 下，和装机版分开；
 // 统一成 moocr，缓存与 pid 记录才不会因启动方式不同而各自为政。
 app.setName('moocr');
+// Windows 任务栏靠 AppUserModelId 认应用：dev 与装机版用同一个 id，
+// 任务栏图标/固定项才不会分裂成两个（与 package.json 的 build.appId 一致）
+if (process.platform === 'win32') app.setAppUserModelId('app.moocr.desktop');
 
 let win: BrowserWindow | null = null;
 let server: RunningServer | null = null;
@@ -221,8 +224,22 @@ function argvFiles(): string[] {
   return out;
 }
 
+/**
+ * 窗口图标。
+ *
+ * 打包版由 electron-builder 把 assets/icon.ico 写进 exe，窗口跟着 exe 走；
+ * 开发模式是裸 electron.exe，不显式给图标就会一直顶着 Electron 的默认图标。
+ */
+function windowIcon(): string | undefined {
+  return ['icon.ico', 'icon.png']
+    .map((name) => path.join(appRoot(), 'assets', name))
+    .find((p) => fs.existsSync(p));
+}
+
 function createWindow(): void {
+  const icon = windowIcon();
   win = new BrowserWindow({
+    ...(icon ? { icon } : {}),
     width: 1440,
     height: 940,
     minWidth: 1080,
