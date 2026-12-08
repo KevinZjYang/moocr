@@ -15,7 +15,8 @@ import {
 } from '../../../packages/inference/src/server.ts';
 import { RuntimeService, appRoot } from './runtime-service.ts';
 import type { ComponentId, RuntimeStatus } from '../../../packages/runtime/src/index.ts';
-import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../../../packages/exporters/src/index.ts';
+import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../../../packages/exporters/src/index.ts';
+import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 const PRESETS: Record<string, number> = {
   fast: 1024,
@@ -472,8 +473,10 @@ ipcMain.handle(
     _e,
     req: {
       format: 'md' | 'html' | 'docx';
-      pages: { label: string; markdown: string }[];
+      pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
       defaultName?: string;
+      /** keep = 保留原分页（每页另起一页）；默认 merge = 跨页续接 */
+      pageMode?: 'merge' | 'keep';
       /** 仅自动化测试用：给了就跳过保存对话框（渲染进程受 CSP 与隔离约束，且内容只来自本机识别） */
       savePath?: string;
     }
@@ -481,8 +484,9 @@ ipcMain.handle(
     try {
       const pages = (req.pages ?? []).filter((p) => p && typeof p.markdown === 'string');
       if (pages.length === 0) return { ok: false, error: '没有可导出的内容' };
-
       const base = (req.defaultName ?? 'moocr').replace(/[\\/:*?"<>|]/g, '_');
+      // HTML 的 <title> 用文件名；DOCX 不带题头（正文自己的标题已经是 H1，再加一行文件名是噪声）
+      const opts = { pageMode: req.pageMode ?? 'merge' };
       const ext = req.format;
 
       let target = '';
@@ -503,13 +507,22 @@ ipcMain.handle(
         target = res.filePath;
       }
 
-      const title = base;
       if (req.format === 'md') {
-        await fs.promises.writeFile(target, toMarkdown(pages, { title }), 'utf8');
+        // 图片旁置：md 里只留相对路径，不然一本带图的规范光 base64 就几百 KB
+        const stem = path.basename(target, path.extname(target));
+        const { markdown, assets } = splitMarkdownAssets(toMarkdown(pages, opts), `${stem}.assets`);
+        if (assets.length > 0) {
+          const dir = path.join(path.dirname(target), `${stem}.assets`);
+          await fs.promises.mkdir(dir, { recursive: true });
+          for (const a of assets) {
+            await fs.promises.writeFile(path.join(path.dirname(target), a.path), a.data);
+          }
+        }
+        await fs.promises.writeFile(target, markdown, 'utf8');
       } else if (req.format === 'html') {
-        await fs.promises.writeFile(target, toHtmlDocument(pages, { title }), 'utf8');
+        await fs.promises.writeFile(target, toHtmlDocument(pages, { ...opts, title: base }), 'utf8');
       } else {
-        const buf = await toDocxBuffer(pages, { title });
+        const buf = await toDocxBuffer(pages, opts);
         await fs.promises.writeFile(target, buf);
       }
       return { ok: true, path: target };

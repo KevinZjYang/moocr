@@ -1,39 +1,74 @@
 /**
  * 导出：Markdown / HTML / DOCX。
  *
- * 输入统一是 [{ label, markdown }]，markdown 已由管线渲染完成
- * （表格是 HTML <table>，公式是 LaTeX 原文）。
+ * 输入是逐页的 [{ label, markdown, structure }]，先由 packages/layout 组装成
+ * 一份文档（补标题层级、插图片、插页锚点、跨页续接），再交给各格式渲染：
+ *
+ *     逐页结果 ──assembleDocument──> 一份带锚点的 markdown ──> md / html / docx
+ *
+ * 三种格式共用同一份组装结果，避免各自的「分页 / 续接 / 图片」逻辑分叉。
  */
-import { toHtml, type HtmlPage } from '../../postprocess/src/html.ts';
+import { assembleDocument, type AssemblePage, type PageMode } from '../../layout/src/assemble.ts';
+import type { PageStructure } from '../../layout/src/types.ts';
+import { toHtml, type HtmlDoc } from '../../postprocess/src/html.ts';
 import { toDocx } from './docx.ts';
+
+export type { PageMode };
 
 export interface ExportPage {
   label: string;
   markdown: string;
+  /** 源 PDF 的结构提示；图片文件与扫描件没有（或为空结构） */
+  structure?: PageStructure;
+  /** 源 PDF 里的页码，缺省按顺序 */
+  pageNo?: number;
 }
 
 export interface ExportOptions {
   title?: string;
+  /** merge（默认）= 跨页续接；keep = 保留每页边界 */
+  pageMode?: PageMode;
 }
 
-const RULE = '\n\n---\n\n';
+function assemble(pages: ExportPage[], opts: ExportOptions): string {
+  const input: AssemblePage[] = pages.map((p) => ({
+    label: p.label,
+    markdown: p.markdown,
+    pageNo: p.pageNo,
+    structure: p.structure,
+  }));
+  return assembleDocument(input, { pageMode: opts.pageMode });
+}
 
-/** 多页用 `## label` 分段；单页直接给内容（避免给识别结果强加一级标题）。 */
+/** Markdown：keep 模式下用 `---` 把每页隔开；merge 模式只留不可见的页锚点注释。 */
 export function toMarkdown(pages: ExportPage[], opts: ExportOptions = {}): string {
-  if (pages.length === 0) return opts.title ? `# ${opts.title}\n` : '';
-  if (pages.length === 1) return pages[0].markdown.replace(/\s+$/, '') + '\n';
-
-  const parts = pages.map((p) => `## ${p.label}\n\n${p.markdown.replace(/\s+$/, '')}`);
-  const body = parts.join(RULE);
-  return opts.title ? `# ${opts.title}\n\n${body}\n` : `${body}\n`;
+  const body = assemble(pages, opts);
+  if (body.length === 0) return opts.title ? `# ${opts.title}\n` : '';
+  if (opts.pageMode === 'keep') {
+    // 分隔线插在第 2 页起的锚点之后：第 1 页开头不该先来一条横线
+    return body.replace(/^(<!-- page (\d+)[\s\S]*?-->)$/gm, (all, _m, n: string) =>
+      Number(n) > 1 ? `${all}\n\n---` : all
+    );
+  }
+  return body;
 }
 
 export function toHtmlDocument(pages: ExportPage[], opts: ExportOptions = {}): string {
-  return toHtml(pages as HtmlPage[], { title: opts.title ?? 'moocr 识别结果', pageLabels: pages.length > 1 });
+  const doc: HtmlDoc = {
+    markdown: assemble(pages, opts),
+    title: opts.title ?? 'moocr 识别结果',
+    pageMode: opts.pageMode,
+  };
+  return toHtml(doc);
 }
 
 export async function toDocxBuffer(pages: ExportPage[], opts: ExportOptions = {}): Promise<Buffer> {
-  return toDocx(pages, opts);
+  return toDocx({
+    markdown: assemble(pages, opts),
+    title: opts.title,
+    pageMode: opts.pageMode,
+  });
 }
 
 export { toHtml };
+export { splitMarkdownAssets, type MarkdownAsset } from './assets.ts';

@@ -1,5 +1,5 @@
 /**
- * PDF 逐页转位图 + 抽文本层。
+ * PDF 逐页转位图 + 抽文本层 + 抽内嵌图片。
  *
  * 为什么在渲染进程做：pdfjs 需要 canvas，主进程没有 DOM。
  * 代价是每页的 PNG/JPEG 要经 IPC 传给主进程识别（走 dataURL）。
@@ -8,13 +8,24 @@
  * 准确率反而更高（630 tok 得 97%），所以长边压到 1600 足够；
  * 更大的位图只会让 prefill 超线性变慢。
  *
- * 同一趟里顺手把文本层抽出来（见 docs/compose/spec/textlayer-first.md）：
- * 有文本层的页不必再让模型认字，只需要把表格与公式这两类文本层表达不了的区域
- * 裁成小图交给模型。裁剪必须在这里做——只有这里有 canvas 与 PDF 的坐标变换。
+ * 同一趟里做三件事，operator list 与 canvas 都只碰一次：
+ *   1. 文本层（见 docs/compose/spec/textlayer-first.md）：有文本层的页不必再让模型认字，
+ *      只需要把表格与公式这两类文本层表达不了的区域裁成小图交给模型；
+ *   2. 内嵌图片（见 docs/compose/spec/flow-structure.md）：模型不输出图片，
+ *      导出时要靠它把图表补回流式文档；
+ *   3. 整页位图：扫描件与回退路径用。
  */
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { detectRegions, extractPageText, type PageText, type Rect, type RegionKind } from '../../../packages/textlayer/src/index.ts';
+import {
+  detectRegions,
+  extractPageText,
+  type PageText,
+  type Rect,
+  type RegionKind,
+} from '../../../packages/textlayer/src/index.ts';
+import { extractImages, withImages, type DecodedBitmap } from '../../../packages/layout/src/extract.ts';
+import type { PageStructure } from '../../../packages/layout/src/types.ts';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -45,7 +56,9 @@ export interface PdfPageImage {
   dataUrl: string;
   width: number;
   height: number;
-  /** 该页的文本层；扫描件 hasTextLayer=false */
+  /** 该页的结构提示（文本层 + 内嵌图）；扫描件 hasTextLayer=false */
+  structure: PageStructure;
+  /** 该页的文本层；与 structure 共用同一份行数据 */
   textLayer: PageText;
   /** 需要局部 OCR 的区域（表格 / 公式），已裁好图 */
   crops: PdfCrop[];
@@ -62,10 +75,86 @@ export interface RenderPdfOptions {
   maxPages?: number;
   /** 是否抽文本层与裁剪区域，默认 true */
   textLayer?: boolean;
+  /** 是否抽内嵌图片，默认 true */
+  structure?: boolean;
+}
+
+/** pdfjs 的 ImageKind：2=RGB 24bpp，3=RGBA 32bpp */
+const KIND_RGB = 2;
+const KIND_RGBA = 3;
+
+/** pdfjs 位图 → PNG dataURL，最长边压到 maxEdge。灰度 1bpp 等少见格式返回 null。 */
+async function encodeBitmap(bitmap: DecodedBitmap, maxEdge: number): Promise<string | null> {
+  const { width, height, kind, data } = bitmap;
+  if (!width || !height) return null;
+
+  // 渲染进程里 pdfjs 用 worker + 离屏画布解码，拿到的是 ImageBitmap：直接画，不碰通道
+  const decoded = (bitmap as { bitmap?: CanvasImageSource & { width?: number; height?: number } }).bitmap;
+  if (decoded) {
+    const w = Number(decoded.width) || width;
+    const h = Number(decoded.height) || height;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(decoded, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+  }
+
+  if (!data) return null;
+  const px = width * height;
+
+  const native = document.createElement('canvas');
+  native.width = width;
+  native.height = height;
+  const nctx = native.getContext('2d');
+  if (!nctx) return null;
+
+  const imageData = nctx.createImageData(width, height);
+  const dst = imageData.data;
+  if (kind === KIND_RGBA || data.length >= px * 4) {
+    dst.set(data.subarray(0, px * 4));
+  } else if (kind === KIND_RGB || data.length >= px * 3) {
+    for (let i = 0, j = 0; i < px; i++, j += 3) {
+      dst[i * 4] = data[j];
+      dst[i * 4 + 1] = data[j + 1];
+      dst[i * 4 + 2] = data[j + 2];
+      dst[i * 4 + 3] = 255;
+    }
+  } else {
+    return null;
+  }
+  nctx.putImageData(imageData, 0, 0);
+
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  if (scale >= 1) return native.toDataURL('image/png');
+
+  const target = document.createElement('canvas');
+  target.width = Math.max(1, Math.round(width * scale));
+  target.height = Math.max(1, Math.round(height * scale));
+  const tctx = target.getContext('2d');
+  if (!tctx) return null;
+  tctx.drawImage(native, 0, 0, target.width, target.height);
+  return target.toDataURL('image/png');
 }
 
 export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): Promise<PdfPageImage[]> {
-  const { maxEdge = 1600, quality = 0.9, onPage, maxPages = 200, textLayer = true } = opts;
+  const {
+    maxEdge = 1600,
+    quality = 0.9,
+    onPage,
+    maxPages = 200,
+    textLayer = true,
+    structure = true,
+  } = opts;
+  const imageOpts = {
+    imageXObjectCode: pdfjs.OPS.paintImageXObject,
+    inlineImageCode: pdfjs.OPS.paintInlineImageXObject,
+    encodeImage: encodeBitmap,
+    maxEdge,
+  };
 
   // isEvalSupported:false —— 渲染进程 CSP 禁止 eval，pdfjs 会退回解释器
   const doc = await pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: true }).promise;
@@ -87,7 +176,11 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // 抽文本层要在渲染之前：先用它算出区域，渲染完才能从同一张 canvas 上裁
+    // 渲染必须先于文本层抽取：浏览器构建里先 getOperatorList 再 render，
+    // render 的 promise 会一直不 resolve（pdf.js 的 intent state 互相等待）。
+    // 裁表格/公式区域本来就是在渲染之后从同一张 canvas 上裁，顺序不受影响。
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
     const pageText = textLayer
       ? await extractPageText(page, { ops: PATH_OPS }).catch(() => ({
           hasTextLayer: false,
@@ -98,8 +191,6 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
         }))
       : { hasTextLayer: false, pageWidth: base.width, pageHeight: base.height, lines: [], rules: [] };
 
-    await page.render({ canvasContext: ctx, viewport }).promise;
-
     const crops: PdfCrop[] = [];
     if (textLayer && pageText.hasTextLayer) {
       for (const region of detectRegions(pageText)) {
@@ -108,11 +199,15 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
       }
     }
 
+    // 内嵌图片抽不出来不该让这一页失败：extractImages 内部已兜底成空数组
+    const images = structure ? await extractImages(page, pageText, imageOpts) : [];
+
     out.push({
       pageNo: n,
       dataUrl: canvas.toDataURL('image/jpeg', quality),
       width: canvas.width,
       height: canvas.height,
+      structure: withImages(pageText, images),
       textLayer: pageText,
       crops,
     });

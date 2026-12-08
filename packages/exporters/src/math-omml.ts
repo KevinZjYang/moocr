@@ -44,6 +44,42 @@ function tidy(tex: string): string {
 }
 
 /**
+ * 把 OMML 文本节点里的 `<`、`&`、`>` 转义。
+ *
+ * temml/mathml2omml 不会处理公式里的裸 `<`（`a < b`、`\text{a<b}` 这类），
+ * 生成的 OMML 直接把 `<` 写进 `<m:t>` 的内容，docx 交给 xmldom 解析时报：
+ *   Invalid XML: attribute of <b<> without a value
+ *
+ * 只处理 `<m:t>…</m:t>`：OMML 的文本只出现在这个叶节点里，
+ * 而绝大多数字符串里的 `<` 是标签起始，不能一概替换。
+ */
+export function escapeOmmlText(omml: string): string {
+  return omml.replace(
+    /(<m:t(?:\s[^>]*)?>)([\s\S]*?)(<\/m:t>)/g,
+    (_m, open: string, text: string, close: string) => {
+      const safe = text
+        .replace(/&(?!#?\w+;)/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      return `${open}${safe}${close}`;
+    }
+  );
+}
+
+/**
+ * 把冷门不等号归一到常见写法。
+ *
+ * temml 把 `\geqslant` 编成 `⩾`(U+2A7E)、`\leqslant` 编成 `⩽`(U+2A7D)，
+ * 这两个字符很多字体没有字形（LibreOffice 里直接显示成空心方块），
+ * 而 Word + Cambria Math 才有。归一到 `≥`/`≤` 语义不变、覆盖面大得多。
+ */
+const GLYPH_FALLBACK: Record<string, string> = { '⩾': '≥', '⩽': '≤', '≧': '≥', '≦': '≤' };
+
+export function normalizeMathGlyphs(text: string): string {
+  return text.replace(/[⩾⩽≧≦]/g, (c) => GLYPH_FALLBACK[c] ?? c);
+}
+
+/**
  * @param tex LaTeX 源（不含 $ / \[ \] 分隔符）
  * @param display 是否独立成行公式
  * @returns OMML 片段；失败返回 null
@@ -59,7 +95,7 @@ export async function latexToOmml(tex: string, display: boolean): Promise<string
     const toOmml = await loadMml2Omml();
     const omml = toOmml(mathml);
     if (!omml || !String(omml).includes('<m:oMath')) return null;
-    return String(omml).trim();
+    return normalizeMathGlyphs(escapeOmmlText(String(omml).trim()));
   } catch {
     return null;
   }

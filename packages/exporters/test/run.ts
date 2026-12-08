@@ -3,8 +3,13 @@
  * 重点：文本必须 escape、表格标签必须原样保留、docx 必须是合法 zip。
  */
 import zlib from 'node:zlib';
-import { toMarkdown, toHtmlDocument, toDocxBuffer } from '../src/index.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../src/index.ts';
+import { escapeOmmlText, normalizeMathGlyphs } from '../src/math-omml.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '../../..');
 
 /** 从内存里的 zip 取一个条目（只需支持 stored / deflate，够读 docx） */
 function readZipEntry(zip: Buffer, name: string): string | null {
@@ -77,8 +82,18 @@ function eq(name: string, actual: unknown, expected: unknown): void {
     { label: 'p1', markdown: 'one' },
     { label: 'p2', markdown: 'two' },
   ]);
-  ok('md multi has labels', multi.includes('## p1') && multi.includes('## p2'));
-  ok('md multi has rule', multi.includes('\n---\n'));
+  ok('md multi 用页锚点标页码', multi.includes('<!-- page 1: p1 -->') && multi.includes('<!-- page 2: p2 -->'), multi);
+  ok('md multi 不再拿文件名冒充标题', !multi.includes('## p1'), multi);
+
+  const kept = toMarkdown(
+    [
+      { label: 'p1', markdown: 'one' },
+      { label: 'p2', markdown: 'two' },
+    ],
+    { pageMode: 'keep' }
+  );
+  ok('md keep 模式插分页分隔', kept.includes('\n\n---'), kept);
+  ok('md merge 模式不插分隔', !multi.includes('\n\n---'), multi);
 
   const withTitle = toMarkdown([{ label: 'p1', markdown: 'x' }], { title: 'T' });
   eq('md single ignores title', withTitle.trim(), 'x');
@@ -97,6 +112,12 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('html ul', html.includes('<ul><li>a</li><li>b</li></ul>'));
   ok('html page label', html.includes('page-label'));
   ok('html no script', !/<script/i.test(html));
+
+  // 空标题必须回落：传空串会写出一个空标签页
+  const emptyTitle = toHtmlDocument([{ label: 'p', markdown: 'x' }], { title: '' });
+  ok('html 空标题回落成默认标题', emptyTitle.includes('<title>moocr 识别结果</title>'), 'no default title');
+  const keptTitle = toHtmlDocument([{ label: 'p', markdown: 'x' }], { title: 'layout-3p' });
+  ok('html 用了传入的标题', keptTitle.includes('<title>layout-3p</title>'));
 }
 
 // ---- XSS：模型输出里的标签必须被转义 ----
@@ -159,6 +180,105 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('docx 坏公式仍产出文件', buf.subarray(0, 2).toString('hex') === '504b');
   const xml = readZipEntry(buf, 'word/document.xml') ?? '';
   ok('docx 坏公式回退文本', xml.includes('undefinedmacro') || /<m:oMath[ >]/.test(xml));
+}
+
+// ---- 公式里的裸 `<` 必须转义，否则 xmldom 拒收、整份导出失败 ----
+{
+  eq('转义 m:t 里的裸 <', escapeOmmlText('<m:t>a<b</m:t>'), '<m:t>a&lt;b</m:t>');
+  eq('不重复转义已有实体', escapeOmmlText('<m:t>a&amp;b</m:t>'), '<m:t>a&amp;b</m:t>');
+  eq(
+    '不动属性值里的字符',
+    escapeOmmlText('<m:oMath m:val="a<b"><m:t>x</m:t></m:oMath>'),
+    '<m:oMath m:val="a<b"><m:t>x</m:t></m:oMath>'
+  );
+
+  // 真实场景：模型吐出含 `<` 的公式，导出不能挂
+  const md = '行内 $a < b$ 与块公式：\n\n\\[x < y + 1\\]\n\n后面还有正文。';
+  const buf = await toDocxBuffer([{ label: 'p', markdown: md }]);
+  const xml = readZipEntry(buf, 'word/document.xml') ?? '';
+  ok('含 < 的公式不报错', buf.subarray(0, 2).toString('hex') === '504b');
+  ok('含 < 的公式仍转成 OMML', /<m:oMath[ >]/.test(xml));
+  ok('文本里的 < 被转义', xml.includes('a&lt;b') || xml.includes('x&lt;y'), xml.slice(0, 300));
+  ok('公式后的正文还在', xml.includes('后面还有正文'));
+}
+
+// ---- 冷门不等号归一：⩾/⩽ 很多字体没有字形，会显示成空心方块 ----
+{
+  eq('⩾ 归一到 ≥', normalizeMathGlyphs('i⩾1'), 'i≥1');
+  eq('⩽ 归一到 ≤', normalizeMathGlyphs('x⩽y'), 'x≤y');
+  eq('常见写法不动', normalizeMathGlyphs('a ≥ b ≤ c'), 'a ≥ b ≤ c');
+
+  const buf = await toDocxBuffer([{ label: 'p', markdown: '\\[\\sum_{i \\geqslant 1} G_{ik}\\]' }]);
+  const xml = readZipEntry(buf, 'word/document.xml') ?? '';
+  ok('docx 里不再出现 ⩾', !xml.includes('\u2A7E'), 'still has U+2A7E');
+}
+
+// ---- 图片：结构还原插回的 data URI 图 ----
+// 用真实 fixture 的 PNG（结构还原产出的图就是 PNG 字节）
+{
+  const png = fs.readFileSync(path.join(ROOT, 'fixtures/synth/table-simple.png'));
+  const src = `data:image/png;base64,${png.toString('base64')}`;
+  const md = `Figure 1: embedded table screenshot\n\n![Figure 1: embedded table screenshot](${src})\n\n正文继续。`;
+
+  const html = toHtmlDocument([{ label: 'p1', markdown: md }]);
+  ok('html 输出 figure', html.includes('<figure>'), html.slice(0, 200));
+  ok('html 输出 img 且是 data URI', html.includes('src="data:image/png;base64,'), 'no data uri');
+  ok('html 图注进 figcaption', html.includes('<figcaption>Figure 1: embedded table screenshot</figcaption>'));
+  ok('html 图片不进正文段落', !/<p>!\[/.test(html));
+
+  const docx = await toDocxBuffer([{ label: 'p1', markdown: md }]);
+  const xml = readZipEntry(docx, 'word/document.xml') ?? '';
+  ok('docx 嵌入图片对象', /<w:drawing/.test(xml) && /a:blip/.test(xml), xml.slice(0, 300));
+  ok('docx 打包了 media 文件', docx.includes(Buffer.from('word/media/', 'utf8')));
+  ok('docx 图注是独立段落', xml.includes('Figure 1: embedded table screenshot'));
+
+  // 图注在但没有图（扫描件/早期结果）：留可见标记，不能崩
+  const noImage = await toDocxBuffer([{ label: 'p2', markdown: '![正文里的图]()' }]);
+  ok('docx 无图时不崩', noImage.subarray(0, 2).toString('hex') === '504b');
+}
+
+// ---- 页标签：页码只出现一次 ----
+{
+  const suffixLabel = await toDocxBuffer([
+    { label: 'layout-3p.pdf p1', markdown: 'a' },
+    { label: 'layout-3p.pdf p2', markdown: 'b' },
+  ]);
+  const xml = readZipEntry(suffixLabel, 'word/document.xml') ?? '';
+  ok('docx 页标签不重复拼页码', xml.includes('p1 · layout-3p.pdf') && !xml.includes('p1 · layout-3p.pdf p1'), xml.slice(0, 200));
+
+  const prefixLabel = await toDocxBuffer([
+    { label: 'p1 混合排版', markdown: 'a' },
+    { label: 'p2 表格', markdown: 'b' },
+  ]);
+  const xml2 = readZipEntry(prefixLabel, 'word/document.xml') ?? '';
+  ok('docx 前缀式页标签也不重复', xml2.includes('p1 · 混合排版') && !xml2.includes('p1 · p1 混合排版'), xml2.slice(0, 200));
+}
+
+// ---- Markdown 图片旁置 ----
+{
+  const png = fs.readFileSync(path.join(ROOT, 'fixtures/synth/table-simple.png'));
+  const src = `data:image/png;base64,${png.toString('base64')}`;
+  const md = `正文\n\n![图 1 示意](${src})\n\n后续`;
+  const { markdown, assets } = splitMarkdownAssets(md, '报告.assets');
+  ok('图片被抽成旁置文件', assets.length === 1 && markdown.includes('![图 1 示意](报告.assets/img-1.png)'), markdown.slice(0, 120));
+  ok('旁置文件是原始字节', assets[0]?.data.equals(png), `${assets[0]?.data.length} vs ${png.length}`);
+  ok('md 里不再有 base64', !markdown.includes('base64'), markdown.slice(0, 120));
+
+  const none = splitMarkdownAssets('没有图片的正文', 'x.assets');
+  ok('没有图片时不产生资产', none.assets.length === 0 && none.markdown === '没有图片的正文');
+}
+
+// ---- keep 模式：分隔线不在第一页开头 ----
+{
+  const md = toMarkdown(
+    [
+      { label: 'a.pdf p1', markdown: '第一页' },
+      { label: 'a.pdf p2', markdown: '第二页' },
+    ],
+    { pageMode: 'keep' }
+  );
+  ok('第一页之前没有 ---', !md.trimStart().startsWith('---'), md.slice(0, 40));
+  ok('页之间有 ---', /<!-- page 2[\s\S]{0,40}-->\n\n---/.test(md), md);
 }
 
 console.log(`${passed} passed, ${fails.length} failed`);

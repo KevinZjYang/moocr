@@ -6,6 +6,7 @@ import { runTextLayerPage } from './textlayer-run';
 import type { PageText } from '../../../packages/textlayer/src/index.ts';
 import { applyTheme, readTheme, saveTheme } from './theme';
 import { RuntimePanel, type RuntimeProgressView, type RuntimeStatusView } from './RuntimePanel';
+import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import './runtime-panel.css';
 
 interface PageTimings {
@@ -51,7 +52,9 @@ interface Item {
   name: string;
   pageNo?: number;
   dataUrl?: string;
-  /** PDF 页的文本层（图片没有这一项） */
+  /** PDF 页的结构提示（文本层 + 内嵌图），导出时用于还原标题层级与图表 */
+  structure?: PageStructure;
+  /** PDF 页的文本层（图片没有这一项）；与 structure 共用同一份行数据 */
   textLayer?: PageText;
   /** 文本层页里需要局部 OCR 的区域，图已裁好 */
   crops?: PdfCrop[];
@@ -132,6 +135,8 @@ export default function App(): JSX.Element {
   const [schemaText, setSchemaText] = useState('');
   const [showSchema, setShowSchema] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  /** 导出时是否保留原分页；默认不勾 = 跨页续接 */
+  const [keepPages, setKeepPages] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
 
@@ -229,6 +234,7 @@ export default function App(): JSX.Element {
             name: `${baseName(p)} · p${pg.pageNo}`,
             pageNo: pg.pageNo,
             dataUrl: pg.dataUrl,
+            structure: pg.structure,
             textLayer: pg.textLayer,
             crops: pg.crops,
             status: 'idle',
@@ -513,21 +519,32 @@ export default function App(): JSX.Element {
   const doExport = useCallback(
     async (format: 'md' | 'html' | 'docx') => {
       setExportOpen(false);
-      const pages = doneItems.map((i) => ({ label: i.name, markdown: i.result!.markdown }));
+      // 结构提示随每页一起送过去：导出时才注入标题层级与图片（不进识别结果、不进缓存）
+      const pages = doneItems.map((i) => ({
+        label: i.name,
+        markdown: i.result!.markdown,
+        pageNo: i.pageNo,
+        structure: i.structure,
+      }));
       if (pages.length === 0) {
         setNotice('还没有识别结果可导出');
         return;
       }
       const defaultName =
         doneItems.length === 1 ? stem(doneItems[0].name) : `moocr-${doneItems.length}pages`;
-      const r = await api.export({ format, pages, defaultName });
+      const r = await api.export({
+        format,
+        pages,
+        defaultName,
+        pageMode: keepPages ? 'keep' : 'merge',
+      });
       if (r.ok) {
         setNotice(`已导出 ${r.path}`);
       } else if (!r.canceled) {
         setNotice(`导出失败：${r.error ?? '未知错误'}`);
       }
     },
-    [doneItems]
+    [doneItems, keepPages]
   );
 
   /** 自绘菜单的动作分发：需要界面状态的自己处理，其余交给主进程 */
@@ -671,6 +688,10 @@ export default function App(): JSX.Element {
                 <button onClick={() => void doExport('md')}>Markdown (.md)</button>
                 <button onClick={() => void doExport('html')}>HTML (.html)</button>
                 <button onClick={() => void doExport('docx')}>Word (.docx)</button>
+                <label className="menu-check" title="勾上则每页另起一页；不勾则跨页的句子和表格会接回一起">
+                  <input type="checkbox" checked={keepPages} onChange={(e) => setKeepPages(e.target.checked)} />
+                  保留原分页
+                </label>
               </div>
             )}
           </div>
