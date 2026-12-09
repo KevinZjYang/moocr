@@ -1,82 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MarkdownView } from './MarkdownView';
+import { FileTree } from './FileTree';
 import { MenuBar, type ThemeMode } from './MenuBar';
-import { renderPdf, type PdfCrop } from './pdf';
-import { runTextLayerPage } from './textlayer-run';
-import type { PageText } from '../../../packages/textlayer/src/index.ts';
+import { PreviewStack, ResultStack } from './PageStack';
+import { renderPdf } from './pdf';
+import type { RuntimeProgressView, RuntimeStatusView } from './RuntimePanel';
+import { RuntimePanel } from './RuntimePanel';
+import { runTextLayerPage, type CropResponse } from './textlayer-run';
 import { applyTheme, readTheme, saveTheme } from './theme';
-import { RuntimePanel, type RuntimeProgressView, type RuntimeStatusView } from './RuntimePanel';
-import type { PageStructure } from '../../../packages/layout/src/types.ts';
+import { useScrollSync } from './useScrollSync';
+import {
+  baseName,
+  exportName,
+  exportPages,
+  flattenAll,
+  flattenVisible,
+  isPdf,
+  labelIndex,
+  moveActive,
+  pageKey,
+  pageLabel,
+  planScope,
+  selectGroup,
+  selectRange,
+  toggleSelection,
+  type FileGroup,
+  type PageItem,
+  type PageResult,
+  type Scope,
+} from './session';
 import './runtime-panel.css';
 
-interface PageTimings {
-  wallMs: number;
-  promptTokens: number | null;
-  cachedTokens: number | null;
-  predictedTokens: number | null;
-  prefillTps: number | null;
-  decodeTps: number | null;
-}
-
-interface Attempt {
-  task: string;
-  finishReason: string;
-  chars: number;
-  degenerated: boolean;
-  wallMs: number;
-}
-
-interface PageResult {
-  file: string;
-  task: string;
-  markdown: string;
-  summary: { chars: number; lines: number; nonEmpty: number; headings: number; latexBlocks: number; inlineLatex: number; tables: number };
-  timings: PageTimings;
-  attempts: Attempt[];
-  finishReason: string;
-  degenerated: boolean;
-  warnings: string[];
-  json?: unknown;
-  /** 本页正文来源：OCR / PDF 文本层（文本层页只有表格与公式走模型） */
-  source?: 'ocr' | 'textlayer';
-  patchSummary?: { tables: number; formulas: number; failed: number };
-}
-
-interface Item {
-  /** React key，也是识别时传给主进程的 label（必须唯一） */
-  key: string;
-  /** 原文件绝对路径（图片用于读图；PDF 页用于追溯来源） */
-  path: string;
-  /** 识别请求里的 label，result.file 会等于它 */
-  label: string;
-  name: string;
-  pageNo?: number;
-  dataUrl?: string;
-  /** PDF 页的结构提示（文本层 + 内嵌图），导出时用于还原标题层级与图表 */
-  structure?: PageStructure;
-  /** PDF 页的文本层（图片没有这一项）；与 structure 共用同一份行数据 */
-  textLayer?: PageText;
-  /** 文本层页里需要局部 OCR 的区域，图已裁好 */
-  crops?: PdfCrop[];
-  /** 用户对某页强制走 OCR，忽略文本层 */
-  forceOcr?: boolean;
-  result?: PageResult;
-  error?: string;
-  status: 'idle' | 'loading' | 'running' | 'done' | 'error';
-  /** 产出当前 result 时用的任务与预设，用来判断结果是否过期 */
-  resultTask?: string;
-  resultPreset?: string;
-}
-
-/** 结果不是用当前设置跑出来的 —— 界面要提示重跑 */
-const isStale = (i: Item, task: string, preset: string): boolean =>
-  i.status === 'done' && !!i.result && (i.resultTask !== task || i.resultPreset !== preset);
-
-/** 待识别：没跑过、失败过、或结果过期 */
-const isPending = (i: Item, task: string, preset: string): boolean =>
-  i.status === 'idle' || i.status === 'error' || isStale(i, task, preset);
-
 type ServerState = { state: string; preset?: string; message?: string; imageMaxTokens?: number };
+type Notice = { text: string; path?: string };
 
 const TASK_LABELS: Record<string, string> = {
   document: '整页文档',
@@ -95,28 +50,27 @@ const PRESET_HINTS: Record<string, string> = {
 
 const api = (window as unknown as { moocr: Record<string, any> }).moocr;
 
-function fmtMs(ms: number): string {
-  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
-}
-
-function baseName(p: string): string {
-  const seg = p.split(/[\\/]/);
-  return seg[seg.length - 1] ?? p;
-}
-
-function stem(p: string): string {
-  const n = baseName(p);
-  const i = n.lastIndexOf('.');
-  return i > 0 ? n.slice(0, i) : n;
-}
+/** 键盘导航只认这些键；输入框聚焦时一律让路 */
+const NAV_KEYS: Record<string, 'prev' | 'next' | 'first' | 'last'> = {
+  ArrowUp: 'prev',
+  k: 'prev',
+  ArrowDown: 'next',
+  j: 'next',
+  PageUp: 'prev',
+  PageDown: 'next',
+  Home: 'first',
+  End: 'last',
+};
 
 export default function App(): JSX.Element {
-  const [items, setItems] = useState<Item[]>([]);
-  const [active, setActive] = useState(0);
+  const [groups, setGroups] = useState<FileGroup[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [task, setTask] = useState('document');
   const [preset, setPreset] = useState('standard');
   const [parallel, setParallel] = useState(1);
   const [busy, setBusy] = useState(false);
+  const [batch, setBatch] = useState<{ keys: string[]; done: Set<string> } | null>(null);
   const [server, setServer] = useState<ServerState>({ state: 'idle' });
   const [caps, setCaps] = useState<{
     presets: { id: string; imageMaxTokens: number }[];
@@ -129,16 +83,39 @@ export default function App(): JSX.Element {
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [runtimeStarting, setRuntimeStarting] = useState(false);
   const [rtProgress, setRtProgress] = useState<RuntimeProgressView | null>(null);
-  const [progress, setProgress] = useState<{ index: number; total: number; file: string; done?: boolean } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
   const [schemaText, setSchemaText] = useState('');
   const [showSchema, setShowSchema] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportScope, setExportScope] = useState<Scope>('all');
   /** 导出时是否保留原分页；默认不勾 = 跨页续接 */
   const [keepPages, setKeepPages] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
+
+  const groupsRef = useRef<FileGroup[]>([]);
+  /**
+   * 已在列表里的文件 id（同步维护）。
+   * 不能只靠 groupsRef：它要等 React 提交才更新，连着两步打开同一个文件
+   * （双击 Ctrl+O、或一边解析一边再拖进来）就会重复入列，React 立刻报 key 重复。
+   */
+  const knownIds = useRef<Set<string>>(new Set());
+  /** 新入列的文件想让它成为当前页；等 DOM 提交后再定位 */
+  const pendingFocus = useRef<string | null>(null);
+  /** 新 PDF 的第一页还没渲出来：等第一页渲完再定位 */
+  const pendingFirstPage = useRef(false);
+  /** Shift 连选的锚点 */
+  const anchor = useRef<string | null>(null);
+  /** 本批识别是否已被用户取消 */
+  const cancelRef = useRef(false);
+  const labelMap = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    groupsRef.current = groups;
+    labelMap.current = labelIndex(groups);
+    knownIds.current = new Set(groups.map((g) => g.id));
+  }, [groups]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -153,9 +130,151 @@ export default function App(): JSX.Element {
     mq.addEventListener('change', on);
     return () => mq.removeEventListener('change', on);
   }, [theme]);
-  const dragRef = useRef(false);
-  /** 新增项想让它成为当前选中项；等 items 更新后再定位，避免索引错位 */
-  const pendingFocus = useRef<string | null>(null);
+
+  // ── 状态补丁 ────────────────────────────────────────────────
+  const patchGroup = useCallback((id: string, patch: Partial<FileGroup>) => {
+    setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, ...patch } : g)));
+  }, []);
+
+  const patchPage = useCallback((key: string, patch: Partial<PageItem>) => {
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.pages.some((p) => p.key === key)
+          ? { ...g, pages: g.pages.map((p) => (p.key === key ? { ...p, ...patch } : p)) }
+          : g
+      )
+    );
+  }, []);
+
+  const markBatchDone = useCallback((keys: string[]) => {
+    setBatch((b) => {
+      if (!b) return b;
+      const next = new Set(b.done);
+      for (const k of keys) if (b.keys.includes(k)) next.add(k);
+      return { ...b, done: next };
+    });
+  }, []);
+
+  // ── 打开文件 ────────────────────────────────────────────────
+  const addPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      const dup = paths.filter((p) => knownIds.current.has(p));
+      const fresh = paths.filter((p) => !knownIds.current.has(p));
+      if (dup.length > 0) setNotice({ text: `${dup.map(baseName).join('、')} 已在列表中` });
+      if (fresh.length === 0) return;
+      for (const p of fresh) knownIds.current.add(p);
+
+      const images = fresh.filter((p) => !isPdf(p));
+      const pdfs = fresh.filter(isPdf);
+
+      const imageGroups: FileGroup[] = images.map((p) => ({
+        id: p,
+        path: p,
+        name: baseName(p),
+        kind: 'image',
+        collapsed: false,
+        loading: null,
+        pages: [{ key: pageKey(p), label: pageLabel(p), name: baseName(p), path: p, status: 'idle' }],
+      }));
+      const pdfGroups: FileGroup[] = pdfs.map((p) => ({
+        id: p,
+        path: p,
+        name: baseName(p),
+        kind: 'pdf',
+        collapsed: false,
+        loading: { done: 0, total: null },
+        pages: [],
+      }));
+
+      // 追加到末尾（保留先后关系），随后把视野挪到新文件
+      setGroups((prev) => [...prev, ...imageGroups, ...pdfGroups]);
+      pendingFocus.current = imageGroups[0]?.pages[0].key ?? null;
+      pendingFirstPage.current = imageGroups.length === 0 && pdfGroups.length > 0;
+
+      for (const g of imageGroups) {
+        const r = await api.readImage(g.path);
+        if (r.ok) patchPage(g.pages[0].key, { dataUrl: r.dataUrl });
+        else patchPage(g.pages[0].key, { status: 'error', error: r.error });
+      }
+
+      for (const g of pdfGroups) {
+        setLoading(`解析 PDF：${g.name}`);
+        let total: number | null = null;
+        /** 只让第一个 PDF 的第一页抢焦点：后面的 PDF 不该把视野拽走 */
+        let firstTaken = false;
+        try {
+          const r = await api.readPdf(g.path);
+          if (!r.ok) {
+            patchGroup(g.id, { error: r.error, loading: null });
+            setNotice({ text: `${g.name}：${r.error}` });
+            continue;
+          }
+          await renderPdf(r.data, {
+            maxEdge: 1600,
+            onPage: (n, t) => {
+              total = t;
+              setLoading(`渲染 ${g.name} 第 ${n}/${t} 页`);
+              setGroups((prev) => prev.map((x) => (x.id === g.id ? { ...x, loading: { done: x.pages.length, total: t } } : x)));
+            },
+            // 逐页入列：不等整本渲完才出现（S2.8）
+            onRenderedPage: (pg) => {
+              const item: PageItem = {
+                key: pageKey(g.id, pg.pageNo),
+                label: pageLabel(g.id, pg.pageNo),
+                name: `p${pg.pageNo}`,
+                path: g.id,
+                pageNo: pg.pageNo,
+                dataUrl: pg.dataUrl,
+                structure: pg.structure,
+                textLayer: pg.textLayer,
+                crops: pg.crops,
+                status: 'idle',
+              };
+              setGroups((prev) =>
+                prev.map((x) =>
+                  x.id === g.id
+                    ? {
+                        ...x,
+                        pages: [...x.pages, item],
+                        loading: { done: x.pages.length + 1, total: total ?? x.loading?.total ?? null },
+                      }
+                    : x
+                )
+              );
+              if (pendingFirstPage.current && !firstTaken) {
+                firstTaken = true;
+                pendingFirstPage.current = false;
+                pendingFocus.current = item.key;
+              }
+            },
+          });
+          patchGroup(g.id, { loading: null });
+        } catch (e) {
+          patchGroup(g.id, { error: (e as Error).message, loading: null });
+          setNotice({ text: `PDF 渲染失败：${(e as Error).message}` });
+        } finally {
+          setLoading(null);
+        }
+      }
+    },
+    [patchGroup, patchPage]
+  );
+
+  // 主进程缓存了命令行文件，挂载完主动取一次（不取就丢了）
+  useEffect(() => {
+    void api.claimArgv().then((paths: string[]) => {
+      if (paths.length > 0) void addPaths(paths);
+    });
+  }, [addPaths]);
+
+  // 命令行参数 / 「用 moocr 打开」传来的路径
+  useEffect(() => api.onOpenPaths((paths: string[]) => void addPaths(paths)), [addPaths]);
+
+  const pickFiles = useCallback(async () => {
+    const paths = await api.openFiles();
+    await addPaths(paths);
+  }, [addPaths]);
 
   useEffect(() => {
     void (async () => {
@@ -168,9 +287,9 @@ export default function App(): JSX.Element {
     })();
     const offA = api.onServerState((s: ServerState) => setServer(s));
     const offB = api.onProgress((p: { index: number; total: number; file: string; phase: string }) => {
-      // 主进程按完成顺序回传，用 index 只是定位，进度条按已完成张数走
-      if (p.phase === 'done') setProgress({ index: p.index, total: p.total, file: p.file, done: true });
-      else setProgress({ index: p.index, total: p.total, file: p.file, done: false });
+      if (p.phase !== 'done') return;
+      const key = labelMap.current.get(p.file);
+      if (key) markBatchDone([key]);
     });
     const offC = api.onMenuOpen(() => void pickFiles());
     const offD = api.onRuntimeState((s: RuntimeStatusView) => setRuntime(s));
@@ -188,100 +307,16 @@ export default function App(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const setItem = useCallback((key: string, patch: Partial<Item>) => {
-    setItems((prev) => prev.map((i) => (i.key === key ? { ...i, ...patch } : i)));
-  }, []);
-
-  const addPaths = useCallback(
-    async (paths: string[]) => {
-      if (!paths.length) return;
-      const images = paths.filter((p) => !/\.pdf$/i.test(p));
-      const pdfs = paths.filter((p) => /\.pdf$/i.test(p));
-
-      const fresh: Item[] = images.map((p) => ({
-        key: p,
-        path: p,
-        label: p,
-        name: baseName(p),
-        status: 'idle',
-      }));
-      setItems((prev) => {
-        const seen = new Set(prev.map((i) => i.key));
-        return [...prev, ...fresh.filter((f) => !seen.has(f.key))];
-      });
-
-      for (const item of fresh) {
-        const r = await api.readImage(item.path);
-        if (r.ok) setItem(item.key, { dataUrl: r.dataUrl });
-      }
-
-      for (const p of pdfs) {
-        setLoading(`解析 PDF：${baseName(p)}`);
-        try {
-          const r = await api.readPdf(p);
-          if (!r.ok) {
-            setNotice(`${baseName(p)}：${r.error}`);
-            continue;
-          }
-          const pages = await renderPdf(r.data, {
-            maxEdge: 1600,
-            onPage: (n, total) => setLoading(`渲染 ${baseName(p)} 第 ${n}/${total} 页`),
-          });
-          const pageItems: Item[] = pages.map((pg) => ({
-            key: `${p}#${pg.pageNo}`,
-            path: p,
-            label: `${baseName(p)} p${pg.pageNo}`,
-            name: `${baseName(p)} · p${pg.pageNo}`,
-            pageNo: pg.pageNo,
-            dataUrl: pg.dataUrl,
-            structure: pg.structure,
-            textLayer: pg.textLayer,
-            crops: pg.crops,
-            status: 'idle',
-          }));
-          setItems((prev) => {
-            const seen = new Set(prev.map((i) => i.key));
-            return [...prev, ...pageItems.filter((f) => !seen.has(f.key))];
-          });
-        } catch (e) {
-          setNotice(`PDF 渲染失败：${(e as Error).message}`);
-        } finally {
-          setLoading(null);
-        }
-      }
-    },
-    [setItem]
-  );
-
-  // 主进程缓存了命令行文件，挂载完主动取一次（不取就丢了）
-  useEffect(() => {
-    void api.claimArgv().then((paths) => {
-      if (paths.length > 0) void addPaths(paths);
-    });
-  }, [addPaths]);
-
-  // 命令行参数 / 「用 moocr 打开」传来的路径
-  useEffect(() => {
-    const off = api.onOpenPaths((paths: string[]) => void addPaths(paths));
-    return off;
-  }, [addPaths]);
-
-  const pickFiles = useCallback(async () => {
-    const paths = await api.openFiles();
-    await addPaths(paths);
-  }, [addPaths]);
-
   const onDrop = useCallback(
     async (e: React.DragEvent) => {
       e.preventDefault();
-      dragRef.current = false;
       const paths: string[] = [];
       for (const f of Array.from(e.dataTransfer.files)) {
         const p = api.pathForFile?.(f);
         if (p) paths.push(p);
       }
       if (paths.length === 0) {
-        setNotice('拖拽拿不到文件路径，请用「打开文件」按钮');
+        setNotice({ text: '拖拽拿不到文件路径，请用「打开文件」按钮' });
         return;
       }
       await addPaths(paths);
@@ -289,9 +324,438 @@ export default function App(): JSX.Element {
     [addPaths]
   );
 
+  // ── 滚动联动 ────────────────────────────────────────────────
+  const sync = useScrollSync(activeKey, setActiveKey);
+
+  // 新入列的页落到 DOM 后再定位
+  useEffect(() => {
+    const key = pendingFocus.current;
+    if (!key) return;
+    if (!flattenAll(groups).some((p) => p.key === key)) return;
+    pendingFocus.current = null;
+    setActiveKey(key);
+    sync.focus(key);
+  }, [groups, sync]);
+
+  // ── 选中 ────────────────────────────────────────────────────
+  const order = useMemo(() => flattenVisible(groups), [groups]);
+
+  const toggleSelect = useCallback(
+    (key: string, shift: boolean) => {
+      // 锚点必须在 updater 外面取：React 可能推迟执行 updater，
+      // 那时 anchor 已经被下一行改成当前页了，Shift 范围会退化成只选一张。
+      const from = anchor.current;
+      anchor.current = key;
+      setSelected((prev) => (shift && from ? selectRange(prev, order, from, key) : toggleSelection(prev, key)));
+      setActiveKey(key);
+    },
+    [order]
+  );
+
+  const selectAll = useCallback(
+    (on: boolean) => {
+      setSelected(on ? new Set(order.map((p) => p.key)) : new Set());
+    },
+    [order]
+  );
+
+  const activate = useCallback((key: string) => {
+    setActiveKey(key);
+    anchor.current = key;
+  }, []);
+
+  const activateAndFocus = useCallback(
+    (key: string) => {
+      activate(key);
+      sync.focus(key);
+    },
+    [activate, sync]
+  );
+
+  /** 在中栏/右栏里点某一页：只把「另一栏」对齐过去，不把被点的这一栏顶到页首 */
+  const activateIn = useCallback(
+    (key: string, col: 'preview' | 'result') => {
+      activate(key);
+      sync.focus(key, col);
+    },
+    [activate, sync]
+  );
+
+  // ── 键盘导航 ────────────────────────────────────────────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (order.length === 0) return;
+        e.preventDefault();
+        setSelected(new Set(order.map((p) => p.key)));
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (selected.size === 0) return;
+        e.preventDefault();
+        setSelected(new Set());
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const action = NAV_KEYS[e.key];
+      if (!action) return;
+      const next = moveActive(order, activeKey, action);
+      if (!next) return;
+      e.preventDefault();
+      activateAndFocus(next);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [order, activeKey, selected, activateAndFocus]);
+
+  // ── 识别 ────────────────────────────────────────────────────
+  const run = useCallback(
+    async (only?: PageItem[]) => {
+      if (busy) return;
+      if (runtime && !runtime.ready) {
+        setRuntimeOpen(true);
+        setNotice({ text: '先把运行时资产下载完，才能开始识别。' });
+        return;
+      }
+
+      const targets = (
+        only ?? planScope(groups, selected, selected.size > 0 ? 'selection' : 'all', task, preset).targets
+      ).filter((p) => p.status !== 'running' && p.status !== 'loading');
+      if (targets.length === 0) {
+        setNotice({ text: '没有需要识别的页' });
+        return;
+      }
+
+      let kieSchema: string | undefined;
+      if (task === 'kie' && schemaText.trim()) {
+        try {
+          JSON.parse(schemaText);
+          kieSchema = schemaText;
+        } catch {
+          setNotice({ text: 'KIE schema 不是合法 JSON' });
+          setShowSchema(true);
+          return;
+        }
+      }
+
+      /** 取消时要把没跑到的页还原成原样，否则会卡在「识别中」 */
+      const before = new Map(targets.map((t) => [t.key, { status: t.status, error: t.error, result: t.result }]));
+      const targetKeys = new Set(targets.map((t) => t.key));
+      const cancelNotice = (settled: number) =>
+        setNotice({ text: `已取消：本批 ${targets.length} 页里完成了 ${settled} 页，剩余 ${targets.length - settled} 页未识别` });
+
+      cancelRef.current = false;
+      setBusy(true);
+      setNotice(null);
+      setBatch({ keys: targets.map((t) => t.key), done: new Set() });
+      setGroups((prev) =>
+        prev.map((g) => ({
+          ...g,
+          pages: g.pages.map((p) => (targetKeys.has(p.key) ? { ...p, status: 'running' as const, error: undefined } : p)),
+        }))
+      );
+
+      const restore = (keys: string[]) => {
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            pages: g.pages.map((p) => {
+              const b = before.get(p.key);
+              return b && keys.includes(p.key) ? { ...p, status: b.status, error: b.error, result: b.result } : p;
+            }),
+          }))
+        );
+      };
+
+      try {
+        const settled = new Set<string>();
+        const fallbackReasons = new Map<string, string>();
+
+        if (task === 'document') {
+          for (const t of targets) {
+            if (cancelRef.current) break;
+            if (!t.textLayer || t.forceOcr || !t.crops) continue;
+            const outcome = await runTextLayerPage({
+              label: t.label,
+              pageText: t.textLayer,
+              crops: t.crops,
+              preset,
+              parallel,
+              identify: (req) => api.identify(req) as Promise<CropResponse>,
+            });
+            if ('result' in outcome) {
+              settled.add(t.key);
+              patchPage(t.key, {
+                result: outcome.result as PageResult,
+                status: 'done',
+                resultTask: task,
+                resultPreset: preset,
+                error: undefined,
+              });
+              markBatchDone([t.key]);
+            } else {
+              fallbackReasons.set(t.key, outcome.fallback);
+            }
+          }
+        }
+
+        if (cancelRef.current) {
+          restore(targets.map((t) => t.key).filter((k) => !settled.has(k)));
+          cancelNotice(settled.size);
+          return;
+        }
+
+        const ocrTargets = targets.filter((t) => !settled.has(t.key));
+        if (ocrTargets.length === 0) return;
+
+        const ocrKeys = new Set(ocrTargets.map((t) => t.key));
+        const res = await api.identify({
+          targets: ocrTargets.map((t) => ({ label: t.label, path: t.pageNo ? undefined : t.path, imageUri: t.dataUrl })),
+          task,
+          preset,
+          parallel,
+          kieSchema,
+        });
+
+        if (!res.ok) {
+          if (res.code === 'RUNTIME_MISSING') {
+            setRuntimeOpen(true);
+            void api.runtimeStatus().then((s: RuntimeStatusView) => setRuntime(s));
+          }
+          if (res.canceled) {
+            restore([...ocrKeys]);
+            cancelNotice(settled.size + 0);
+            return;
+          }
+          setNotice({ text: res.error });
+          setGroups((prev) =>
+            prev.map((g) => ({
+              ...g,
+              pages: g.pages.map((p) => (ocrKeys.has(p.key) ? { ...p, status: 'error' as const, error: res.error } : p)),
+            }))
+          );
+          return;
+        }
+
+        const byLabel = new Map<string, PageResult>();
+        for (const r of res.results as PageResult[]) byLabel.set(r.file, r);
+
+        const patched = new Map<string, PageResult>();
+        for (const t of ocrTargets) {
+          const r = byLabel.get(t.label);
+          if (!r) continue;
+          const reason = fallbackReasons.get(t.key);
+          patched.set(t.key, reason ? { ...r, warnings: [...r.warnings, `本页回退整页 OCR：${reason}`] } : r);
+        }
+
+        // 没有结果的页不能留在 running：run() 会过滤 running，用户再也重试不了。
+        // 但用户取消时它们不是「失败」，要还原成跑之前的样子（原来的结果也在）。
+        const missing = new Set([...ocrKeys].filter((k) => !patched.has(k)));
+        const failed = res.canceled ? new Set<string>() : missing;
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            pages: g.pages.map((p) => {
+              if (!ocrKeys.has(p.key)) return p;
+              const r = patched.get(p.key);
+              if (r) {
+                return { ...p, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };
+              }
+              return failed.has(p.key) ? { ...p, status: 'error' as const, error: '这一页没有返回结果，可以重试' } : p;
+            }),
+          }))
+        );
+        if (missing.size > 0) restore([...missing]);
+        markBatchDone([...patched.keys()]);
+
+        if (res.canceled) cancelNotice(settled.size + patched.size);
+      } catch (err) {
+        const msg = (err as Error).message;
+        setNotice({ text: msg });
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            pages: g.pages.map((p) =>
+              targetKeys.has(p.key) && p.status === 'running' ? { ...p, status: 'error' as const, error: msg } : p
+            ),
+          }))
+        );
+      } finally {
+        cancelRef.current = false;
+        // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
+        setBusy(false);
+        setBatch(null);
+      }
+    },
+    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone]
+  );
+
+  const cancel = useCallback(() => {
+    cancelRef.current = true;
+    setNotice({ text: '正在取消…已开工的页会跑完' });
+    void api.identifyCancel();
+  }, []);
+
+  /** 批量在跑时任何「再跑一页」的入口都要有回应，而不是静默失效 */
+  const runOrWarn = useCallback(
+    (pages: PageItem[]) => {
+      if (busy) {
+        setNotice({ text: '正在识别中，先点主按钮「取消」再单独重跑这一页' });
+        return;
+      }
+      void run(pages);
+    },
+    [busy, run]
+  );
+
+  // 截图完成：加入列表并立刻识别这一张
+  useEffect(() => {
+    const off = api.onCapture((c: { path: string }) => {
+      void (async () => {
+        const name = `截图 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+        const item: PageItem = { key: pageKey(c.path), label: pageLabel(c.path), name, path: c.path, status: 'idle' };
+        const r = await api.readImage(c.path);
+        const ready: PageItem = r.ok ? { ...item, dataUrl: r.dataUrl } : item;
+        knownIds.current.add(c.path);
+        setGroups((prev) => [
+          ...prev,
+          { id: c.path, path: c.path, name, kind: 'image', collapsed: false, loading: null, pages: [ready] },
+        ]);
+        pendingFocus.current = item.key;
+        if (ready.dataUrl) await run([ready]);
+        else setNotice({ text: `${name}：读取失败，可直接点识别重试` });
+      })();
+    });
+    return off;
+  }, [run]);
+
+  useEffect(() => api.onNotice((n: { text: string }) => setNotice({ text: n.text })), []);
+
+  // 清空是不可逆的破坏性操作，确认条留 3 秒，避免用户分心时一误点就清掉
+  useEffect(() => {
+    if (!confirmClear) return;
+    const t = setTimeout(() => setConfirmClear(false), 3000);
+    return () => clearTimeout(t);
+  }, [confirmClear]);
+
+  // ── 移除 / 清空 ─────────────────────────────────────────────
+  const removePage = useCallback(
+    (key: string) => {
+      const flat = flattenAll(groupsRef.current);
+      const idx = flat.findIndex((p) => p.key === key);
+      const neighbor = flat[idx + 1]?.key ?? flat[idx - 1]?.key ?? null;
+      setGroups((prev) =>
+        prev
+          .map((g) => (g.pages.some((p) => p.key === key) ? { ...g, pages: g.pages.filter((p) => p.key !== key) } : g))
+          // 整组被删空且没在渲染：连组一起走，避免留下一个空壳
+          .filter((g) => g.pages.length > 0 || g.loading !== null || g.error !== undefined)
+      );
+      setSelected((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+      if (activeKey === key) setActiveKey(neighbor);
+    },
+    [activeKey]
+  );
+
+  const removeGroup = useCallback(
+    (id: string) => {
+      const flat = flattenAll(groupsRef.current);
+      const own = new Set(groupsRef.current.find((g) => g.id === id)?.pages.map((p) => p.key) ?? []);
+      // 邻居要在「去掉这一组之后」的顺序里取：直接 flat[idx+1] 会拿到本组下一页，
+      // 而它马上就被删掉了，activeKey 会指向一个不存在的页
+      const rest = flat.filter((p) => !own.has(p.key));
+      const idx = flat.findIndex((p) => own.has(p.key));
+      const neighbor = rest[idx]?.key ?? rest[idx - 1]?.key ?? null;
+      knownIds.current.delete(id);
+      setGroups((prev) => prev.filter((g) => g.id !== id));
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const k of prev) if (k.startsWith(`${id}#`)) next.delete(k);
+        return next;
+      });
+      if (activeKey?.startsWith(`${id}#`)) setActiveKey(neighbor);
+    },
+    [activeKey]
+  );
+
+  const clearAll = useCallback(() => {
+    setConfirmClear(false);
+    knownIds.current.clear();
+    setGroups([]);
+    setSelected(new Set());
+    setActiveKey(null);
+    setBatch(null);
+    setNotice(null);
+  }, []);
+
+  const toggleCollapse = useCallback((id: string) => {
+    setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, collapsed: !g.collapsed } : g)));
+  }, []);
+
+  const toggleForceOcr = useCallback(
+    (page: PageItem) => {
+      if (busy) {
+        setNotice({ text: '正在识别中，先点主按钮「取消」再切换这一页的来源' });
+        return;
+      }
+      const next = !page.forceOcr;
+      patchPage(page.key, { forceOcr: next });
+      // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
+      void run([{ ...page, forceOcr: next, status: 'idle' }]);
+    },
+    [busy, patchPage, run]
+  );
+
+  // ── 导出 ────────────────────────────────────────────────────
+  const activeGroupId = useMemo(
+    () => groups.find((g) => g.pages.some((p) => p.key === activeKey))?.id ?? null,
+    [groups, activeKey]
+  );
+
+  const scopeCounts = useMemo(
+    () => ({
+      all: exportPages(groups, 'all', selected).length,
+      group: activeGroupId ? exportPages(groups, 'group', selected, activeGroupId).length : 0,
+      selection: exportPages(groups, 'selection', selected).length,
+    }),
+    [groups, selected, activeGroupId]
+  );
+
+  const doExport = useCallback(
+    async (format: 'md' | 'html' | 'docx') => {
+      setExportOpen(false);
+      // 选中的范围可能被删空：回退到全部，而不是导出一个空文件
+      const scope: Scope =
+        exportScope === 'selection' && scopeCounts.selection === 0
+          ? 'all'
+          : exportScope === 'group' && (scopeCounts.group === 0 || !activeGroupId)
+            ? 'all'
+            : exportScope;
+      const pages = exportPages(groups, scope, selected, activeGroupId ?? undefined);
+      if (pages.length === 0) {
+        setNotice({ text: '还没有识别结果可导出' });
+        return;
+      }
+      const defaultName = exportName(groups, pages, activeGroupId ?? undefined);
+      const r = await api.export({ format, pages, defaultName, pageMode: keepPages ? 'keep' : 'merge' });
+      if (r.ok) setNotice({ text: `已导出 ${r.path}`, path: r.path });
+      else if (!r.canceled) setNotice({ text: `导出失败：${r.error ?? '未知错误'}` });
+    },
+    [groups, selected, exportScope, scopeCounts, activeGroupId, keepPages]
+  );
+
+  // ── 运行时 / 菜单 ───────────────────────────────────────────
   const openModelsDir = useCallback(async () => {
     const r = await api.openModelsDir();
-    setNotice(r.ok ? `已打开模型目录：${r.path}` : `打开失败：${r.error}`);
+    setNotice(r.ok ? { text: `已打开模型目录：${r.path}` } : { text: `打开失败：${r.error}` });
   }, []);
 
   const startRuntime = useCallback(async () => {
@@ -300,7 +764,7 @@ export default function App(): JSX.Element {
     try {
       const r = await api.runtimeStart();
       if (r.status) setRuntime(r.status);
-      if (!r.ok) setNotice(`下载失败：${r.error ?? '未知错误'}`);
+      if (!r.ok) setNotice({ text: `下载失败：${r.error ?? '未知错误'}` });
     } finally {
       setRuntimeStarting(false);
     }
@@ -314,18 +778,16 @@ export default function App(): JSX.Element {
     const r = await api.runtimeImport();
     if (r.status) setRuntime(r.status);
     if (r.canceled) return;
-    setNotice(
-      r.ok
-        ? `已导入：${(r.imported ?? []).join('、') || '模型文件'}`
-        : `导入失败：${r.error ?? '文件名或大小对不上清单'}`
-    );
+    setNotice({
+      text: r.ok ? `已导入：${(r.imported ?? []).join('、') || '模型文件'}` : `导入失败：${r.error ?? '文件名或大小对不上清单'}`,
+    });
   }, []);
 
   const resetRuntime = useCallback(async (kind: 'models' | 'all') => {
     const r = await api.runtimeReset(kind);
     if (r.status) setRuntime(r.status);
     setRtProgress(null);
-    setNotice('已删除应用内下载的权重，可重新下载或导入。');
+    setNotice({ text: '已删除应用内下载的权重，可重新下载或导入。' });
   }, []);
 
   const retryRuntime = useCallback(() => {
@@ -333,221 +795,6 @@ export default function App(): JSX.Element {
     void startRuntime();
   }, [startRuntime]);
 
-  const run = useCallback(
-    async (only?: Item[]) => {
-      if (busy) return;
-      if (runtime && !runtime.ready) {
-        setRuntimeOpen(true);
-        setNotice('先把运行时资产下载完，才能开始识别。');
-        return;
-      }
-      // 无参时只跑待识别的；显式传入（截图后自动识别、单文件重跑）就照单执行
-      const targets = (only ?? items.filter((i) => isPending(i, task, preset))).filter((i) => i.status !== 'running');
-      if (targets.length === 0) return;
-
-      let kieSchema: string | undefined;
-      if (task === 'kie' && schemaText.trim()) {
-        try {
-          JSON.parse(schemaText);
-          kieSchema = schemaText;
-        } catch {
-          setNotice('KIE schema 不是合法 JSON');
-          setShowSchema(true);
-          return;
-        }
-      }
-
-      const targetKeys = new Set(targets.map((t) => t.key));
-
-      setBusy(true);
-      setNotice(null);
-      setItems((prev) =>
-        prev.map((i) =>
-          targetKeys.has(i.key) ? { ...i, status: 'running' as const, error: undefined } : i
-        )
-      );
-
-      try {
-        /** 文本层页在本地出正文，只有表格/公式区域送模型；其余（含扫描件）走整页 OCR */
-        const localResults = new Map<string, PageResult>();
-        /** 文本层用不了的页：回退 OCR，并把原因挂到该页结果的 warnings 上 */
-        const fallbackReasons = new Map<string, string>();
-        if (task === 'document') {
-          for (const t of targets) {
-            if (!t.textLayer || t.forceOcr || !t.crops) continue;
-            const outcome = await runTextLayerPage({
-              label: t.label,
-              pageText: t.textLayer,
-              crops: t.crops,
-              preset,
-              parallel,
-              identify: (req) => api.identify(req) as Promise<{ ok: boolean; results?: PageResult[]; error?: string }>,
-            });
-            if ('result' in outcome) localResults.set(t.key, outcome.result as PageResult);
-            else fallbackReasons.set(t.key, outcome.fallback);
-          }
-        }
-
-        const ocrTargets = targets.filter((t) => !localResults.has(t.key));
-        if (localResults.size > 0) {
-          setItems((prev) =>
-            prev.map((i) => {
-              const r = localResults.get(i.key);
-              return r ? { ...i, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined } : i;
-            })
-          );
-        }
-        if (ocrTargets.length === 0) return;
-
-        const ocrKeys = new Set(ocrTargets.map((t) => t.key));
-        const res = await api.identify({
-          targets: ocrTargets.map((t) => ({
-            label: t.label,
-            path: t.pageNo ? undefined : t.path,
-            imageUri: t.dataUrl,
-          })),
-          task,
-          preset,
-          parallel,
-          kieSchema,
-        });
-
-        if (!res.ok) {
-          if (res.code === 'RUNTIME_MISSING') {
-            setRuntimeOpen(true);
-            void api.runtimeStatus().then((s: RuntimeStatusView) => setRuntime(s));
-          }
-          setNotice(res.error);
-          setItems((prev) =>
-            prev.map((i) => (ocrKeys.has(i.key) ? { ...i, status: 'error', error: res.error } : i))
-          );
-          return;
-        }
-        const byLabel = new Map<string, PageResult>();
-        for (const r of res.results as PageResult[]) byLabel.set(r.file, r);
-        const labelByKey = new Map(ocrTargets.map((t) => [t.key, t.label]));
-        setItems((prev) =>
-          prev.map((i) => {
-            if (!ocrKeys.has(i.key)) return i;
-            const r = byLabel.get(labelByKey.get(i.key) ?? '');
-            if (!r) {
-              // 没有结果的页不能留在 running：run() 会过滤掉 running，用户再也重试不了
-              return { ...i, status: 'error' as const, error: '这一页没有返回结果，可以重试' };
-            }
-            const reason = fallbackReasons.get(i.key);
-            const withReason: PageResult = reason ? { ...r, warnings: [...r.warnings, `本页回退整页 OCR：${reason}`] } : r;
-            return { ...i, result: withReason, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };
-          })
-        );
-      } catch (err) {
-        const msg = (err as Error).message;
-        setNotice(msg);
-        setItems((prev) =>
-          prev.map((i) =>
-            targetKeys.has(i.key) && i.status === 'running' ? { ...i, status: 'error', error: msg } : i
-          )
-        );
-      } finally {
-        // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
-        setBusy(false);
-        setProgress(null);
-      }
-    },
-    [busy, items, task, preset, parallel, schemaText, runtime]
-  );
-
-  // 截图完成：加入列表并立刻识别这一张
-  useEffect(() => {
-    const off = api.onCapture((c) => {
-      void (async () => {
-        const name = `截图 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
-        const item: Item = { key: c.path, path: c.path, label: c.path, name, status: 'idle' };
-        const r = await api.readImage(c.path);
-        const withData: Item = r.ok ? { ...item, dataUrl: r.dataUrl } : item;
-        setItems((prev) => (prev.some((i) => i.key === withData.key) ? prev : [...prev, withData]));
-        pendingFocus.current = withData.key;
-        if (withData.dataUrl) await run([withData]);
-        else setNotice(`${name}：读取失败，可直接点识别重试`);
-      })();
-    });
-    return off;
-  }, [run]);
-
-  useEffect(() => {
-    return api.onNotice((n) => setNotice(n.text));
-  }, []);
-
-  useEffect(() => {
-    if (!pendingFocus.current) return;
-    const idx = items.findIndex((i) => i.key === pendingFocus.current);
-    if (idx >= 0) {
-      setActive(idx);
-      pendingFocus.current = null;
-    }
-  }, [items]);
-
-  const doneItems = useMemo(() => items.filter((i) => i.status === 'done' && i.result), [items]);
-  const pendingCount = useMemo(() => items.filter((i) => isPending(i, task, preset)).length, [items, task, preset]);
-  const current = items[active];
-  const result = current?.result;
-  const currentStale = current ? isStale(current, task, preset) : false;
-
-  const removeItem = useCallback((key: string) => {
-    setItems((prev) => {
-      const next = prev.filter((i) => i.key !== key);
-      setActive((a) => {
-        const idx = prev.findIndex((i) => i.key === key);
-        if (idx < 0) return a;
-        // 删掉的是当前项或它前面的项，索引要跟着挪
-        if (idx < a) return a - 1;
-        if (idx === a) return Math.max(0, Math.min(a, next.length - 1));
-        return a;
-      });
-      return next;
-    });
-  }, []);
-
-  const clearAll = useCallback(() => {
-    setItems((prev) => {
-      if (prev.length > 0) setNotice(`已清空 ${prev.length} 项`);
-      return [];
-    });
-    setActive(0);
-    setProgress(null);
-  }, []);
-
-  const doExport = useCallback(
-    async (format: 'md' | 'html' | 'docx') => {
-      setExportOpen(false);
-      // 结构提示随每页一起送过去：导出时才注入标题层级与图片（不进识别结果、不进缓存）
-      const pages = doneItems.map((i) => ({
-        label: i.name,
-        markdown: i.result!.markdown,
-        pageNo: i.pageNo,
-        structure: i.structure,
-      }));
-      if (pages.length === 0) {
-        setNotice('还没有识别结果可导出');
-        return;
-      }
-      const defaultName =
-        doneItems.length === 1 ? stem(doneItems[0].name) : `moocr-${doneItems.length}pages`;
-      const r = await api.export({
-        format,
-        pages,
-        defaultName,
-        pageMode: keepPages ? 'keep' : 'merge',
-      });
-      if (r.ok) {
-        setNotice(`已导出 ${r.path}`);
-      } else if (!r.canceled) {
-        setNotice(`导出失败：${r.error ?? '未知错误'}`);
-      }
-    },
-    [doneItems, keepPages]
-  );
-
-  /** 自绘菜单的动作分发：需要界面状态的自己处理，其余交给主进程 */
   const onMenuAction = useCallback(
     (action: string) => {
       switch (action) {
@@ -567,7 +814,7 @@ export default function App(): JSX.Element {
           void doExport('docx');
           break;
         case 'clear-list':
-          clearAll();
+          if (groups.length > 0) setConfirmClear(true);
           break;
         case 'theme-system':
         case 'theme-light':
@@ -581,35 +828,44 @@ export default function App(): JSX.Element {
           void api.menuAction(action);
       }
     },
-    [pickFiles, doExport, clearAll]
+    [pickFiles, doExport, groups.length]
   );
 
-  const meta = useMemo(() => {
-    if (!result) return null;
-    const t = result.timings;
-    // 缓存命中时 timings 是首次识别的，报出来会误导，只留字数
-    if (result.cached) {
-      return [`缓存命中`, `${result.summary.chars} 字`, result.summary.tables ? `${result.summary.tables} 表` : null].filter(
-        Boolean
-      ) as string[];
-    }
-    return [
-      `总耗时 ${fmtMs(t.wallMs)}`,
-      t.promptTokens !== null
-        ? `输入 ${t.promptTokens} tok${t.cachedTokens ? `（缓存 ${t.cachedTokens}）` : ''}`
-        : null,
-      t.predictedTokens !== null ? `输出 ${t.predictedTokens} tok` : null,
-      t.prefillTps !== null ? `prefill ${Math.round(t.prefillTps)} tok/s` : null,
-      t.decodeTps !== null ? `decode ${Math.round(t.decodeTps)} tok/s` : null,
-      `${result.summary.chars} 字`,
-      result.summary.tables ? `${result.summary.tables} 表` : null,
-      result.attempts.length > 1 ? `重试 ${result.attempts.length - 1} 次` : null,
-    ].filter(Boolean) as string[];
-  }, [result]);
+  // ── 派生值 ──────────────────────────────────────────────────
+  const allPages = groups.reduce((n, g) => n + g.pages.length, 0);
+  const doneCount = useMemo(() => flattenAll(groups).filter((p) => p.status === 'done' && p.result).length, [groups]);
+  const buttonScope: Scope = selected.size > 0 ? 'selection' : 'all';
+  const plan = useMemo(() => planScope(groups, selected, buttonScope, task, preset), [groups, selected, buttonScope, task, preset]);
+
+  // register 的回调身份要稳，否则每次渲染都要重新摘挂滚动监听
+  const regFiles = useMemo(() => sync.register('files'), [sync]);
+  const regPreview = useMemo(() => sync.register('preview'), [sync]);
+  const regResult = useMemo(() => sync.register('result'), [sync]);
+
+  const primaryLabel = busy
+    ? '取消'
+    : plan.pending.length > 0
+      ? `${buttonScope === 'selection' ? '识别选中' : '识别'} ${plan.pending.length}`
+      : plan.pages.length > 0
+        ? `${buttonScope === 'selection' ? '重跑选中' : '重跑'} ${plan.pages.length}`
+        : '识别';
+
+  // busy 时这个位置是「取消」，必须可点 —— 否则识别一开始就没法停
+  const primaryDisabled = busy ? false : !runtime?.ready || plan.targets.length === 0;
+
+  const primaryTitle = busy
+    ? '停止派发新的页（已开工的页会跑完）'
+    : !runtime?.ready
+      ? '运行时未就绪：先下载模型权重'
+      : groups.length === 0
+        ? '还没有打开文件'
+        : plan.targets.length === 0
+          ? '所有页都是当前设置的结果'
+          : `${buttonScope === 'selection' ? `选中的 ${selected.size} 页里` : ''}待处理 ${plan.targets.length} 页`;
 
   return (
     <div className="app">
-      <MenuBar onAction={onMenuAction} hasResult={doneItems.length > 0} theme={theme} />
+      <MenuBar onAction={onMenuAction} hasResult={doneCount > 0} hasItems={groups.length > 0} theme={theme} />
 
       <header className="toolbar">
         <div className="controls">
@@ -655,23 +911,15 @@ export default function App(): JSX.Element {
           )}
 
           <button
-            className="primary"
-            onClick={() => void run()}
-            disabled={busy || items.length === 0 || pendingCount === 0 || !runtime?.ready}
-            title={
-              !runtime?.ready
-                ? '运行时未就绪：先下载模型权重'
-                : items.length === 0
-                  ? '还没有打开文件'
-                  : pendingCount === 0
-                    ? '所有文件都是当前设置的结果'
-                    : `只识别 ${pendingCount} 个待处理文件`
-            }
+            className={busy ? 'danger' : 'primary'}
+            onClick={() => (busy ? cancel() : void run())}
+            disabled={primaryDisabled}
+            title={primaryTitle}
           >
-            {busy ? '识别中…' : pendingCount === 0 && items.length > 0 ? '已是最新' : items.length === 0 ? '识别' : `识别 ${pendingCount}`}
+            {primaryLabel}
           </button>
 
-          <button onClick={() => void pickFiles()} disabled={busy || !!loading}>
+          <button onClick={() => void pickFiles()} disabled={!!loading}>
             打开文件
           </button>
 
@@ -680,7 +928,7 @@ export default function App(): JSX.Element {
           </button>
 
           <div className="dropdown">
-            <button onClick={() => setExportOpen((v) => !v)} disabled={doneItems.length === 0}>
+            <button onClick={() => setExportOpen((v) => !v)} disabled={doneCount === 0}>
               导出 ▾
             </button>
             {exportOpen && (
@@ -688,6 +936,39 @@ export default function App(): JSX.Element {
                 <button onClick={() => void doExport('md')}>Markdown (.md)</button>
                 <button onClick={() => void doExport('html')}>HTML (.html)</button>
                 <button onClick={() => void doExport('docx')}>Word (.docx)</button>
+                <div className="menu-sep" />
+                <div className="menu-scope">
+                  <label>
+                    <input
+                      type="radio"
+                      name="export-scope"
+                      checked={exportScope === 'all'}
+                      onChange={() => setExportScope('all')}
+                      disabled={scopeCounts.all === 0}
+                    />
+                    全部结果（{scopeCounts.all}）
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="export-scope"
+                      checked={exportScope === 'group'}
+                      onChange={() => setExportScope('group')}
+                      disabled={scopeCounts.group === 0}
+                    />
+                    当前文件（{scopeCounts.group}）
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="export-scope"
+                      checked={exportScope === 'selection'}
+                      onChange={() => setExportScope('selection')}
+                      disabled={scopeCounts.selection === 0}
+                    />
+                    选中的页（{scopeCounts.selection}）
+                  </label>
+                </div>
                 <label className="menu-check" title="勾上则每页另起一页；不勾则跨页的句子和表格会接回一起">
                   <input type="checkbox" checked={keepPages} onChange={(e) => setKeepPages(e.target.checked)} />
                   保留原分页
@@ -697,11 +978,19 @@ export default function App(): JSX.Element {
           </div>
         </div>
 
-        <div className={`server ${server.state}`}>
-          {server.state === 'idle' && '服务未启动'}
-          {server.state === 'starting' && (server.message ?? '加载模型…')}
-          {server.state === 'restarting' && '切换预设，重启服务…'}
-          {server.state === 'ready' && `服务就绪 · ${server.preset}`}
+        <div className="server-group">
+          {batch && (
+            <span className="batch">
+              识别中 {batch.done.size}/{batch.keys.length}
+              {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
+            </span>
+          )}
+          <div className={`server ${server.state}`}>
+            {server.state === 'idle' && '服务未启动'}
+            {server.state === 'starting' && (server.message ?? '加载模型…')}
+            {server.state === 'restarting' && '切换预设，重启服务…'}
+            {server.state === 'ready' && `服务就绪 · ${server.preset}`}
+          </div>
         </div>
       </header>
 
@@ -714,7 +1003,31 @@ export default function App(): JSX.Element {
           一键下载约 700 MB，支持断点续传；也可以导入本地已有的 .gguf。
         </div>
       )}
-      {notice && <div className="banner warn">{notice}</div>}
+      {confirmClear && (
+        <div className="banner warn">
+          确认清空 {allPages} 页？识别结果会一起从列表移除（识别缓存仍在，重跑是毫秒级）。
+          <button className="inline-action" onClick={clearAll}>
+            确认清空
+          </button>
+          <button className="inline-action" onClick={() => setConfirmClear(false)}>
+            取消
+          </button>
+        </div>
+      )}
+      {loading && <div className="banner info">{loading}</div>}
+      {notice && (
+        <div className="banner warn">
+          {notice.text}
+          {notice.path && (
+            <button className="inline-action" onClick={() => void api.reveal(notice.path)}>
+              打开所在文件夹
+            </button>
+          )}
+          <button className="inline-action" onClick={() => setNotice(null)}>
+            关闭
+          </button>
+        </div>
+      )}
 
       {showSchema && task === 'kie' && (
         <div className="schema-panel">
@@ -724,166 +1037,51 @@ export default function App(): JSX.Element {
               关闭
             </button>
           </div>
-          <textarea
-            value={schemaText}
-            onChange={(e) => setSchemaText(e.target.value)}
-            spellCheck={false}
-            rows={10}
-          />
+          <textarea value={schemaText} onChange={(e) => setSchemaText(e.target.value)} spellCheck={false} rows={10} />
         </div>
       )}
 
-      <main
-        onDragOver={(e) => {
-          e.preventDefault();
-          dragRef.current = true;
-        }}
-        onDrop={onDrop}
-      >
-        <aside className="files">
-          {items.length === 0 && (
-            <div className="empty">
-              <p>拖入图片或 PDF，或点「打开文件」</p>
-              <p className="hint">支持 png / jpg / webp / bmp / tiff / pdf</p>
-            </div>
-          )}
-          {items.map((it, i) => {
-            const stale = isStale(it, task, preset);
-            return (
-              <div
-                key={it.key}
-                className={`file ${i === active ? 'active' : ''} ${it.status}`}
-                onClick={() => setActive(i)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    setActive(i);
-                  }
-                }}
-                role="button"
-                tabIndex={0}
-                title={it.path}
-              >
-                <span className="thumb">
-                  {it.dataUrl ? <img src={it.dataUrl} alt="" /> : <span className="ph">{it.name.slice(0, 1)}</span>}
-                </span>
-                <span className="info">
-                  <span className="name">{it.name}</span>
-                  <span className={`status${stale ? ' stale' : ''}`}>
-                    {it.status === 'running'
-                      ? '识别中'
-                      : it.error
-                        ? '失败'
-                        : it.status === 'done' && it.result
-                          ? `${stale ? '需重跑 · ' : ''}${it.result.summary.chars} 字`
-                          : '待识别'}
-                  </span>
-                </span>
-                <span className="acts">
-                  {it.textLayer && (
-                    <button
-                      title={it.forceOcr ? '这一页当前强制走 OCR，点击改回优先用文本层并重跑' : '这一页当前优先用文本层，点击强制走 OCR 并重跑'}
-                      className={it.forceOcr ? 'on' : undefined}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const next = { ...it, forceOcr: !it.forceOcr };
-                        setItem(it.key, { forceOcr: next.forceOcr });
-                        // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
-                        void run([next]);
-                      }}
-                    >
-                      {it.forceOcr ? '模' : '文'}
-                    </button>
-                  )}
-                  <button
-                    title="重新识别这一页"
-                    disabled={busy && it.status === 'running'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void run([it]);
-                    }}
-                  >
-                    ↻
-                  </button>
-                  <button
-                    title="从列表移除"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeItem(it.key);
-                    }}
-                  >
-                    ×
-                  </button>
-                </span>
-              </div>
-            );
-          })}
-        </aside>
-
-        <section className="preview">
-          {current?.dataUrl ? (
-            <img src={current.dataUrl} alt={current.name} />
-          ) : (
-            <div className="empty">{current ? '加载预览…' : '没有选中文件'}</div>
-          )}
-          {loading && <div className="progress">{loading}</div>}
-          {progress && (
-            <div className="progress">
-              {progress.index + 1}/{progress.total} · {baseName(progress.file)}
-            </div>
-          )}
-        </section>
-
-        <section className="result">
-          {!result && <div className="empty">{busy ? '识别中…' : '识别结果会显示在这里'}</div>}
-          {result && (
-            <>
-              {currentStale && (
-                <div className="banner warn">
-                  这份结果用的是 {current?.resultPreset} / {TASK_LABELS[current?.resultTask ?? ''] ?? current?.resultTask}
-                  ，与当前设置（{preset} / {TASK_LABELS[task]}）不同。
-                  <button className="inline-action" onClick={() => current && void run([current])}>
-                    按当前设置重跑
-                  </button>
-                </div>
-              )}
-              {result.source === 'textlayer' && (
-                <div className="banner info">
-                  本页正文来自 PDF 文本层，没有经过模型认字
-                  {result.patchSummary && result.patchSummary.tables + result.patchSummary.formulas > 0
-                    ? `；局部 OCR：表格 ${result.patchSummary.tables}、公式 ${result.patchSummary.formulas}`
-                    : ''}
-                  。
-                </div>
-              )}
-              <div className="meta">{meta?.map((m) => <span key={m}>{m}</span>)}</div>
-              {result.warnings.length > 0 && (
-                <ul className="warnings">
-                  {result.warnings.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
-              )}
-              {result.json !== undefined && (
-                <div className="json-actions">
-                  <button className="ghost" onClick={() => setShowRaw((v) => !v)}>
-                    {showRaw ? '显示 JSON' : '显示原文'}
-                  </button>
-                  <button className="ghost" onClick={() => void navigator.clipboard.writeText(JSON.stringify(result.json, null, 2))}>
-                    复制 JSON
-                  </button>
-                </div>
-              )}
-              <div className="md-scroll">
-                {result.json !== undefined && !showRaw ? (
-                  <pre className="json">{JSON.stringify(result.json, null, 2)}</pre>
-                ) : (
-                  <MarkdownView markdown={result.markdown} />
-                )}
-              </div>
-            </>
-          )}
-        </section>
+      <main onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
+        <FileTree
+          groups={groups}
+          activeKey={activeKey}
+          selected={selected}
+          task={task}
+          preset={preset}
+          busy={busy}
+          batch={batch}
+          registerScroll={regFiles}
+          onActivate={activateAndFocus}
+          onToggleSelect={toggleSelect}
+          onSelectAll={selectAll}
+          onSelectGroup={(g, on) => setSelected((prev) => selectGroup(prev, g, on))}
+          onToggleCollapse={toggleCollapse}
+          onRunGroup={(g) => runOrWarn(planScope(groups, selected, 'group', task, preset, g.id).targets)}
+          onRunPage={(p) => runOrWarn([p])}
+          onToggleForceOcr={toggleForceOcr}
+          onRemovePage={(p) => removePage(p.key)}
+          onRemoveGroup={(g) => removeGroup(g.id)}
+        />
+        <PreviewStack
+          groups={groups}
+          activeKey={activeKey}
+          task={task}
+          preset={preset}
+          busy={busy}
+          registerScroll={regPreview}
+          onActivate={(k) => activateIn(k, 'preview')}
+          onRerun={(p) => runOrWarn([p])}
+        />
+        <ResultStack
+          groups={groups}
+          activeKey={activeKey}
+          task={task}
+          preset={preset}
+          busy={busy}
+          registerScroll={regResult}
+          onActivate={(k) => activateIn(k, 'result')}
+          onRerun={(p) => runOrWarn([p])}
+        />
       </main>
 
       {runtimeOpen && (

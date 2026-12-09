@@ -318,6 +318,10 @@ select {
 }
 
 .controls button.primary:hover:not(:disabled) {
+  /* 必须重申底色：上面的 :hover 规则比 .primary 更具体，否则悬停时橙底被灰底顶掉，
+     白字就看不见了（按钮看起来像空白的） */
+  background: var(--accent);
+  border-color: var(--accent);
   filter: brightness(1.1);
 }
 
@@ -330,7 +334,6 @@ select {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-left: auto;
   font-size: 11.5px;
   color: var(--muted);
   padding: 5px 10px;
@@ -415,14 +418,15 @@ select {
 /* ── 3 columns ───────────────────────────────────────────── */
 main {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 272px minmax(0, 1fr) minmax(0, 1fr);
   flex: 1;
   min-height: 0;
 }
 
 main > * {
   min-height: 0;
-  overflow: auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .empty {
@@ -446,18 +450,172 @@ main > * {
 
 /* ── file list ───────────────────────────────────────────── */
 .files {
+  display: flex;
+  flex-direction: column;
   background: var(--panel);
   border-right: 1px solid var(--border);
+}
+
+.files-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.files-count {
+  white-space: nowrap;
+}
+
+.files-selected {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.files-list {
+  flex: 1;
+  overflow: auto;
   padding: 6px;
+}
+
+.tri {
+  flex: 0 0 auto;
+  margin: 0 1px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* 文件组：组头承担文件名与整组状态，页行只写页号 */
+.group + .group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.group-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 5px 5px 2px;
+  border-radius: 7px;
+  cursor: default;
+  color: inherit;
+}
+
+.group-head:hover {
+  background: var(--panel-2);
+}
+
+.group-head .chev {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.group-head .chev:hover {
+  color: var(--text);
+}
+
+/* 组头与页行共用缩略图样式：span 必须 display:grid，否则宽高对 inline 无效，
+   图片会按原始尺寸铺开把列表撑爆 */
+.group-head .thumb,
+.file .thumb {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--sunken);
+  border: 1px solid var(--border);
+}
+
+.group-head .thumb img,
+.file .thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.group-head .name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.group-head .acts,
+.file .acts {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: flex;
+  gap: 2px;
+  padding-left: 14px;
+  /* 文件名较长时，按钮压上去会撞字；给一段渐隐过渡 */
+  background: linear-gradient(90deg, transparent, var(--panel-3) 26%);
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.group-head:hover .acts,
+.group-head:focus-within .acts,
+.file:hover .acts,
+.file:focus-within .acts {
+  opacity: 1;
+}
+
+.group-head .acts button,
+.file .acts button {
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.group-head .acts button:hover:not(:disabled),
+.file .acts button:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.group-head .acts button:disabled,
+.file .acts button:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .file {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 6px;
+  gap: 7px;
+  /* 缩进一级：一眼看出它属于上面那个文件（用 margin 就不能再给 width:100%，否则总宽超出栏宽） */
+  margin-left: 15px;
+  padding: 4px 5px 4px 2px;
   background: none;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -476,49 +634,12 @@ main > * {
   background: var(--panel-3);
 }
 
-/* 单文件操作：hover 才出现，避免干扰阅读 */
-.file .acts {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  display: flex;
-  gap: 2px;
-  padding-left: 14px;
-  /* 文件名较长时，按钮压上去会撞字；给一段渐隐过渡 */
-  background: linear-gradient(90deg, transparent, var(--panel-3) 26%);
-  border-radius: 6px;
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-
-.file:hover .acts,
-.file:focus-visible .acts {
-  opacity: 1;
-}
-
-.file .acts button {
-  width: 19px;
-  height: 19px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel-2);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.file .acts button:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-}
-
 .file .status.stale {
   color: var(--warn);
+}
+
+.file .status.err {
+  color: var(--err);
 }
 
 .banner .inline-action {
@@ -543,37 +664,24 @@ main > * {
   border-color: var(--border-strong);
 }
 
-.file .thumb {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
-  border-radius: 5px;
-  overflow: hidden;
-  background: var(--sunken);
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--border);
-}
-
-.file .thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.file .ph {
+.file .ph,
+.group-head .ph {
   color: var(--muted);
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 600;
 }
 
+/* 组头与页行共用 info / name / status 的排版：组头也要文件名在上、状态在下 */
+.group-head .info,
 .file .info {
   display: flex;
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+  overflow: hidden;
 }
 
+.group-head .name,
 .file .name {
   font-size: 12px;
   overflow: hidden;
@@ -581,9 +689,18 @@ main > * {
   white-space: nowrap;
 }
 
+.group-head .status,
 .file .status {
   font-size: 10.5px;
   color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-head .status.err,
+.file .status.err {
+  color: var(--err);
 }
 
 .file.done .status {
@@ -593,56 +710,184 @@ main > * {
   color: var(--err);
 }
 
-/* ── preview ─────────────────────────────────────────────── */
-.preview {
-  position: relative;
+/* ── 连续视图（中栏预览 / 右栏结果） ──────────────────────── */
+.stack {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: var(--sunken);
   border-right: 1px solid var(--border);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 14px;
 }
 
-.preview img {
+.result-stack {
+  background: var(--bg);
+  border-right: 0;
+}
+
+.stack-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 0 0 60px;
+  scroll-behavior: auto;
+}
+
+/* 两栏内容高度天然不同（左边是整页位图，右边是长短不一的 Markdown），
+   短的那一栏滚不到最后几页的页首，联动就会「卡住」。
+   垫一屏空白，保证任何一页都能被对齐到顶部；只有主动滚到底时才会看到它。 */
+.stack-scroll::after {
+  content: '';
+  display: block;
+  height: 100vh;
+}
+
+/* 大文档里几百个 section 同时排版会卡：让它离开视口就跳排版 */
+.page-block {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 900px;
+}
+
+.preview-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.preview-block img {
   max-width: 100%;
   height: auto;
   border-radius: 4px;
   box-shadow: 0 8px 32px var(--thumb-shadow);
 }
 
-.progress {
-  position: absolute;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  background: var(--scrim);
-  border: 1px solid var(--border);
-  border-radius: 20px;
-  padding: 4px 14px;
+.preview-block.active img,
+.result-block.active {
+  outline: none;
+}
+
+.result-block {
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.page-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
   font-size: 11.5px;
-  color: var(--warn);
+  color: var(--muted);
+  /* 页头跟着 section 走：section 是 content-visibility:auto 的子元素，sticky 相对滚动容器 */
+  backdrop-filter: blur(2px);
+}
+
+.preview-block.active > .page-head,
+.result-block.active > .page-head {
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--text);
+}
+
+.page-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* ── result ──────────────────────────────────────────────── */
-.result {
+.page-acts {
   display: flex;
-  flex-direction: column;
-  background: var(--bg);
+  gap: 4px;
+  margin-left: auto;
+}
+
+.page-acts .ghost {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  border-radius: 5px;
+}
+
+.page-acts .ghost:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chip {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--code-bg);
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.chip.warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
+/* 正在识别的页：不确定进度条（每页没有细分数，只能给「在动」的反馈） */
+.page-pulse {
+  flex: 0 0 54px;
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 54px 3px;
+  animation: page-pulse 1.1s linear infinite;
+}
+
+@keyframes page-pulse {
+  from {
+    background-position: -54px 0;
+  }
+  to {
+    background-position: 54px 0;
+  }
+}
+
+.page-empty {
+  padding: 18px 16px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.page-empty.err {
+  color: var(--err);
+}
+
+.page-note {
+  padding: 6px 14px;
+  font-size: 11.5px;
+  color: var(--warn-fg);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.page-note.info {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.page-body {
+  padding: 14px 20px 8px;
 }
 
 .meta {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 8px 14px;
+  padding: 7px 14px;
   font-size: 11.5px;
   font-family: var(--mono);
   color: var(--muted);
   border-bottom: 1px solid var(--border);
   background: var(--panel);
-  flex: 0 0 auto;
 }
 
 .warnings {
@@ -652,13 +897,37 @@ main > * {
   color: var(--warn-fg);
   background: var(--warn-soft);
   border-bottom: 1px solid var(--border);
-  flex: 0 0 auto;
 }
 
-.md-scroll {
-  flex: 1;
-  overflow: auto;
-  padding: 18px 22px 60px;
+/* 识别中：工具栏右上角的批次计数器 */
+.server-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.batch {
+  padding: 4px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: 20px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.controls button.danger {
+  background: var(--err);
+  border-color: var(--err);
+  color: #fff;
+  font-weight: 650;
+}
+
+.controls button.danger:hover:not(:disabled) {
+  background: var(--err);
+  border-color: var(--err);
+  filter: brightness(1.1);
 }
 
 /* ── markdown ────────────────────────────────────────────── */
@@ -859,6 +1128,43 @@ button.ghost:hover {
 }
 .dropdown .menu button:hover {
   background: var(--panel-3);
+}
+
+/* 导出菜单里的范围单选 */
+.dropdown .menu .menu-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 2px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+
+.dropdown .menu .menu-scope label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dropdown .menu .menu-scope label:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.dropdown .menu .menu-scope input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.dropdown .menu .menu-scope label:has(input:disabled) {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* 导出菜单里的勾选项：保留原分页 */

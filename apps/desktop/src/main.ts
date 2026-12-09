@@ -46,6 +46,8 @@ let pendingArgv: string[] = [];
 let capturing = false;
 let cache: ResultCache | null = null;
 let runtimeService: RuntimeService | null = null;
+/** 当前这批识别是否已被用户取消（只影响「还要不要派下一页」） */
+let identifyCanceled = false;
 
 function appendRuntimeLog(line: string): void {
   try {
@@ -390,9 +392,11 @@ ipcMain.handle(
       kieSchema?: Record<string, unknown> | string;
     }
   ): Promise<
-    | { ok: true; results: PageResult[] }
-    | { ok: false; error: string; code?: 'RUNTIME_MISSING'; missing?: string[] }
+    | { ok: true; results: PageResult[]; canceled?: boolean }
+    | { ok: false; error: string; canceled?: boolean; code?: 'RUNTIME_MISSING'; missing?: string[] }
   > => {
+    identifyCanceled = false;
+    let canceledSlots = false;
     try {
       const targets = (req.targets ?? []).filter((t) => {
         if (t.imageUri) return true;
@@ -458,23 +462,32 @@ ipcMain.handle(
               ok: !('error' in r),
             });
           },
-          runPageResilient
+          runPageResilient,
+          () => identifyCanceled
         );
 
-        raw.forEach((r, k) => {
-          const idx = pending[k].index;
+        // 取消后尾部是空槽：别再当成「失败」，那样会把用户取消报成一堆错误
+        pending.forEach((p, k) => {
+          const r = raw[k];
+          if (!r) {
+            canceledSlots = true;
+            return;
+          }
           if ('error' in r) {
             errors.push(`${r.file}: ${r.error}`);
             return;
           }
-          slots[idx] = r;
-          if (keys[idx]) cache.write(keys[idx], r);
+          slots[p.index] = r;
+          if (keys[p.index]) cache.write(keys[p.index], r);
         });
       }
 
       const results = slots.filter((r): r is PageResult => r !== null);
-      if (results.length === 0) return { ok: false, error: errors.join('; ') || '全部失败' };
-      return { ok: true, results };
+      if (results.length === 0) {
+        if (canceledSlots && errors.length === 0) return { ok: false, canceled: true, error: '已取消' };
+        return { ok: false, error: errors.join('; ') || '全部失败' };
+      }
+      return canceledSlots ? { ok: true, results, canceled: true } : { ok: true, results };
     } catch (e) {
       if (e instanceof RuntimeMissingError) {
         return { ok: false, code: e.code, missing: e.missing, error: e.message };
@@ -483,6 +496,11 @@ ipcMain.handle(
     }
   }
 );
+
+ipcMain.handle('identify-cancel', () => {
+  identifyCanceled = true;
+  return { ok: true };
+});
 
 ipcMain.handle(
   'export',

@@ -271,18 +271,26 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   };
 }
 
-/** 简单并发池：保持输入顺序，单页失败不影响其余页。 */
+/**
+ * 简单并发池：保持输入顺序，单页失败不影响其余页。
+ *
+ * `shouldStop` 只决定「还要不要派下一张」：已开工的页照常跑完并回传结果，
+ * 这样取消不会产生半张页，也不会把已经烧掉的算力白扔。
+ * 被取消时尾部会是空槽（undefined），调用方按原始下标取即可。
+ */
 export async function runBatch(
   requests: PageRequest[],
   concurrency: number,
   onDone?: (result: PageResult | { file: string; error: string }, index: number) => void,
   /** 单页执行器，默认 runPage；桌面端注入带崩溃自愈的版本 */
-  runner: (req: PageRequest) => Promise<PageResult> = runPage
-): Promise<(PageResult | { file: string; error: string })[]> {
-  const out: (PageResult | { file: string; error: string })[] = new Array(requests.length);
+  runner: (req: PageRequest) => Promise<PageResult> = runPage,
+  shouldStop?: () => boolean
+): Promise<(PageResult | { file: string; error: string } | undefined)[]> {
+  const out: (PageResult | { file: string; error: string } | undefined)[] = new Array(requests.length);
   let next = 0;
   const workers = Array.from({ length: Math.max(1, Math.min(concurrency, requests.length)) }, async () => {
     for (;;) {
+      if (shouldStop?.()) return;
       const i = next++;
       if (i >= requests.length) return;
       try {
@@ -290,7 +298,7 @@ export async function runBatch(
       } catch (e) {
         out[i] = { file: requests[i].file, error: (e as Error).message };
       }
-      onDone?.(out[i], i);
+      onDone?.(out[i]!, i);
     }
   });
   await Promise.all(workers);
