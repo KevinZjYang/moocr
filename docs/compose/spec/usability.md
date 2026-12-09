@@ -2,7 +2,7 @@
 feature: usability
 status: delivered
 updated: 2026-12-09
-source: feat/usability
+source: https://github.com/KevinZjYang/moocr/pull/3
 ---
 
 # 文件、识别范围与三栏联动
