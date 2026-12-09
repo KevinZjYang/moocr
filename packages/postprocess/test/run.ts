@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildOtslTable, otslToHtml, parseOtsl, looksLikeOtsl } from '../src/otsl.ts';
-import { repeatStats, truncateDegeneration } from '../src/degeneration.ts';
+import { repeatStats, truncateDegeneration, findDuplicatedParagraphs } from '../src/degeneration.ts';
 import { normalizeMarkdown, summarizeMarkdown, stripCodeFence } from '../src/markdown.ts';
 import { splitBlocks } from '../src/html.ts';
 
@@ -130,6 +130,39 @@ if (fs.existsSync(handPath)) {
 check('短串不误报', !repeatStats('the cat sat on the mat').degenerated);
 check('重复短语被判退化', repeatStats('好的'.repeat(40)).degenerated);
 check('单字连发被判退化', repeatStats('啊'.repeat(50)).degenerated);
+
+// 表格里连续相同的数值是正常数据，不是退化（GB 55001 的工作年限表就是这么被误杀截断的）
+{
+  const row = (label: string) => `<fcel>${label}<fcel>100<fcel>100<fcel>100<fcel>100<nl>`;
+  const table =
+    '<fcel>公路等级<fcel>高速<fcel>二级<fcel>三级<fcel>四级<nl>' +
+    row('特大桥') +
+    row('中桥') +
+    row('特长隧道') +
+    row('长隧道') +
+    row('中隧道');
+  const s = repeatStats(table);
+  check('表格里的重复数值不判退化', !s.degenerated, { ratio: Number(s.ratio.toFixed(3)), runs: s.runs.length });
+}
+
+// 真·整表重复（模型把表格又写一遍）仍然要处理：只重复两次 detectRuns 抓不到，靠段落级检测
+{
+  const cell = (label: string) => `<fcel>${label}<fcel>主体结构<fcel>100<fcel>100<fcel>100<fcel>100<nl>`;
+  const table =
+    '<fcel>公路等级结构类别<lcel><lcel><fcel>高速<fcel>二级<fcel>三级<fcel>四级<nl>' +
+    cell('特大桥、大桥') +
+    cell('中桥') +
+    cell('小桥、涵洞') +
+    cell('特长隧道') +
+    cell('长隧道') +
+    cell('中隧道') +
+    cell('短隧道');
+  const doubled = `${table}\n\n${table}`;
+  check('整表重复两次不触发 n-gram 退化', !repeatStats(doubled).degenerated);
+  const hit = findDuplicatedParagraphs(doubled);
+  check('段落级检测抓到整表重复', hit !== null, hit);
+  check('去掉的是后面那份', hit !== null && hit.length >= table.length, hit?.length);
+}
 
 // ---------------------------------------------------------------- markdown
 console.log('\n[markdown]');

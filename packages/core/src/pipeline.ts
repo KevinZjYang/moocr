@@ -11,7 +11,11 @@ import { PROMPTS, DEFAULT_MAX_TOKENS, TASK_LABELS, buildKiePrompt, type TaskKind
 import { complete, imageDataUri, type CompletionResponse } from '../../inference/src/server.ts';
 import { normalizeMarkdown, summarizeMarkdown, stripCodeFence, type MarkdownSummary } from '../../postprocess/src/markdown.ts';
 import { otslToHtml, looksLikeOtsl } from '../../postprocess/src/otsl.ts';
-import { repeatStats, truncateDegeneration } from '../../postprocess/src/degeneration.ts';
+import {
+  findDuplicatedParagraphs,
+  repeatStats,
+  truncateDegeneration,
+} from '../../postprocess/src/degeneration.ts';
 
 export type { TaskKind };
 export { PROMPTS, TASK_LABELS, DEFAULT_MAX_TOKENS };
@@ -247,6 +251,16 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
       warnings.push(`已截断尾部重复输出（丢弃 ${dropped} 字符）`);
     }
     warnings.push('输出仍存在重复，结果可能不完整；可把这一页单独改用「高保真」档重跑');
+  }
+
+  // 段落级整段重复：模型把整张表/整段文字又写了一遍，这种只重复两次的形态
+  // detectRuns（要求同一片段连续 ≥4 次）抓不到，单独处理
+  if (!degenerated) {
+    const dup = findDuplicatedParagraphs(raw);
+    if (dup) {
+      raw = raw.slice(0, dup.at).replace(/\s+$/, '');
+      warnings.push(`已去掉重复的整段内容（${dup.length} 字符）`);
+    }
   }
 
   if (res.finishReason === 'length') {
