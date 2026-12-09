@@ -4,7 +4,7 @@
 
 基于 [Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0)（0.87B）+ llama.cpp Vulkan 后端。**全程本地，不联网，不上传。**
 
-> **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.2.0-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
+> **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.3.0-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
 
 ![主界面](docs/screenshot-main.png)
 
@@ -60,7 +60,7 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 ## 安装（Windows）
 
-下载 `moocr-0.2.0-setup-x64.exe`，双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
+下载 `moocr-0.3.0-setup-x64.exe`，双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
 
 1. 点「一键下载」——llama.cpp 运行时已在安装包里，这里只下两个模型文件（529 MB + 207 MB）；
 2. 下载完自动校验 sha256、解压、预热模型，状态变绿即可识别；
