@@ -92,6 +92,47 @@ async function main(): Promise<void> {
     check('warnings 提示截断', r.warnings.some((w) => w.includes('截断')), r.warnings);
     check('截断后不再含 80 连发', !r.markdown.includes('㕥'.repeat(80)), r.markdown.length);
     eq('degenerated 标记为 true', r.degenerated, true);
+    // 截断文案必须报「丢弃 N 字符」，不能把 boolean 当字符数打印出来
+    check('截断文案给出丢弃字符数', r.warnings.some((w) => /丢弃 \d+ 字符/.test(w)), r.warnings);
+    check('截断文案不再出现 true', !r.warnings.some((w) => w.includes('true')), r.warnings);
+  }
+
+  // 大表格页：整页输出在表格中途重复 → 换表格 prompt 重试
+  {
+    const prefix = '<fcel>路面<fcel>沥青混凝土路面<fcel>15<fcel>12<nl><fcel>桥涵<fcel>主体结构<fcel>特大跨<nl>';
+    const loop = '<fcel>中桥<fcel>100<fcel>50<nl>'.repeat(8);
+    const fullTable = prefix + '<fcel>中桥<fcel>100<fcel>50<nl><fcel>小桥<fcel>50<fcel>30<nl>';
+    const s = scripted([res(prefix + loop), res(fullTable)]);
+    const r = await runPage({ file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', completeFn: s.fn });
+
+    eq('表格中途退化会重试', s.calls.length, 2);
+    check('重试用的是表格 prompt', s.calls[1].prompt === PROMPTS.table, s.calls[1].prompt.slice(0, 40));
+    check('重试预算不低于表格默认值', s.calls[1].maxTokens >= DEFAULT_MAX_TOKENS.table, s.calls[1].maxTokens);
+    check('warnings 说明改用表格 prompt', r.warnings.some((w) => w.includes('表格 prompt 重试')), r.warnings);
+    eq('重试干净时采用重试结果', r.degenerated, false);
+    check('结果里保留了完整表格', r.markdown.includes('小桥') && r.markdown.includes('<table'), r.markdown.slice(0, 120));
+    eq('attempts 记录两次', r.attempts.length, 2);
+  }
+
+  // 表格重试也退化：保留截断结果，并给出可操作建议
+  {
+    const prefix = '<fcel>桥涵<fcel>主体结构<nl>';
+    const loop = '<fcel>中桥<fcel>100<nl>'.repeat(8);
+    const s = scripted([res(prefix + loop), res(loop)]);
+    const r = await runPage({ file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', completeFn: s.fn });
+
+    eq('表格重试也退化时共两次调用', s.calls.length, 2);
+    eq('仍然标记退化', r.degenerated, true);
+    check('给出换档重跑的建议', r.warnings.some((w) => w.includes('高保真')), r.warnings);
+  }
+
+  // 退化的位置在表格之外（纯文字重复）：保持原来「不重试」的行为
+  {
+    const propLoop = '这是一段正常的正文'.repeat(10);
+    const s = scripted([res(propLoop), res('不该被用到')]);
+    const r = await runPage({ file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', completeFn: s.fn });
+    eq('纯文字退化不换 prompt 重试', s.calls.length, 1);
+    eq('仍然标记退化', r.degenerated, true);
   }
 
   {

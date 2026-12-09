@@ -165,12 +165,12 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   /** 取当前任务实际要发的 prompt：kie 需要把 schema 拼在指令后面 */
   const promptFor = (t: TaskKind): string => (t === 'kie' ? buildKiePrompt(req.kieSchema) : PROMPTS[t]);
 
-  const call = async (t: TaskKind): Promise<CompletionResponse> => {
+  const call = async (t: TaskKind, budget?: number): Promise<CompletionResponse> => {
     const res = await call0({
       baseUrl: req.baseUrl,
       prompt: promptFor(t),
       imageUri,
-      maxTokens: t === task ? maxTokens : DEFAULT_MAX_TOKENS[t],
+      maxTokens: budget ?? (t === task ? maxTokens : DEFAULT_MAX_TOKENS[t]),
       timeoutMs: req.timeoutMs,
     });
     responses.push(res);
@@ -178,7 +178,8 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   };
 
   let res = await call(task);
-  let degenerated = repeatStats(res.text).degenerated;
+  let stats = repeatStats(res.text);
+  let degenerated = stats.degenerated;
   attempts.push({
     task,
     finishReason: res.finishReason,
@@ -198,7 +199,8 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
         : `${TASK_LABELS[task]}输出发生退化，已改用整页 prompt 重试`
     );
     res = await call(retryAs);
-    degenerated = repeatStats(res.text).degenerated;
+    stats = repeatStats(res.text);
+    degenerated = stats.degenerated;
     attempts.push({
       task: retryAs,
       finishReason: res.finishReason,
@@ -208,14 +210,43 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
     });
   }
 
+  // 整页任务也在大表格上退化过（GB 55001 一张 13 行多层表头，重复出现在表格中途，
+  // 截断只会留下半张表）。重试同样的输入没意义（temperature=0，输出完全一致），
+  // 所以换成 table prompt —— 它对表格更专注，输出仍是 OTSL，一样能渲染成表格。
+  if (degenerated && task === 'document') {
+    const cutAt = stats.runs.reduce((min, r) => Math.min(min, r.offset), Number.POSITIVE_INFINITY);
+    const beforeCut = Number.isFinite(cutAt) ? res.text.slice(0, cutAt) : res.text;
+    const insideTable = /<[felux]cel>|<table|^\s*\|/im.test(beforeCut);
+    if (insideTable) {
+      warnings.push('整页输出在表格中途出现重复，已改用表格 prompt 重试一次');
+      const retry = await call('table', Math.max(maxTokens, DEFAULT_MAX_TOKENS.table));
+      const retryStats = repeatStats(retry.text);
+      attempts.push({
+        task: 'table',
+        finishReason: retry.finishReason,
+        chars: retry.text.length,
+        degenerated: retryStats.degenerated,
+        wallMs: retry.timings.wallMs,
+      });
+      // 只有重试确实不退化、而且内容不比截断后的残表少时才采用
+      const truncatedLen = truncateDegeneration(res.text).text.length;
+      if (!retryStats.degenerated && retry.text.length >= truncatedLen) {
+        res = retry;
+        stats = retryStats;
+        degenerated = false;
+      }
+    }
+  }
+
   let raw = res.text;
   if (degenerated) {
     const trunc = truncateDegeneration(raw);
-    if (trunc.cut > 0) {
+    if (trunc.cut) {
+      const dropped = res.text.length - trunc.text.length;
       raw = trunc.text;
-      warnings.push(`已截断尾部重复输出（${trunc.cut} 字符）`);
+      warnings.push(`已截断尾部重复输出（丢弃 ${dropped} 字符）`);
     }
-    warnings.push('输出仍存在重复，结果可能不完整');
+    warnings.push('输出仍存在重复，结果可能不完整；可把这一页单独改用「高保真」档重跑');
   }
 
   if (res.finishReason === 'length') {
