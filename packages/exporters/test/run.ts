@@ -139,13 +139,33 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('text around table', html.includes('<p>before</p>') && html.includes('<p>after</p>'));
 }
 
-// ---- 公式 ----
+// ---- 公式：导出的 HTML 里必须是 MathML，不能是 LaTeX 源码 ----
 {
   const inline = toHtmlDocument([{ label: 'p', markdown: 'value $E=mc^2$ end' }]);
-  ok('inline math', inline.includes('<span class="math-inline">E=mc^2</span>'));
+  ok('inline math 渲染成 MathML', /<span class="math-inline"><math[ >]/.test(inline), inline.slice(0, 300));
+  ok('inline math 不再留 $ 源码', !inline.includes('$E=mc^2$'));
+
+  const inlineParen = toHtmlDocument([{ label: 'p', markdown: 'value \\(L_{0} \\leqslant 50\\) end' }]);
+  ok('行内 \\(…\\) 也渲染', /<span class="math-inline"><math[ >]/.test(inlineParen), inlineParen.slice(0, 300));
+  ok('leqslant 归一到 ≤', inlineParen.includes('≤'), 'glyph not normalized');
 
   const block = toHtmlDocument([{ label: 'p', markdown: '\\[\na^2+b^2=c^2\n\\]' }]);
-  ok('block math', block.includes('<div class="math-block">a^2+b^2=c^2</div>'));
+  ok('block math 渲染成 MathML', block.includes('class="math-block math-rendered"') && block.includes('<math'), block.slice(0, 300));
+  ok('block math 不再留源码', !block.includes('a^2+b^2=c^2</div>'));
+
+  // 表格单元格里的公式（innerHTML 那条路，需要先还原实体）
+  const table = toHtmlDocument([
+    {
+      label: 'p',
+      markdown: '<table><tr><td>跨径 \\(L_{0}\\)</td><td>\\(50 &lt; L_{0} &lt; 150\\)</td></tr></table>',
+    },
+  ]);
+  ok('表格单元格里的公式渲染', (table.match(/<math[ >]/g) ?? []).length === 2, table.slice(0, 400));
+  ok('单元格里没有裸 \\(', !table.includes('\\('));
+
+  // 渲染不出来就保留源码，不能吞掉
+  const bad = toHtmlDocument([{ label: 'p', markdown: '\\[\\undefinedmacro{a}\\]' }]);
+  ok('坏公式保留源码', bad.includes('undefinedmacro'), bad.slice(0, 240));
 }
 
 // ---- DOCX ----

@@ -4,7 +4,11 @@
  * 输入来自管线：模型输出的文本，其中 OTSL 表格已在 normalizeMarkdown 阶段
  * 转成 <table> 字符串。因此这里对「整块 <table>」必须原样保留，
  * 不能 escape —— 那些标签是我们自己生成的。
+ *
+ * 公式统一走 ./math.ts 渲染成 MathML：正文行内、独立成行的块公式、
+ * 以及表格单元格里的公式，三种位置都要显示成真正的数学排版而不是 LaTeX 源码。
  */
+import { INLINE_MATH_RE, mathSourceFromMatch, renderMath, renderMathInHtml } from './math.ts';
 
 const HTML_ESCAPES: Record<string, string> = {
   '&': '&amp;',
@@ -26,7 +30,12 @@ function inline(text: string): string {
   };
 
   let s = text.replace(/`([^`\n]+)`/g, (_m, code: string) => keep(`<code>${escapeHtml(code)}</code>`));
-  s = s.replace(/\$([^$\n]+)\$/g, (_m, tex: string) => keep(`<span class="math-inline">${escapeHtml(tex)}</span>`));
+  s = s.replace(INLINE_MATH_RE, (all, paren: string | undefined, dollar: string | undefined) => {
+    const tex = mathSourceFromMatch(paren, dollar);
+    const mathml = renderMath(tex, false);
+    // 渲染不出来就原样留源码，别把这条公式吃掉
+    return keep(mathml ? `<span class="math-inline">${mathml}</span>` : `<span class="math-inline">${escapeHtml(all)}</span>`);
+  });
 
   s = escapeHtml(s);
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
@@ -204,11 +213,18 @@ function renderBlocks(markdown: string, pageMode: PageMode): string {
     if (b.kind === 'heading') olNext = 1;
     switch (b.kind) {
       case 'table':
-        out.push(b.html ?? '');
+        // 单元格里的公式也要渲染：这里走的是 innerHTML 路线，绕过了 inline()
+        out.push(renderMathInHtml(b.html ?? ''));
         break;
-      case 'math':
-        out.push(`<div class="math-block">${escapeHtml(b.text ?? '')}</div>`);
+      case 'math': {
+        const mathml = renderMath(b.text ?? '', true);
+        out.push(
+          mathml
+            ? `<div class="math-block math-rendered">${mathml}</div>`
+            : `<div class="math-block">${escapeHtml(b.text ?? '')}</div>`
+        );
         break;
+      }
       case 'code':
         out.push(`<pre class="code"><code>${escapeHtml(b.text ?? '')}</code></pre>`);
         break;
@@ -315,9 +331,14 @@ code { font-family: ui-monospace, Consolas, "Cascadia Mono", monospace;
   background: #f1f3f5; padding: 1px 4px; border-radius: 3px; font-size: .92em; }
 pre.code { background: #f6f8fa; padding: 12px 14px; border-radius: 6px; overflow-x: auto; }
 pre.code code { background: none; padding: 0; }
+/* 公式：渲染成 MathML 之后不再走等宽字体；未渲染的失败公式仍按源码显示 */
 .math-inline, .math-block { font-family: "Cambria Math", "Latin Modern Math", serif; }
 .math-block { margin: 1em 0; padding: 10px 14px; background: #f8f9fb; border-left: 3px solid #d0d5dd;
   white-space: pre-wrap; overflow-x: auto; }
+math { font-family: "Cambria Math", "Latin Modern Math", "STIX Two Math", "Noto Sans Math", math; }
+.math-block.math-rendered { padding: 0; background: none; border-left: 0; text-align: center;
+  white-space: normal; overflow-x: auto; }
+.math-inline math { font-size: 1.02em; }
 figure { margin: 1.2em 0; text-align: center; }
 figure img { max-width: 100%; height: auto; }
 figcaption { margin-top: .5em; font-size: .88em; color: #6b7280; }
@@ -328,6 +349,7 @@ figcaption { margin-top: .5em; font-size: .88em; color: #6b7280; }
   th, td { border-color: #3a4048; } th { background: #22262c; }
   code, pre.code { background: #22262c; }
   .math-block { background: #1d2126; border-left-color: #3a4048; }
+  .math-block.math-rendered { background: none; border-left: 0; }
 }
 `;
 
@@ -353,6 +375,7 @@ export function toHtml(doc: HtmlDoc): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>${escapeHtml(title)}</title>
 <style>${DOC_CSS}</style>
 </head>
