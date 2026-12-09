@@ -35,6 +35,16 @@ export const INVOKE_CHANNELS = [
   'claim-argv',
   'cache-stats',
   'cache-clear',
+  'cache-get',
+  'cache-put',
+  'paste-image',
+  'expand-paths',
+  'session-load',
+  'session-save',
+  'session-clear',
+  'update-check',
+  'update-download',
+  'update-apply',
   'capture',
   'chrome-theme',
   'menu-action',
@@ -54,6 +64,7 @@ export const PUSH_CHANNELS = [
   'open-paths',
   'runtime-progress',
   'runtime-state',
+  'update-progress',
 ] as const;
 
 export const NOTICE_KINDS = ['info', 'warn', 'error'] as const;

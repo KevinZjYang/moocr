@@ -16,6 +16,8 @@ import {
   repeatStats,
   truncateDegeneration,
 } from '../../postprocess/src/degeneration.ts';
+import { assessRisk, textSimilarity, type RiskSignal } from './risk.ts';
+import type { Revision } from './revisions.ts';
 
 export type { TaskKind };
 export { PROMPTS, TASK_LABELS, DEFAULT_MAX_TOKENS };
@@ -58,6 +60,16 @@ export interface PageResult {
   source?: 'ocr' | 'textlayer';
   /** 文本层页里局部 OCR 的统计 */
   patchSummary?: { tables: number; formulas: number; failed: number };
+  /**
+   * 页级风险信号（capability-gaps G8）。只用于排序与提示：
+   * `high` 的页在界面里带黄标，用户仍可照常导出。
+   */
+  risk?: RiskSignal;
+  /** 产出这一页时实际用的档位；自动选档 / 升档后与请求上的 preset 可能不同 */
+  preset?: string;
+  /** 手工修订记录（G22）；base 是首次编辑前的原文 */
+  revisions?: Revision[];
+  base?: string;
 }
 
 export interface PageRequest {
@@ -72,6 +84,17 @@ export interface PageRequest {
   imageUri?: string;
   /** kie 任务的字段 schema（对象或 JSON 文本），默认 KIE_SCHEMA */
   kieSchema?: Record<string, unknown> | string;
+  /**
+   * 这一页文本层的字数与汉字集合（文本层页才有）。
+   * 用于「输出明显短于页面文本」「汉字覆盖不全」这两路风险信号（G8）。
+   */
+  pageTextChars?: number;
+  pageHan?: string;
+  /**
+   * 二次短采样（G12）：同页用低预算再跑一次，比对两次结果的相似度。
+   * 默认关闭 —— 它会让每页多一次前向，且必然打破「同图同设置结果逐字一致」。
+   */
+  secondSample?: boolean;
 }
 
 function aggregate(attempts: AttemptInfo[], responses: CompletionResponse[]): PageTimings {
@@ -156,7 +179,24 @@ function render(
   return { markdown: norm.markdown, warnings };
 }
 
-export async function runPage(req: PageRequest): Promise<PageResult> {
+export interface RunPageOptions {
+  /**
+   * 升档重试（capability-gaps G9）。
+   *
+   * 退化之后管线其实已经知道「这页难」，原来却只写一句「可改用高保真档重跑」，
+   * 让用户自己去找那一页、记住档位名、点行内 ↻。这里把判断交回管线：
+   * 调用方注入「怎么升一档」，管线负责再跑一次并在结果更好时采用。
+   *
+   * 为什么由调用方注入：换 preset 在桌面端等于重启 sidecar，管线不该知道 sidecar。
+   * 只有单页重试才该升档 —— 一批页里每页都重启一次比不升更慢。
+   */
+  escalate?: (
+    req: PageRequest,
+    info: { attempts: number }
+  ) => Promise<{ req: PageRequest; note: string } | null>;
+}
+
+export async function runPage(req: PageRequest, opts: RunPageOptions = {}): Promise<PageResult> {
   const task = req.task ?? 'document';
   const maxTokens = req.maxTokens ?? DEFAULT_MAX_TOKENS[task];
   const imageUri = req.imageUri ?? (await imageDataUri(req.file));
@@ -243,6 +283,26 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   }
 
   let raw = res.text;
+
+  // 仍然退化 → 升档重跑一次（G9）。升档后仍退化、或内容比现在还少，就保留原路径的结果。
+  if (degenerated && opts.escalate) {
+    const esc = await opts.escalate(req, { attempts: attempts.length }).catch(() => null);
+    if (esc) {
+      try {
+        const up = await runPage(esc.req, {});
+        const upChars = up.markdown.replace(/\s/g, '').length;
+        // 判据只要求「升档后不再退化、且不是空的」：退化输出的长度本来就不可比
+        // （重复段落会把它撑得很长），拿字数去卡会永远判原结果更好。
+        if (!up.degenerated && upChars >= 10) {
+          return { ...up, warnings: [...warnings, esc.note, ...up.warnings] };
+        }
+        warnings.push(`${esc.note}，但输出仍有重复或为空，已保留原结果`);
+      } catch (e) {
+        warnings.push(`${esc.note}失败：${(e as Error).message}`);
+      }
+    }
+  }
+
   if (degenerated) {
     const trunc = truncateDegeneration(raw);
     if (trunc.cut) {
@@ -267,20 +327,67 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
     warnings.push(`输出达到 ${maxTokens} token 上限被截断，可提高 --max-tokens`);
   }
 
+  // 二次短采样（G12，默认关闭）：同页用低预算再跑一次，两次差太多说明这页不稳。
+  // 只做「像不像」，不改主结果 —— 改成取多数票会打破确定性，代价远大于收益。
+  let similarity: number | null = null;
+  let extraMs = 0;
+  if (req.secondSample && task !== 'kie') {
+    const t0 = Date.now();
+    try {
+      const again = await call0({
+        baseUrl: req.baseUrl,
+        prompt: promptFor(task),
+        imageUri,
+        maxTokens: Math.min(384, Math.max(128, Math.round(maxTokens / 4))),
+        timeoutMs: req.timeoutMs,
+      });
+      extraMs = Date.now() - t0;
+      similarity = textSimilarity(raw, again.text);
+      if (similarity < 0.7) {
+        warnings.push(
+          `二次采样一致性偏低（相似度 ${(similarity * 100).toFixed(0)}%），这一页的输出不稳定，建议核对`
+        );
+      }
+    } catch (e) {
+      extraMs = Date.now() - t0;
+      warnings.push(`二次采样失败：${(e as Error).message}`);
+    }
+  }
+
   const rendered = render(attempts[attempts.length - 1].task, raw, req.kieSchema);
   warnings.push(...rendered.warnings);
+
+  const timings = aggregate(attempts, responses);
+  if (extraMs > 0) timings.wallMs += extraMs;
+
+  // 页级风险分（G8）：只汇总已有信号，不猜「哪个字错了」
+  const risk = assessRisk({
+    markdown: rendered.markdown,
+    degenerated,
+    finishReason: res.finishReason,
+    attempts: attempts.length,
+    pageTextChars: req.pageTextChars ?? null,
+    pageHan: req.pageHan ?? null,
+    baselineChars: null,
+  });
+  if (similarity !== null && similarity < 0.7) {
+    risk.score = Math.round(Math.min(1, risk.score + 0.3) * 100) / 100;
+    risk.level = risk.score >= 0.5 ? 'high' : risk.score >= 0.25 ? 'watch' : 'ok';
+    risk.reasons.push('二次采样两次结果差异较大');
+  }
 
   return {
     file: req.file,
     task,
     markdown: rendered.markdown,
     summary: summarizeMarkdown(rendered.markdown),
-    timings: aggregate(attempts, responses),
+    timings,
     attempts,
     finishReason: res.finishReason,
     degenerated,
     warnings,
     raw: res.text,
+    risk,
     ...(rendered.json === undefined ? {} : { json: rendered.json }),
   };
 }

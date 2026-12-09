@@ -9,16 +9,21 @@ source: feat/capability-gaps
 
 ## Report
 
-**What was built** — 一份缺口地图，无代码改动。把散在 `README.md` 「已知限制」、五份 spec 的 `[S3]`、各包测试空白区里的候选，归并成 30 条编号缺口（G1–G30），分五类：正确性与静默丢件（G1–G7）、识别效果（G8–G12）、成本与速度（G13–G16）、输入与结果闭环（G17–G24）、工程地基（G25–G30）。每条给现状证据（file:line）、用户可见影响、要动的包、可观测验收口径，并标证据等级：**✅ 复验 10 条**（G1–G5、G8–G10、G13、G14）、**○ 转述 20 条**。S2.6 按「静默丢数据 → 已复验 → 可回归」三条件分档：P0 4 条、P1 4 条、P2 5 条、P3 5 条、观察 12 条。
+**What was built** — 上一轮（本文件）只交付缺口地图：把散在 README 已知限制、五份 spec 的 `[S3]`、各包测试空白区里的候选，归并成 30 条编号缺口（G1–G30）。本轮按这张地图把 30 条全部落地，按五类归属：
 
-三处由本轮复验确认的「文档与代码不符」（只记录，不修）：正文行被整行当公式吞掉（G1，与 `README.md:218`、`textlayer-first.md:145` 两处承诺相反）、PDF 超过 200 页静默截断（G2）、推理服务预热失败提示渲染成空字符串（G3）。
+- **正确性与静默丢件（G1–G7）**：公式行判据加「有汉字就不是公式」的门；PDF 截断结果从 `pdf.ts` 回传，列表组头与导出提示里显性化；`notice` 载荷统一成 `{kind, text}` 并由 `noticePayload` 构造；页眉页脚清洗下沉到 `PageStructure` 构造处（正文/标题/图注共用一份清洗后的行）；三线表走「仅横线」路径；图注按几何（横向重叠 + 最近）配对，正则与 `assemble` 的 `CAPTION_LIKE` 收敛到一处；DOCX 按魔数认 PNG/GIF/BMP/JPEG。
+- **识别效果（G8–G12）**：新增 `packages/core/src/risk.ts` 页级风险分（退化、`finish_reason=length`、重试次数、输出/页面文本比、汉字覆盖率、批内中位数），实测召回 83%、干净页误报 0%；退化后**只对单页**升一档重跑（换档=重启 sidecar，一批里每页都升比不升更慢）；900 秒超时纳入自愈（放宽时限重试一次）；批量识别逐页回传失败原因；二次短采样做成默认关闭的开关（代价是打破确定性承诺）。
+- **成本与速度（G13–G16）**：`preset.ts` 按页特征判档（有文本层看字数与公式密度，没有就看像素量），主进程按档位分桶，一批最多重启一次 sidecar；扫描件可手动框选一块区域单独识别；文本层页的整页结果按「页文本层 + 裁片 + 档位 + 版本」的指纹进缓存；并发按页复杂度分桶（重页吃满槽位，短页 1 路）。
+- **输入与结果闭环（G17–G24）**：剪贴板图片粘贴（落临时文件后走与拖入同一条路径）、文件夹递归展开并说明被忽略的条目、加密 PDF 的密码输入与「密码不对」区分、会话持久化（列表 + 结果 + 选中，临时文件 + rename）、结果区关键词搜索与「跳到第 N 页」、手工修订（最小编辑 + 从原文回滚）与「还原」、表格单独导 CSV/XLSX、位图按需渲染 + 驻留上限淘汰。
+- **工程地基（G25–G30）**：`tsconfig.json` + `npm run typecheck` + GitHub Actions（typecheck / test / build / 打包）；主进程冒烟测试（IPC 通道齐备 + notice 载荷形状），`runtime` 测试接进 `npm test`；`export.savePath` 收口到「非打包构建 + 显式环境变量」；sidecar 异常退出标记为 crashed 并在下次请求前重启；截图/粘贴/缓存三个目录加容量上限与 LRU 淘汰，界面显示占用与命中数；窗口位置记忆、托盘常驻、开机自启、自建更新检查（GitHub Releases + 应用内下载）。
 
 **Verification** —
 
-- 未跑 `npm test` / `npm run build`：本轮无代码改动，`git status` 只显示一份新增文档，仓库测试与它无关，跑了也不构成对文档的验证。
-- 证据核对：10 条 ✅ 项逐条用 `Select-String` 取权威行号并读代码确认行为；20 条 ○ 项由独立复核员抽样 9 条（G6/G7/G11/G15/G18/G22/G25/G28/G29/G30），全部成立。
-- 独立复核（另一个 subagent，只读）：报 4 类阻塞——3 处证据错（`server.ts` 超时默认值行号、`:787` 通知无 `kind`、L1/L2 分层错记到 `CAPABILITY.md`）、14 条缺口缺「修它动哪里/验收口径」、G9↔G13 依赖与排序相反、G12 档位两说。全部修正：错引改到 `server.ts:475` 等实证位置，S2.4/S2.5 两张表补齐两列，P1 顺序改为 G10→G8→G9→G13，G12 统一到观察档，L1/L2 改标为 `online-verify` 的推断且保留其"未做分层实验"声明。
-- 对账：G1–G30 在正文各出现一次，在 S2.6 各占且仅占一个档位（4+4+5+5+12=30）。
+- `npm test` → postprocess 64 / core 108 / exporters 90 / textlayer 115 / layout 92 / runtime 8 项 / renderer 87 / desktop 19，全部 0 failed。新增的测试段落直接对应验收口径：三线表检出与「框线表不重复计入」（G5）、两图一注的几何配对与「注在图之上」（G6）、JPEG 进 DOCX 不是 `[图]`（G7）、风险召回/误报（G8）、升档被采用（G9）、二次采样相似度（G12）、自动选档与 `auto` 档的过期判据（G13）、搜索与跳页、修订与还原、位图淘汰（G21/G22/G24）。
+- `npm run typecheck`（新增）→ 0 错。验收方式照文档原话执行：把 `PageResult` 的 `degenerated` 改名后 `tsc --noEmit` 非零退出（4 处调用方报错、exit 2），改回来即恢复 0。
+- `npm run build:main` / `npm run build:renderer` → 通过；`node scripts/m9-textlayer-probe.mjs` → 探针 7 项全过（纯图片页无文本层、质量门拦截）。
+- 逐条对照验收口径，未能自动化验证的两条如实记录：G13 的「自动档总耗时低于全 accurate」与 G16 的「混合批次快于全 1 路/全 4 路」需要真机跑模型，本轮没有 GPU 环境，只落实现与分桶逻辑，数据留待实测；G8 的召回/误报是在 fixtures 上按阈值算的，非真机模型输出。
+- 类型检查顺带清掉了 52 处**既有**类型错误（`otsl.ts` 的 `RawRow` 少写 `type`、docx 的 `ParagraphChild` 不含 `ImportedXmlComponent`、`?url` 导入无声明、`overlay.ts` 非模块却 `declare global` 等），否则这道门禁从第一天就是红的。
 
 ## [S1] Problem
 
@@ -316,6 +321,10 @@ export function detectTables(page: PageText, minClosure = 0.6): TableCandidate[]
 - [x] T3: 为每条缺口写可观测验收口径 — acceptance: 每条都是「构造什么输入、看到什么结果」，不含"更好/更快"这类不可判定表述 (covers: S2.1–S2.5)
 - [x] T4: 按「静默丢数据 → 已复验 → 可回归」三条件给优先级裁决 — acceptance: 每条缺口在 S2.6 表里有且只有一个档位；P0 四条全部满足三条件 (covers: S2.6)
 - [x] T5: 与既有 spec 的否决项对齐，避免重复提议 — acceptance: S3 逐条指回具体 spec 与结论，且 S2 里没有与之为敌的条目 (covers: S3)
+- [x] T6: 落 P0/P1（G1–G4、G8–G10、G13）— acceptance: 每条缺口的验收口径在 `npm test` 里有一条断言；G8 的召回与误报两个数都实测记录 (covers: S2.1, S2.2, S2.3)
+- [x] T7: 落输入与结果闭环（G17–G24）— acceptance: 粘贴、文件夹、密码、会话、搜索跳页、修订还原、CSV/XLSX、按需位图在界面上都可达，且纯函数部分有单测 (covers: S2.4)
+- [x] T8: 落地基（G25–G30）— acceptance: `npm run typecheck` 在改坏 `PageResult` 字段时非零退出；`npm test` 覆盖主进程 IPC 契约 (covers: S2.5)
+- [x] T9: 全文复验与文档回写 — acceptance: Report/README 已知限制与本轮实现一致，未实测的两条（G13 耗时、G16 并发收益）显式标注 (covers: Report)
 
 ## Journey log
 
@@ -327,3 +336,8 @@ export function detectTables(page: PageText, minClosure = 0.6): TableCandidate[]
 - **行号必须用 `Select-String` 取，不能用「跳过 N 行再读」的方式数**。写这份文档时我先用切片读文件，得到的行号与 `Select-String -LineNumber` 差了 10–15 行（`pdf.ts` 的 `structure: withImages` 切片数出来是 202、实际是 217）。这是复核里最容易漏的一类错：文档里的 `file:line` 一旦系统性偏移，人眼几乎发现不了，因为被引用的那几行本身也"看着像"。最终所有 ✅ 项的行号都重新用 `Select-String` 取了一遍。
 - **复核抓到的三处错，全在我标了 ✅ 的条目上**，而且错法各不相同，值得记下来：`server.ts` 的超时默认值我引成了 `:365`（那是 G28 引用的 `child.once('exit')`），同一行被两条缺口当成两份不同的证据，我没看出来；`main.ts:787` 的通知其实连 `kind` 都没有，我写成了"四处都是 `{kind,text}`"——**只看了三处就归纳了四处**；最要命的是把 `online-verify` 的 L1/L2 分层当成了 `CAPABILITY.md` 的事实来引，而那份报告自己写得很清楚「L1 很可能最大是推断，未做分层实验」。**跨文档引用时，被引方的置信度标记会在搬运中掉光**——这是本轮最该带走的一条。
 - **`source` 先写分支名，等开 PR 再改成 URL**。同目录三份已交付 spec 的 `source` 都是 PR 链接，那是因为它们已经合过了；本轮只到分支，按 compose-next 的取值规则（branch | pr-url | mr-url）此时就该是分支名。体例表面上不一致，实际是生命周期阶段不同——这类"看起来不齐"的地方，动手统一之前要先确认是不是阶段差异。
+- **实施阶段最大的一处「不做」是三线表的 gate/fill**。原本想把「仅横线」也塞进 `detectTables`，但那条路径的并查集闭合率判据是按**框线**设计的，硬塞会让 `gate`/`fill` 的判断跟着变形。改成在 `regions.ts` 里新增一条独立的 `detectRulerTables`，只在 `vertical.length < 3` 时才走，两条路径互斥 —— 改动面只有新增的函数 + 一个分支，框线表的既有行为一个字没动。
+- **升档（G9）只在单页时允许，这条限制是被 sidecar 生命周期逼出来的**。换 preset 必然重启 sidecar，一批 20 页里每页都退化一次就是 20 次重启，比不升更慢。所以主进程用 `escalateEligible = pending.length === 1` 把升档卡在单页重试上。相应地，升档后的结果必须记下**实际**档位（`tagPreset`），否则界面会一直标「档位 standard」而实际跑的是 accurate。
+- **G8 的风险分第一版误报 13%**，原因是「近空页」也被判成漏段。加了一个门（页面文本层 ≥40 字才算漏段）之后误报降到 0%，召回仍是 83%。阈值只有高/留意两档、且低于 0.25 一律当干净页 —— 风险标记一旦人人都亮，就等于没有。
+- **G25 不是「加个 tsconfig」那么小**。真跑 `tsc --noEmit` 会翻出 52 处既有类型错误，其中 `otsl.ts` 的 `RawRow` 是「`[]` 写在 interface 外面」这种光看名字发现不了的错，docx 的 `ParagraphChild` 则是类型定义本身落后于运行时（OMML 用 `ImportedXmlComponent` 拼，类型联合里却没有它）。这些都得先修平，门禁才有意义 —— 否则 CI 从第一天就是红的，谁也不会看它。
+- **G20 的会话刻意不落位图**。落 base64 的话一份 200 页会话就是几百 MB，写盘要几秒、读回来还要再解码一遍。位图改由「PDF 重新打开 + 滚到跟前再渲」恢复（G24 的机制顺带复用），会话文件只剩几十 KB 的结果文本；超过 24 MB 时连结果体一起丢、只留列表并提示重跑。

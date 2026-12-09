@@ -170,12 +170,13 @@ const stub = new Proxy(api, {
 
 declare global {
   interface Window {
-    moocr: unknown;
     __e2e: typeof state;
   }
 }
 
-window.moocr = stub;
+// window.moocr 的类型由 src/vite-env.d.ts 声明成真的 Api；
+// stub 是「未列出的方法一律 resolved」的 Proxy，形状与 Api 对不上但行为兼容
+window.moocr = stub as unknown as typeof window.moocr;
 window.__e2e = state;
 
 await import('../src/main');

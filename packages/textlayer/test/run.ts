@@ -4,10 +4,19 @@
  */
 import { groupLines, orderLines, dropMarginalLines, isMarginalLine, stripMarginal, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
 import { checkTextLayer, isBadLine } from '../src/gate.ts';
-import { detectTables, detectFormulas, detectRegions, looksLikeFormula, linesInRect, dedupeRegions } from '../src/regions.ts';
+import {
+  detectTables,
+  detectRulerTables,
+  detectFormulas,
+  detectRegions,
+  looksLikeFormula,
+  linesInRect,
+  dedupeRegions,
+} from '../src/regions.ts';
 import { assemblePage, paragraphText } from '../src/fill.ts';
 import { extractPageText } from '../src/extract.ts';
-import { looksLikeLatex, runTextLayerPage, type PageText as _PageText } from '../../../apps/renderer/src/textlayer-run.ts';
+import { looksLikeLatex, runTextLayerPage } from '../../../apps/renderer/src/textlayer-run.ts';
+import type { PageResult } from '../../../packages/core/src/pipeline.ts';
 import type { PageText, Region, Rule, TextLine } from '../src/types.ts';
 
 let pass = 0;
@@ -251,6 +260,55 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('无框线不误判', detectTables(textOnly).length, 0);
 }
 
+// ---------------------------------------------------------------- 三线表（仅横线，G5）
+{
+  // 4 行 3 列三线表：只有 4 条横线、没有任何竖线
+  const rules: Rule[] = [740, 712, 690, 660].map((y) => ({ x1: 90, y1: y, x2: 480, y2: y }));
+  const lines = [
+    line('项目', 100, 722, 10, 40),
+    line('数量', 250, 722, 10, 40),
+    line('单价', 380, 722, 10, 40),
+    line('硬件', 100, 700, 10, 40),
+    line('2', 250, 700, 10, 10),
+    line('3000', 380, 700, 10, 40),
+    line('软件', 100, 678, 10, 40),
+    line('5', 250, 678, 10, 10),
+    line('800', 380, 678, 10, 30),
+    line('合计', 100, 666, 10, 40),
+    line('3000', 380, 666, 10, 40),
+  ];
+  const page = pageOf(lines, rules);
+  const ruler = detectRulerTables(page);
+  eq('三线表被检出', ruler.length, 1);
+  check('三线表的框覆盖 4 条横线', ruler[0] && Math.round(ruler[0].rect.height) === 80, ruler[0]?.rect);
+  eq('三线表列数 3', ruler[0]?.cols, 3);
+  const regions = detectRegions(page);
+  eq('三线表产出 1 个表格区域', regions.filter((r) => r.kind === 'table').length, 1);
+  check('区域覆盖表内所有行', (regions[0]?.lineIndexes.length ?? 0) === lines.length, regions[0]?.lineIndexes.length);
+
+  // 只有两条线夹一行字：标题下划线，不是表
+  const underline = pageOf([line('2.1 基本要求', 100, 700, 12, 120)], [
+    { x1: 90, y1: 714, x2: 480, y2: 714 },
+    { x1: 90, y1: 694, x2: 480, y2: 694 },
+  ]);
+  eq('标题上下横线不判为表', detectRulerTables(underline).length, 0);
+
+  // 页面上下边框（通栏、间距接近页高）不判为表
+  const frame = pageOf([line('正文', 100, 400, 10, 40)], [
+    { x1: 50, y1: 810, x2: 545, y2: 810 },
+    { x1: 50, y1: 40, x2: 545, y2: 40 },
+  ]);
+  eq('页面上下边框不判为表', detectRulerTables(frame).length, 0);
+
+  // 已有完整框线的表不该被两条路径各出一份
+  const framed: Rule[] = [];
+  for (const y of [700, 680, 660]) framed.push({ x1: 100, y1: y, x2: 400, y2: y });
+  for (const x of [100, 200, 300, 400]) framed.push({ x1: x, y1: 660, x2: x, y2: 700 });
+  const framedPage = pageOf([line('表头', 110, 690, 10, 30), line('数据', 110, 670, 10, 30)], framed);
+  eq('框线表不重复计入三线表路径', detectRulerTables(framedPage).length, 0);
+  eq('框线表仍只产出 1 个区域', detectRegions(framedPage).length, 1);
+}
+
 // ---------------------------------------------------------------- 公式区域
 {
   check('数学字体判为公式', looksLikeFormula({ ...line('E = mc', 100, 700, 10, 60), fontKey: 'ABCDEF+CambriaMath' }));
@@ -473,7 +531,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   });
   check('质量门不过时回退', 'fallback' in badGate, badGate);
 
-  const wrapped = (file: string, markdown: string) => ({
+  const wrapped = (file: string, markdown: string): PageResult => ({
     file,
     task: 'document',
     markdown,

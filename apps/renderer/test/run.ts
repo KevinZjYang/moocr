@@ -12,11 +12,18 @@ import {
   groupStats,
   isPending,
   isStale,
+  jumpTarget,
   labelIndex,
+  matchPages,
   moveActive,
+  pageFeature,
   pageKey,
   pageLabel,
+  pageRevised,
+  pickEviction,
   planScope,
+  revertPage,
+  revisePage,
   selectGroup,
   selectRange,
   toggleSelection,
@@ -24,6 +31,7 @@ import {
   type PageItem,
   type PageResult,
 } from '../src/session.ts';
+import { autoPreset } from '../../../packages/core/src/preset.ts';
 
 let pass = 0;
 let fail = 0;
@@ -85,7 +93,7 @@ function group(id: string, pages: PageItem[], patch: Partial<FileGroup> = {}): F
   };
 }
 
-const donePage = (groupId: string, pageNo: number, task = 'document', preset = 'standard') =>
+const donePage = (groupId: string, pageNo: number | undefined, task = 'document', preset = 'standard') =>
   page(groupId, pageNo, { status: 'done', result: pageResult(), resultTask: task, resultPreset: preset });
 
 // ── label 唯一性（原来同名 PDF 会串页） ─────────────────────────
@@ -260,6 +268,110 @@ console.log('exportRangeNote');
   eq('图片没有总页数，不加说明', exportRangeNote([imageOnly], exportPages([imageOnly], 'all', new Set<string>())), '');
   const mixed = exportPages(groups, 'selection', new Set(['C:\\big.pdf#1', 'C:\\small.pdf#1']));
   eq('跨文件导出不加说明', exportRangeNote(groups, mixed), '');
+}
+
+// ── 自动选档（G13） ────────────────────────────────────────────
+console.log('autoPreset');
+{
+  /** 只带文本层的页：lines 是 pageFeature 唯一读的字段 */
+  const textPage = (text: string, patch: Partial<PageItem> = {}): PageItem =>
+    page('C:\\a.pdf', 1, {
+      textLayer: { lines: [{ text }], hasTextLayer: true } as unknown as PageItem['textLayer'],
+      ...patch,
+    });
+
+  eq('短正文无裁片给 fast', autoPreset(pageFeature(textPage('价格表见附件'))), 'fast');
+  eq(
+    '公式密集给 accurate',
+    autoPreset(pageFeature(textPage('设 x ≤ 5 且 y ≥ 3 时取 ∫∑ 的近似值'))),
+    'accurate'
+  );
+  eq(
+    '裁片多给 accurate',
+    autoPreset(
+      pageFeature(
+        page('C:\\a.pdf', 1, {
+          textLayer: { lines: [{ text: '正文' }], hasTextLayer: true } as unknown as PageItem['textLayer'],
+          crops: [
+            { kind: 'table', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+            { kind: 'table', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+            { kind: 'formula', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+          ],
+        })
+      )
+    ),
+    'accurate'
+  );
+  // 扫描件没有文本层：只能按像素量判，大页给小档会糊
+  eq('无文本层小图给 standard', autoPreset(pageFeature(page('C:\\a.png', undefined))), 'standard');
+  eq(
+    '无文本层大图给 accurate',
+    autoPreset(pageFeature(page('C:\\a.png', undefined, { width: 2000, height: 1600 }))),
+    'accurate'
+  );
+  // auto 档下每页档位本来就不同，只有换任务才算过期
+  const autoDone = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(), resultTask: 'document', resultPreset: 'fast' });
+  check('auto 档不按页档位判过期', !isStale(autoDone, 'document', 'auto'));
+  check('auto 档换任务仍算过期', isStale(autoDone, 'table', 'auto'));
+}
+
+// ── 搜索与跳页（G21） ─────────────────────────────────────────
+console.log('搜索与跳页');
+{
+  const g = group('C:\\a.pdf', [
+    page('C:\\a.pdf', 1, { status: 'done', result: pageResult('第一章 总则') }),
+    page('C:\\a.pdf', 2, { status: 'done', result: pageResult('附件 A：清单') }),
+    page('C:\\a.pdf', 3, { status: 'done', result: pageResult('附件 A 续') }),
+    page('C:\\a.pdf', 4, { status: 'idle' }),
+  ]);
+  const groups = [g];
+  eq('关键词命中两页', matchPages(groups, '附件 a').size, 2);
+  eq('未识别的页不算命中', matchPages(groups, 'zip').size, 0);
+  eq('空关键词不算命中', matchPages(groups, '   ').size, 0);
+
+  eq('按物理页号跳', jumpTarget(groups, 'C:\\a.pdf#1', 3), 'C:\\a.pdf#3');
+  // 图片没有物理页号：退回可见顺序数第 N 个块
+  const imgs = [
+    group('C:\\a.png', [page('C:\\a.png', undefined)], { kind: 'image' }),
+    group('C:\\b.png', [page('C:\\b.png', undefined)], { kind: 'image' }),
+  ];
+  eq('无物理页号时按可见顺序', jumpTarget(imgs, null, 2), 'C:\\b.png#0');
+  eq('越界返回 null', jumpTarget(imgs, null, 9), null);
+  eq('页号非法返回 null', jumpTarget(imgs, null, 0), null);
+}
+
+// ── 手工修订（G22） ───────────────────────────────────────────
+console.log('修订');
+{
+  const original = '第一行\n错字在这里';
+  const p = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(original) });
+  check('没改过不算已修订', !pageRevised(p));
+
+  const edited = revisePage(p, '第一行\n改对了');
+  check('改过就算已修订', pageRevised(edited));
+  eq('正文用改后的', edited.result!.markdown, '第一行\n改对了');
+  eq('原文留在 base', edited.result!.base, original);
+  eq('修订是最小编辑而不是整篇', edited.result!.revisions!.length, 1);
+
+  const back = revertPage(edited);
+  eq('还原回到原文', back.result!.markdown, original);
+  eq('还原后没有修订', back.result!.revisions!.length, 0);
+
+  const noResult = page('C:\\a.pdf', 2);
+  eq('没有结果的页改了也不动', revisePage(noResult, 'x'), noResult);
+}
+
+// ── 位图驻留（G24） ───────────────────────────────────────────
+console.log('位图驻留');
+{
+  const pages = [1, 2, 3, 4, 5].map((n) => page('C:\\a.pdf', n));
+  const groups = [group('C:\\a.pdf', pages)];
+  const resident = ['C:\\a.pdf#1', 'C:\\a.pdf#2', 'C:\\a.pdf#3', 'C:\\a.pdf#4'];
+  // 上限 3、当前在第 4 页：只淘汰最旧的那一页，当前页永不淘汰
+  eqList('超出上限时淘汰最旧的', pickEviction(groups, 'C:\\a.pdf#4', new Set(), 3, resident), ['C:\\a.pdf#1']);
+  eqList('当前页不淘汰', pickEviction(groups, 'C:\\a.pdf#1', new Set(), 0, resident).includes('C:\\a.pdf#1') ? ['bad'] : [], []);
+  eqList('正在识别的页不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(['C:\\a.pdf#1']), 3, resident), ['C:\\a.pdf#2']);
+  eqList('没超上限不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(), 9, resident), []);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

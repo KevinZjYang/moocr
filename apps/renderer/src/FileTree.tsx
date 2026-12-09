@@ -45,6 +45,8 @@ export interface FileTreeProps {
   busy: boolean;
   /** 本批识别的完成情况，用于组头与顶部显示「识别中 3/12」 */
   batch: { keys: string[]; done: Set<string> } | null;
+  /** 结果区搜索命中的页（G21）：命中页在列表里也要标出来 */
+  hits?: Set<string>;
   registerScroll: (el: HTMLElement | null) => void;
   onActivate: (key: string) => void;
   onToggleSelect: (key: string, shift: boolean) => void;
@@ -180,13 +182,14 @@ export function FileTree(props: FileTreeProps) {
               {!g.collapsed &&
                 g.pages.map((p) => {
                   const stale = isStale(p, task, preset);
+                  const hit = props.hits?.has(p.key) ?? false;
                   return (
                     <div
                       key={p.key}
                       data-key={p.key}
-                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}`}
+                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}${hit ? ' hit' : ''}`}
                       onClick={() => props.onActivate(p.key)}
-                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}`}
+                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}${hit ? '（命中搜索）' : ''}`}
                     >
                       <TriCheckbox
                         checked={selected.has(p.key)}
@@ -199,7 +202,10 @@ export function FileTree(props: FileTreeProps) {
                       </span>
                       <span className="info">
                         <span className="name">{p.pageNo ? `第 ${p.pageNo} 页` : p.name}</span>
-                        <span className={`status${stale ? ' stale' : ''}`}>{statusLabel(p, task, preset)}</span>
+                        <span className={`status${stale ? ' stale' : ''}`}>
+                          {hit ? '命中 · ' : ''}
+                          {statusLabel(p, task, preset)}
+                        </span>
                       </span>
                       <span className="acts">
                         {p.textLayer && (

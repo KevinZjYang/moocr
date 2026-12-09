@@ -5,7 +5,18 @@
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
-import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../src/index.ts';
+import {
+  toMarkdown,
+  toHtmlDocument,
+  toDocxBuffer,
+  splitMarkdownAssets,
+  extractTables,
+  gridToCsv,
+  tablesToCsvFiles,
+  tablesToXlsx,
+  toXlsxBuffer,
+  unzipStore,
+} from '../src/index.ts';
 import { escapeOmmlText, normalizeMathGlyphs } from '../src/math-omml.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
 
@@ -255,6 +266,19 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   // 图注在但没有图（扫描件/早期结果）：留可见标记，不能崩
   const noImage = await toDocxBuffer([{ label: 'p2', markdown: '![正文里的图]()' }]);
   ok('docx 无图时不崩', noImage.subarray(0, 2).toString('hex') === '504b');
+
+  // G7：非 PNG 图片按魔数认类型，不能退化成 `[图]`
+  // 最小 JPEG：SOI + JFIF 段 + SOF0（200×100） + EOI
+  const jpeg = Buffer.from(
+    'ffd8ffe000104a46494600010100000100010000ffc0001108006400c803011100021101031101ffd9',
+    'hex'
+  );
+  const jpegMd = `![图 2 照片](data:image/jpeg;base64,${jpeg.toString('base64')})`;
+  const jpegDocx = await toDocxBuffer([{ label: 'p3', markdown: jpegMd }]);
+  const jpegXml = readZipEntry(jpegDocx, 'word/document.xml') ?? '';
+  ok('docx 收 JPEG（有 drawing 对象）', /<w:drawing/.test(jpegXml) && /a:blip/.test(jpegXml), jpegXml.slice(0, 200));
+  ok('docx 的 JPEG 不渲染成 [图]', !jpegXml.includes('[图]'));
+  ok('docx 打包了 .jpeg 媒体文件', jpegDocx.includes(Buffer.from('word/media/', 'utf8')) && /\.jpe?g/.test(jpegDocx.toString('latin1', 0, jpegDocx.length)));
 }
 
 // ---- 页标签：页码只出现一次 ----
@@ -299,6 +323,55 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   );
   ok('第一页之前没有 ---', !md.trimStart().startsWith('---'), md.slice(0, 40));
   ok('页之间有 ---', /<!-- page 2[\s\S]{0,40}-->\n\n---/.test(md), md);
+}
+
+// ---- G23：表格导 CSV / XLSX ----
+{
+  const tbl = (head: string, rows: string) => `<table><tr>${head}</tr>${rows}</table>`;
+  const md = [
+    '表 1 参数',
+    '',
+    tbl('<th>名称</th><th colspan="2">取值</th>', '<tr><td>甲</td><td rowspan="2">一</td><td>1</td></tr><tr><td>乙</td><td>2</td></tr>'),
+    '',
+    '正文。',
+    '',
+    '表 2 结果',
+    '',
+    tbl('<th>项</th><th>值</th>', '<tr><td>准确率</td><td>97%</td></tr>'),
+    '',
+    '表 3 清单',
+    '',
+    tbl('<th>序号</th>', '<tr><td>1</td></tr>'),
+  ].join('\n');
+
+  const tables = extractTables(md);
+  eq('抠出 3 张表', tables.length, 3);
+  eq('表题进了 caption', tables[0].caption, '表 1 参数');
+  eq('colspan 展开成 3 列', tables[0].colCount, 3);
+
+  const csv = gridToCsv(tables[0]);
+  ok('CSV 带 BOM（Excel 才不乱码）', csv.startsWith('\ufeff'), csv.slice(0, 3));
+  ok('CSV 用 CRLF 换行', csv.includes('\r\n'));
+  ok('CSV 表头把跨列格铺平', csv.replace(/^\ufeff/, '').split('\r\n')[0] === '名称,取值,', csv.split('\r\n')[0]);
+
+  const files = tablesToCsvFiles(tables, 'sample');
+  eq('多表拆成多份 CSV', files.map((f) => f.path), ['sample-表1.csv', 'sample-表2.csv', 'sample-表3.csv']);
+  eq('单表不拆', tablesToCsvFiles([tables[0]], 'one').map((f) => f.path), ['one.csv']);
+
+  const xlsx = tablesToXlsx(tables, 'demo');
+  ok('xlsx 是 zip', xlsx.subarray(0, 2).toString('hex') === '504b');
+  const wb = unzipStore(xlsx, 'xl/workbook.xml')?.toString('utf8') ?? '';
+  eq('xlsx 有 3 个工作表', (wb.match(/<sheet /g) ?? []).length, 3);
+  ok('工作表名用表题', wb.includes('表 1 参数'), wb.slice(0, 200));
+  const sheet1 = unzipStore(xlsx, 'xl/worksheets/sheet1.xml')?.toString('utf8') ?? '';
+  ok('sheet1 有横向合并 B1:C1', sheet1.includes('ref="B1:C1"'), sheet1.slice(0, 300));
+  ok('sheet1 有纵向合并 B2:B3', sheet1.includes('ref="B2:B3"'), sheet1);
+  ok('纯数字写成数值单元格（Excel 能算）', /<c r="C2"><v>1<\/v><\/c>/.test(sheet1), sheet1);
+  const types = unzipStore(xlsx, '[Content_Types].xml')?.toString('utf8') ?? '';
+  eq('每个工作表都登记了 content type', (types.match(/spreadsheetml\.worksheet\+xml/g) ?? []).length, 3);
+
+  const fromPages = toXlsxBuffer([{ label: 'p1', markdown: md }]);
+  ok('从逐页结果也能导 xlsx', fromPages.subarray(0, 2).toString('hex') === '504b');
 }
 
 console.log(`${passed} passed, ${fails.length} failed`);

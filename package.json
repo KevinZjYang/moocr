@@ -7,6 +7,7 @@
   "scripts": {
     "ocr": "node packages/cli/src/main.ts",
     "test": "node packages/postprocess/test/run.ts && node packages/core/test/run.ts && node packages/exporters/test/run.ts && node packages/textlayer/test/run.ts && node packages/layout/test/run.ts && node packages/runtime/test/run.ts && node apps/renderer/test/run.ts && node apps/desktop/test/run.ts",
+    "typecheck": "tsc --noEmit",
     "e2e:layout": "node scripts/m7-export-e2e.mjs",
     "probe:structure": "node scripts/m7-structure-probe.mjs fixtures/synth/layout-3p.pdf fixtures/synth/sample-3p.pdf",
     "regress": "node scripts/m1-regress.mjs out",
@@ -20,10 +21,10 @@
     "dev": "node scripts/build-main.mjs && node scripts/dev-desktop.mjs",
     "start": "node scripts/build-main.mjs && node scripts/build-renderer.mjs && node scripts/start-desktop.mjs",
     "fetch": "node scripts/fetch.mjs",
-    "pack": "npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win nsis",
+    "pack": "npm run typecheck && npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win nsis",
     "runtime:manifest": "node scripts/make-runtime-manifest.mjs",
     "verify:assets": "node scripts/verify-assets.mjs",
-    "pack:dir": "npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win --dir"
+    "pack:dir": "npm run typecheck && npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win --dir"
   },
   "engines": {
     "node": ">=22"

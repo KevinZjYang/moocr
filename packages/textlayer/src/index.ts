@@ -13,6 +13,7 @@ export {
 } from './lines.ts';
 export {
   detectTables,
+  detectRulerTables,
   detectFormulas,
   detectRegions,
   looksLikeFormula,

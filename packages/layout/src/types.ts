@@ -18,6 +18,15 @@ export interface StructureImage {
   height: number;
   /** 占整页面积的比例，用来滤掉图标与分隔线 */
   areaRatio: number;
+  /**
+   * 图片在页面上的位置（PDF 用户空间，原点左下，y 向上）。
+   *
+   * 图注配对不能靠「数量序」：一页两图一注时，数量法会把注配给第一张，
+   * 第二张变占位；图在上、注在下的页面还会整体错位。有了位置才能按
+   * 「最近且横向重叠」配对（capability-gaps G6）。
+   * 拿不到变换矩阵时缺省，配对退回数量序。
+   */
+  rect?: { x: number; y: number; width: number; height: number };
 }
 
 /** 一页的结构提示：文本层 + 页内嵌图片 */

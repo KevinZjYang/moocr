@@ -1,0 +1,70 @@
+# 跨包接口漂移的门禁（capability-gaps G25）。
+#
+# 之前仓库里没有 tsconfig、没有 typecheck：TypeScript 只经 esbuild 剥类型，
+# 于是「改了 PageResult 的字段但漏改调用方」这类错误要到运行时才炸，
+# 而运行时往往已经离改动很久了。
+#
+# 三个 job 分开是有意的：
+#   check   —— 类型 + 测试。不下载任何资产，几秒到一分钟内出结果，PR 上必跑。
+#   build   —— 主进程/渲染进程各打一次包，确认 esbuild 与 vite 也能过。
+#   package —— 真打一次安装目录（--dir），要先 fetch llama.cpp。
+#             只在 main 上有意义：这一步要下载几十 MB 运行时，
+#             放在每个 PR 上会让「红线」变成网络抖动的产物。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的重复推送只保留最新一次，避免排队等旧提交
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # 打包目标是 Windows（NSIS + Vulkan 后端），路径与换行都在 Windows 上验
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: 类型检查
+        run: npm run typecheck
+      - name: 单测
+        run: npm test
+
+  build:
+    runs-on: windows-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:main
+      - run: npm run build:renderer
+
+  package:
+    # 只有 main 上的提交才真打一次包：这一步要 fetch llama.cpp 运行时
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: 取 llama.cpp 运行时
+        run: npm run fetch
+      - name: 打安装目录（不签名、不发布）
+        run: npm run pack:dir

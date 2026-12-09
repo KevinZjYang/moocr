@@ -173,6 +173,25 @@ export interface RunningServer {
   root: string;
   /** pid 记录的实际落点（装机后安装目录只读） */
   stateDir?: string;
+  /** sidecar 异常退出（不是我们主动 stop 的） */
+  crashed?: boolean;
+  /** 我方发起的停止：用于区分「正常收工」与「被杀」 */
+  expectedStop?: boolean;
+  lastExit?: { code: number | null; signal: NodeJS.Signals | null };
+}
+
+/**
+ * sidecar 是否已经死了。
+ *
+ * 原来是纯被动：只在崩溃自愈的错误分支里靠「连接被拒」反推进程没了，
+ * 于是 sidecar 自己 OOM 死掉后要等下一次请求才发现，中间这一页还照常派过去
+ * （capability-gaps G28）。这里把「进程已退出」变成可查询的状态，
+ * 派活之前先看一眼，能省掉一次必然失败的请求。
+ */
+export function isServerCrashed(srv: RunningServer | null): boolean {
+  if (!srv) return false;
+  if (srv.crashed) return true;
+  return srv.child.exitCode !== null || srv.child.signalCode !== null;
 }
 
 /**
@@ -306,7 +325,7 @@ export async function startServer(root: string, opts: StartOptions): Promise<Run
   const logPath = options.logPath ?? path.join(process.env.TEMP ?? '/tmp', `moocr-server-${options.port}.log`);
 
   if (opts.refuseIfBusy !== false) {
-    const reclaim = await reclaimStaleSidecar(root, options.port, options.stateDir);
+    const reclaim = await reclaimStaleSidecar(root, options.port, opts.stateDir);
     if (reclaim === 'foreign') {
       throw new Error(
         `端口 ${options.port} 已被另一个 llama-server 占用（能响应 /health，但不是本目录启动的）。\n` +
@@ -340,7 +359,16 @@ export async function startServer(root: string, opts: StartOptions): Promise<Run
     fs.closeSync(logFd);
   }
 
-  const srv: RunningServer = { baseUrl, port: options.port, options, child, logPath, root, stateDir: options.stateDir };
+  const srv: RunningServer = { baseUrl, port: options.port, options, child, logPath, root, stateDir: opts.stateDir };
+  // 异常退出要留痕：stopServer 会先置 expectedStop，这里据此区分「收工」与「被杀」
+  child.once('exit', (code, signal) => {
+    srv.lastExit = { code, signal };
+    if (!srv.expectedStop) srv.crashed = true;
+  });
+  if (child.exitCode !== null) {
+    srv.lastExit = { code: child.exitCode, signal: child.signalCode };
+    srv.crashed = true;
+  }
   writeSidecarRecord(
     root,
     {
@@ -350,13 +378,15 @@ export async function startServer(root: string, opts: StartOptions): Promise<Run
       ctxPerSlot: options.ctxPerSlot,
       startedAt: new Date().toISOString(),
     },
-    options.stateDir
+    opts.stateDir
   );
   return srv;
 }
 
 export async function stopServer(srv: RunningServer): Promise<void> {
   const child = srv.child;
+  // 先声明「这是主动停止」：否则 exit 监听会把正常收工记成崩溃
+  srv.expectedStop = true;
   await new Promise<void>((resolve) => {
     if (child.exitCode !== null) {
       resolve();

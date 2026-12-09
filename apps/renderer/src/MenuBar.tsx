@@ -32,9 +32,14 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
       { label: '导出 Markdown', action: 'export-md', needsResult: true },
       { label: '导出 HTML', action: 'export-html', needsResult: true },
       { label: '导出 Word', action: 'export-docx', needsResult: true },
+      { label: '导出表格 Excel', action: 'export-xlsx', needsResult: true },
+      { label: '导出表格 CSV', action: 'export-csv', needsResult: true },
       { kind: 'sep' },
       { label: '清空列表', action: 'clear-list', needsItems: true },
       { label: '清空识别缓存', action: 'clear-cache' },
+      { kind: 'sep' },
+      { label: '检查更新…', action: 'check-update' },
+      { label: '开机自启（开/关）', action: 'toggle-autostart' },
       { kind: 'sep' },
       { label: '退出', accel: 'Alt+F4', action: 'quit' },
     ],
@@ -112,7 +117,8 @@ export function MenuBar({
     };
   }, [open]);
 
-  const blocked = (entry: MenuEntry): boolean => (entry.needsResult && !hasResult) || (entry.needsItems && !hasItems);
+  const blocked = (entry: MenuEntry): boolean =>
+    (!!entry.needsResult && !hasResult) || (!!entry.needsItems && !hasItems);
 
   const fire = (entry: MenuEntry) => {
     setOpen(null);
@@ -146,7 +152,7 @@ export function MenuBar({
                       key={i}
                       className={`menu-item${it.checked ? ' checked' : ''}`}
                       role="menuitemradio"
-                      aria-checked={it.checked}
+                      aria-checked={!!it.checked}
                       disabled={blocked(it)}
                       onClick={() => fire(it)}
                     >

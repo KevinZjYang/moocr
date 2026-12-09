@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// React 19 把 JSX 命名空间挪进了 react 模块，全局 JSX 不再存在（G25）
+import type { JSX } from 'react';
 import { FileTree } from './FileTree';
 import { MenuBar, type ThemeMode } from './MenuBar';
 import { PreviewStack, ResultStack } from './PageStack';
-import { renderPdf, type PdfDocumentInfo } from './pdf';
+import { openPdf, type OpenedPdf, type PdfDocumentInfo, type PdfPageImage } from './pdf';
 import type { RuntimeProgressView, RuntimeStatusView } from './RuntimePanel';
 import { RuntimePanel } from './RuntimePanel';
-import { runTextLayerPage, type CropResponse } from './textlayer-run';
+import { runTextLayerPage, textLayerFingerprint, type CropResponse } from './textlayer-run';
 import { applyTheme, readTheme, saveTheme } from './theme';
 import { useScrollSync } from './useScrollSync';
 import {
@@ -16,11 +18,18 @@ import {
   flattenAll,
   flattenVisible,
   isPdf,
+  jumpTarget,
   labelIndex,
+  matchPages,
   moveActive,
+  pageFeature,
+  pageHanChars,
   pageKey,
   pageLabel,
+  pickEviction,
   planScope,
+  revisePage,
+  revertPage,
   selectGroup,
   selectRange,
   toggleSelection,
@@ -29,6 +38,8 @@ import {
   type PageResult,
   type Scope,
 } from './session';
+import { autoPreset, PRESET_ORDER } from '../../../packages/core/src/preset.ts';
+import { cropDataUrl, imageSize } from './crop';
 import './runtime-panel.css';
 
 type ServerState = { state: string; preset?: string; message?: string; imageMaxTokens?: number };
@@ -45,6 +56,7 @@ const TASK_LABELS: Record<string, string> = {
 };
 
 const PRESET_HINTS: Record<string, string> = {
+  auto: '自动 · 每页按自身特征挑档（G13）',
   fast: '1024 token · 印刷体轻页',
   standard: '2560 token · 默认',
   accurate: '6144 token · 手写/小字',
@@ -52,6 +64,47 @@ const PRESET_HINTS: Record<string, string> = {
 };
 
 const api = (window as unknown as { moocr: Record<string, any> }).moocr;
+
+/** 字节 → 人能读的 MB 数（G29 的缓存占用显示） */
+function mb(bytes: number | undefined): string {
+  const m = (bytes ?? 0) / 1024 / 1024;
+  if (m <= 0) return '0 MB';
+  return m >= 10 ? `${Math.round(m)} MB` : `${m.toFixed(1)} MB`;
+}
+
+/**
+ * 会话快照的形状（G20）。
+ *
+ * 与主进程 `session-store.ts` 的 `SessionSnapshot` 同构，但这里不 import 它：
+ * 那个模块带 `node:fs`，被渲染层 import 会把 node 内置塞进前端包。
+ * 结构漂移由主进程侧的 `isSnapshot` 兜住（版本号对不上就当没有会话）。
+ */
+interface SessionSnapshotLike {
+  version: number;
+  savedAt: string;
+  selected: string[];
+  activeKey: string | null;
+  resultsDropped?: boolean;
+  groups: {
+    id: string;
+    path: string;
+    name: string;
+    kind: 'image' | 'pdf';
+    collapsed: boolean;
+    totalPages?: number;
+    truncated?: boolean;
+    pages: {
+      pageNo?: number;
+      name: string;
+      status: string;
+      error?: string;
+      forceOcr?: boolean;
+      result?: unknown;
+      resultTask?: string;
+      resultPreset?: string;
+    }[];
+  }[];
+}
 
 /** 键盘导航只认这些键；输入框聚焦时一律让路 */
 const NAV_KEYS: Record<string, 'prev' | 'next' | 'first' | 'last'> = {
@@ -96,8 +149,39 @@ export default function App(): JSX.Element {
   const [keepPages, setKeepPages] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
+  /** 结果区关键词（G21） */
+  const [search, setSearch] = useState('');
+  /** 「跳到第 N 页」输入（G21） */
+  const [jumpNo, setJumpNo] = useState('');
+  /** 加密 PDF 的密码询问（G19）：非空时界面弹输入条 */
+  const [passwordAsk, setPasswordAsk] = useState<{ name: string; wrong: boolean } | null>(null);
+  const [passwordText, setPasswordText] = useState('');
+  /** 二次短采样开关（G12）：默认关闭，开了每页成本多一次前向 */
+  const [secondSample, setSecondSample] = useState(false);
+  /** 缓存占用（G29）：界面要能看见「用了多少 / 上限多少」 */
+  const [cacheInfo, setCacheInfo] = useState<{
+    entries: number;
+    bytes: number;
+    hits: number;
+    misses: number;
+    limitBytes: number;
+    capturesBytes: number;
+    pastesBytes: number;
+  } | null>(null);
+  /** 框选识别模式（G14）：值为要识别的类型，null = 关 */
+  const [regionTask, setRegionTask] = useState<'table' | 'formula' | null>(null);
+  /** 会话里有结果因为体积超限被丢掉（G20）：提示用户需要重跑 */
+  const [sessionNote, setSessionNote] = useState<string | null>(null);
 
   const groupsRef = useRef<FileGroup[]>([]);
+  /** 已打开的 PDF 文档：位图按需渲染要靠它（G24） */
+  const pdfDocs = useRef<Map<string, OpenedPdf>>(new Map());
+  /** 当前驻留在内存里的位图 key（越靠前越旧） */
+  const resident = useRef<string[]>([]);
+  /** 本次打开 PDF 是否被用户取消 */
+  const cancelLoad = useRef(false);
+  /** 密码询问的 resolver：renderPdf 在等这个 Promise（G19） */
+  const passwordResolver = useRef<((v: string | null) => void) | null>(null);
   /**
    * 已在列表里的文件 id（同步维护）。
    * 不能只靠 groupsRef：它要等 React 提交才更新，连着两步打开同一个文件
@@ -159,12 +243,78 @@ export default function App(): JSX.Element {
   }, []);
 
   // ── 打开文件 ────────────────────────────────────────────────
+
+  /** 内存里最多留多少页位图（G24）：再多的页滚到跟前再渲 */
+  const MAX_RESIDENT = 40;
+  /** 打开时先渲好前几页的位图，首屏立刻能看 */
+  const BUDGET_BITMAP_PAGES = 6;
+
+  /** 问一次密码（G19）：Promise 由界面上的输入条 resolve */
+  const askPassword = useCallback(
+    (name: string, wrong: boolean) =>
+      new Promise<string | null>((resolve) => {
+        passwordResolver.current = resolve;
+        setPasswordText('');
+        setPasswordAsk({ name, wrong });
+      }),
+    []
+  );
+
+  const answerPassword = useCallback((value: string | null) => {
+    const resolve = passwordResolver.current;
+    passwordResolver.current = null;
+    setPasswordAsk(null);
+    setPasswordText('');
+    resolve?.(value);
+  }, []);
+
+  /** 一页 PDF 渲好了：入列，位图在预算内就留着，否则标记为按需渲染 */
+  const pushPage = useCallback((groupId: string, pg: PdfPageImage) => {
+    const item: PageItem = {
+      key: pageKey(groupId, pg.pageNo),
+      label: pageLabel(groupId, pg.pageNo),
+      name: `p${pg.pageNo}`,
+      path: groupId,
+      pageNo: pg.pageNo,
+      ...(pg.dataUrl ? { dataUrl: pg.dataUrl } : {}),
+      width: pg.width,
+      height: pg.height,
+      structure: pg.structure,
+      textLayer: pg.textLayer,
+      crops: pg.crops,
+      status: 'idle',
+      ...(pg.dataUrl ? {} : { needsBitmap: true }),
+    };
+    if (pg.dataUrl) {
+      resident.current = [...resident.current.filter((k) => k !== item.key), item.key];
+    }
+    setGroups((prev) =>
+      prev.map((x) => (x.id === groupId ? { ...x, pages: [...x.pages, item], loading: { done: x.pages.length + 1, total: x.loading?.total ?? null } } : x))
+    );
+    return item;
+  }, []);
+
   const addPaths = useCallback(
     async (paths: string[]) => {
       if (!paths.length) return;
-      const dup = paths.filter((p) => knownIds.current.has(p));
-      const fresh = paths.filter((p) => !knownIds.current.has(p));
-      if (dup.length > 0) setNotice({ text: `${dup.map(baseName).join('、')} 已在列表中` });
+
+      // 文件夹展开（G18）：拖一个装了 50 张扫描件的文件夹进来，原来只得到一条「不是图片文件」
+      const expanded = await api.expandPaths(paths);
+      const files: string[] = expanded?.files?.length ? expanded.files : paths;
+      if (expanded?.ignoredCount) {
+        const names = (expanded.ignored ?? []).slice(0, 4).join('、');
+        setNotice({
+          kind: 'info',
+          text: `已忽略 ${expanded.ignoredCount} 个不支持的文件${names ? `（${names}${expanded.ignoredCount > 4 ? ' 等' : ''}）` : ''}${
+            expanded.truncated ? '；单次最多展开 2000 个文件' : ''
+          }`,
+        });
+      }
+      if (!files.length) return;
+
+      const dup = files.filter((p) => knownIds.current.has(p));
+      const fresh = files.filter((p) => !knownIds.current.has(p));
+      if (dup.length > 0) setNotice({ kind: 'info', text: `${dup.slice(0, 3).map(baseName).join('、')} 已在列表中` });
       if (fresh.length === 0) return;
       for (const p of fresh) knownIds.current.add(p);
 
@@ -197,14 +347,18 @@ export default function App(): JSX.Element {
 
       for (const g of imageGroups) {
         const r = await api.readImage(g.path);
-        if (r.ok) patchPage(g.pages[0].key, { dataUrl: r.dataUrl });
-        else patchPage(g.pages[0].key, { status: 'error', error: r.error });
+        if (r.ok) {
+          const size = await imageSize(r.dataUrl);
+          patchPage(g.pages[0].key, { dataUrl: r.dataUrl, width: size.width, height: size.height });
+        } else {
+          patchPage(g.pages[0].key, { status: 'error', error: r.error });
+        }
       }
 
       for (const g of pdfGroups) {
         setLoading(`解析 PDF：${g.name}`);
-        let total: number | null = null;
-        /** 文档总页数/是否截断：renderPdf 拿到 document 后立刻回调（G2） */
+        cancelLoad.current = false;
+        /** 文档总页数/是否截断：openPdf 拿到 document 后立刻回调（G2） */
         const info: { value: PdfDocumentInfo | null } = { value: null };
         /** 只让第一个 PDF 的第一页抢焦点：后面的 PDF 不该把视野拽走 */
         let firstTaken = false;
@@ -215,67 +369,115 @@ export default function App(): JSX.Element {
             setNotice({ kind: 'error', text: `${g.name}：${r.error}` });
             continue;
           }
-          await renderPdf(r.data, {
+          // 位图按需渲染（G24）：打开阶段只给前几页留位图，其余只抽文本层与结构
+          const doc = await openPdf(r.data, {
             maxEdge: 1600,
+            keepBitmap: (n) => n <= BUDGET_BITMAP_PAGES,
+            shouldCancel: () => cancelLoad.current,
+            getPassword: (_attempt, wrong) => askPassword(g.name, wrong),
             onDocumentInfo: (i) => {
               info.value = i;
             },
-            onPage: (n, t) => {
-              total = t;
-              setLoading(`渲染 ${g.name} 第 ${n}/${t} 页`);
-              setGroups((prev) => prev.map((x) => (x.id === g.id ? { ...x, loading: { done: x.pages.length, total: t } } : x)));
-            },
-            // 逐页入列：不等整本渲完才出现（S2.8）
-            onRenderedPage: (pg) => {
-              const item: PageItem = {
-                key: pageKey(g.id, pg.pageNo),
-                label: pageLabel(g.id, pg.pageNo),
-                name: `p${pg.pageNo}`,
-                path: g.id,
-                pageNo: pg.pageNo,
-                dataUrl: pg.dataUrl,
-                structure: pg.structure,
-                textLayer: pg.textLayer,
-                crops: pg.crops,
-                status: 'idle',
-              };
-              setGroups((prev) =>
-                prev.map((x) =>
-                  x.id === g.id
-                    ? {
-                        ...x,
-                        pages: [...x.pages, item],
-                        loading: { done: x.pages.length + 1, total: total ?? x.loading?.total ?? null },
-                      }
-                    : x
-                )
-              );
-              if (pendingFirstPage.current && !firstTaken) {
-                firstTaken = true;
-                pendingFirstPage.current = false;
-                pendingFocus.current = item.key;
-              }
-            },
           });
-          const doc = info.value;
-          patchGroup(g.id, { loading: null, totalPages: doc?.totalPages, truncated: doc?.truncated ?? false });
-          // 截断必须说出来：用户以为导全了，拿去交稿才发现少了三分之一（G2）
-          if (doc?.truncated) {
+          pdfDocs.current.set(g.id, doc);
+          patchGroup(g.id, { loading: { done: 0, total: doc.renderedPages } });
+
+          for (let n = 1; n <= doc.renderedPages; n++) {
+            if (cancelLoad.current) break;
+            setLoading(`渲染 ${g.name} 第 ${n}/${doc.renderedPages} 页`);
+            const pg = await doc.renderPage(n);
+            if (!pg) break;
+            const item = pushPage(g.id, pg);
+            if (pendingFirstPage.current && !firstTaken) {
+              firstTaken = true;
+              pendingFirstPage.current = false;
+              pendingFocus.current = item.key;
+            }
+          }
+
+          const canceled = cancelLoad.current;
+          const done = info.value?.renderedPages ?? doc.renderedPages;
+          patchGroup(g.id, {
+            loading: null,
+            totalPages: info.value?.totalPages ?? doc.totalPages,
+            truncated: info.value?.truncated ?? doc.truncated,
+          });
+          if (canceled) {
+            setNotice({
+              kind: 'info',
+              text: `已取消渲染 ${g.name}：只载入了前 ${done} 页中的已渲部分，已渲染的页保留可用`,
+            });
+          } else if (info.value?.truncated) {
+            // 截断必须说出来：用户以为导全了，拿去交稿才发现少了三分之一（G2）
             setNotice({
               kind: 'warn',
-              text: `${g.name} 共 ${doc.totalPages} 页，单次最多载入 ${doc.renderedPages} 页，已只载入前 ${doc.renderedPages} 页；导出的结果同样不含后面的页。`,
+              text: `${g.name} 共 ${info.value.totalPages} 页，单次最多载入 ${info.value.renderedPages} 页，已只载入前 ${info.value.renderedPages} 页；导出的结果同样不含后面的页。`,
             });
           }
         } catch (e) {
-          patchGroup(g.id, { error: (e as Error).message, loading: null });
-          setNotice({ kind: 'error', text: `PDF 渲染失败：${(e as Error).message}` });
+          const msg = (e as Error).message ?? '';
+          patchGroup(g.id, { error: msg, loading: null });
+          // 加密文档取消输入密码不是「渲染失败」（G19）
+          if (/password|密码/i.test(msg)) {
+            setNotice({ kind: 'info', text: `${g.name}：未输入密码，已跳过这个文件` });
+          } else {
+            setNotice({ kind: 'error', text: `PDF 渲染失败：${msg}` });
+          }
         } finally {
           setLoading(null);
         }
       }
     },
-    [patchGroup, patchPage]
+    [askPassword, patchGroup, patchPage, pushPage]
   );
+
+  /**
+   * 位图按需渲染（G24）。
+   *
+   * 中栏滚到哪一页，就把那一页的位图从已打开的 PDF 里渲出来；超过驻留上限时
+   * 淘汰离当前页最远的那些。这样 200 页 PDF 常驻内存不随页数线性增长。
+   */
+  const ensureBitmap = useCallback(
+    async (key: string) => {
+      const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === key));
+      const page = group?.pages.find((p) => p.key === key);
+      if (!group || !page || !page.needsBitmap || !page.pageNo) return;
+      const doc = pdfDocs.current.get(group.id);
+      if (!doc) return;
+      // 先清标记再渲：避免滚动抖动时同一页反复进这条路径
+      patchPage(key, { needsBitmap: false });
+      const pg = await doc.renderPage(page.pageNo);
+      if (!pg?.dataUrl) {
+        patchPage(key, { needsBitmap: true });
+        return;
+      }
+      resident.current = [...resident.current.filter((k) => k !== key), key];
+
+      const evict = pickEviction(groupsRef.current, activeKey, new Set([key]), MAX_RESIDENT, resident.current);
+      resident.current = resident.current.filter((k) => !evict.includes(k));
+      for (const k of evict) patchPage(k, { dataUrl: undefined, needsBitmap: true });
+      patchPage(key, { dataUrl: pg.dataUrl, needsBitmap: false });
+    },
+    [activeKey, patchPage]
+  );
+
+  /**
+   * 当前页换了就把它的位图渲出来，并预取前后各一页。
+   *
+   * 只渲「当前 + 相邻」而不是「可见的所有页」：中栏一屏可能露三四页，
+   * 挨个渲会在快速滚动时排一长串队，反而比不渲更卡。
+   */
+  useEffect(() => {
+    if (!activeKey) return;
+    const order = flattenVisible(groupsRef.current);
+    const i = order.findIndex((p) => p.key === activeKey);
+    if (i < 0) return;
+    void ensureBitmap(activeKey);
+    for (const j of [i + 1, i - 1]) {
+      const p = order[j];
+      if (p?.needsBitmap) void ensureBitmap(p.key);
+    }
+  }, [activeKey, groups, ensureBitmap]);
 
   // 主进程缓存了命令行文件，挂载完主动取一次（不取就丢了）
   useEffect(() => {
@@ -286,6 +488,146 @@ export default function App(): JSX.Element {
 
   // 命令行参数 / 「用 moocr 打开」传来的路径
   useEffect(() => api.onOpenPaths((paths: string[]) => void addPaths(paths)), [addPaths]);
+
+  // ── 剪贴板粘贴（G17）────────────────────────────────────────
+  // 从别的窗口复制一张图，应用里 Ctrl+V 直接进列表，走与拖入同一条路径，
+  // 所以「结果与把同一张图拖进来等价」是结构上成立的，不是巧合。
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = Array.from(e.clipboardData?.items ?? []);
+      // 只有剪贴板里真的有位图才接管：纯文本粘贴要留给 KIE 文本框这类输入框
+      if (!items.some((i) => i.kind === 'file')) return;
+      e.preventDefault();
+      void (async () => {
+        const r = await api.pasteImage();
+        if (!r.ok) {
+          setNotice({ kind: 'warn', text: `粘贴失败：${r.error}` });
+          return;
+        }
+        await addPaths([r.path]);
+      })();
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [addPaths]);
+
+  // ── 会话（G20）──────────────────────────────────────────────
+  /** 恢复完成前不许写盘，否则空列表会把上一份会话覆盖掉 */
+  const sessionReady = useRef(false);
+
+  useEffect(() => {
+    void (async () => {
+      const snap = (await api.sessionLoad()) as SessionSnapshotLike | null;
+      if (snap && Array.isArray(snap.groups) && snap.groups.length > 0) {
+        const restored: FileGroup[] = snap.groups.map((g) => ({
+          id: g.id,
+          path: g.path,
+          name: g.name,
+          kind: g.kind,
+          collapsed: !!g.collapsed,
+          loading: null,
+          ...(g.totalPages ? { totalPages: g.totalPages } : {}),
+          ...(g.truncated ? { truncated: true } : {}),
+          pages: g.pages.map((p) => ({
+            key: pageKey(g.id, p.pageNo),
+            label: pageLabel(g.path, p.pageNo),
+            name: p.name,
+            path: g.path,
+            ...(p.pageNo ? { pageNo: p.pageNo } : {}),
+            status: (p.status as PageItem['status']) ?? 'idle',
+            ...(p.error ? { error: p.error } : {}),
+            ...(p.forceOcr ? { forceOcr: true } : {}),
+            ...(p.result ? { result: p.result as PageResult } : {}),
+            ...(p.resultTask ? { resultTask: p.resultTask } : {}),
+            ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
+            // 位图不落盘：PDF 页滚到跟前再向已打开的文档要（G24），
+            // 图片下面按路径重读。所以这里既不用重新打开文件，也不用等一轮渲染。
+            ...(g.kind === 'pdf' ? { needsBitmap: true } : {}),
+          })),
+        }));
+
+        knownIds.current = new Set(restored.map((g) => g.id));
+        setGroups(restored);
+        setSelected(new Set(snap.selected ?? []));
+        setActiveKey(snap.activeKey ?? restored[0]?.pages[0]?.key ?? null);
+        if (snap.resultsDropped) {
+          setSessionNote('上次的会话太大，识别结果没有保存下来；列表还在，点「识别」重跑即可（有缓存的话是毫秒级）。');
+        }
+
+        // 图片页的位图要重读；PDF 页只需把文档重新打开，位图等滚到跟前再渲
+        for (const g of restored) {
+          if (g.kind !== 'pdf') {
+            for (const p of g.pages) {
+              const r = await api.readImage(g.path);
+              if (r.ok) {
+                const size = await imageSize(r.dataUrl);
+                patchPage(p.key, { dataUrl: r.dataUrl, width: size.width, height: size.height });
+              }
+            }
+            continue;
+          }
+          try {
+            const r = await api.readPdf(g.path);
+            if (!r.ok) continue;
+            const doc = await openPdf(r.data, {
+              maxEdge: 1600,
+              keepBitmap: () => false,
+              shouldCancel: () => cancelLoad.current,
+              getPassword: (_attempt, wrong) => askPassword(g.name, wrong),
+            });
+            pdfDocs.current.set(g.id, doc);
+            patchGroup(g.id, { loading: null });
+          } catch {
+            // 文件被移走/改名：组还在，重新识别会给出具体原因，不必在这里打断恢复
+          }
+        }
+      }
+      sessionReady.current = true;
+    })();
+  }, [askPassword, patchGroup, patchPage]);
+
+  // 改动后 800ms 落盘：连续点选/翻页不会每一下都写一次盘
+  useEffect(() => {
+    if (!sessionReady.current) return;
+    const t = setTimeout(() => {
+      void api.sessionSave({
+        version: 1,
+        savedAt: new Date().toISOString(),
+        selected: [...selected],
+        activeKey,
+        groups: groups.map((g) => ({
+          id: g.id,
+          path: g.path,
+          name: g.name,
+          kind: g.kind,
+          collapsed: g.collapsed,
+          ...(g.totalPages ? { totalPages: g.totalPages } : {}),
+          ...(g.truncated ? { truncated: true } : {}),
+          pages: g.pages.map((p) => ({
+            ...(p.pageNo ? { pageNo: p.pageNo } : {}),
+            name: p.name,
+            status: p.status,
+            ...(p.error ? { error: p.error } : {}),
+            ...(p.forceOcr ? { forceOcr: true } : {}),
+            ...(p.result ? { result: p.result } : {}),
+            ...(p.resultTask ? { resultTask: p.resultTask } : {}),
+            ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
+          })),
+        })),
+      } as SessionSnapshotLike);
+    }, 800);
+    return () => clearTimeout(t);
+  }, [groups, selected, activeKey]);
+
+  /** 缓存占用（G29）：进界面看一次，清完再看一次 */
+  const refreshCacheInfo = useCallback(async () => {
+    const s = await api.cacheStats();
+    if (s) setCacheInfo(s);
+  }, []);
+
+  useEffect(() => {
+    void refreshCacheInfo();
+  }, [refreshCacheInfo]);
 
   const pickFiles = useCallback(async () => {
     const paths = await api.openFiles();
@@ -313,12 +655,21 @@ export default function App(): JSX.Element {
       setRtProgress(p);
       if (p.phase === 'done' || p.phase === 'error' || p.phase === 'paused') setRuntimeStarting(false);
     });
+    // 安装包下载进度（G30）：几百 MB 的包不给进度，用户只会以为卡死了
+    const offF = api.onUpdateProgress((p: { received: number; total: number }) => {
+      const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
+      setNotice({
+        kind: 'info',
+        text: `正在下载更新 ${mb(p.received)} MB${p.total ? ` / ${mb(p.total)} MB` : ''}…`,
+      });
+    });
     return () => {
       offA();
       offB();
       offC();
       offD();
       offE();
+      offF();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -495,21 +846,39 @@ export default function App(): JSX.Element {
           for (const t of targets) {
             if (cancelRef.current) break;
             if (!t.textLayer || t.forceOcr || !t.crops) continue;
+            // 自动选档下裁片也要用本页的档，否则「auto」在文本层这一路上等于 standard
+            const cropPreset = preset === 'auto' ? autoPreset(pageFeature(t)) : preset;
+            // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉
+            const fingerprint = textLayerFingerprint({ pageText: t.textLayer, crops: t.crops, preset: cropPreset });
+            const hit = (await api.cacheGet(fingerprint)) as PageResult | null;
+            if (hit?.markdown) {
+              settled.add(t.key);
+              patchPage(t.key, {
+                result: { ...hit, cached: true },
+                status: 'done',
+                resultTask: task,
+                resultPreset: preset === 'auto' ? 'textlayer' : preset,
+                error: undefined,
+              });
+              markBatchDone([t.key]);
+              continue;
+            }
             const outcome = await runTextLayerPage({
               label: t.label,
               pageText: t.textLayer,
               crops: t.crops,
-              preset,
+              preset: cropPreset,
               parallel,
               identify: (req) => api.identify(req) as Promise<CropResponse>,
             });
             if ('result' in outcome) {
               settled.add(t.key);
+              void api.cachePut(fingerprint, outcome.result);
               patchPage(t.key, {
                 result: outcome.result as PageResult,
                 status: 'done',
                 resultTask: task,
-                resultPreset: preset,
+                resultPreset: preset === 'auto' ? 'textlayer' : preset,
                 error: undefined,
               });
               markBatchDone([t.key]);
@@ -530,11 +899,22 @@ export default function App(): JSX.Element {
 
         const ocrKeys = new Set(ocrTargets.map((t) => t.key));
         const res = await api.identify({
-          targets: ocrTargets.map((t) => ({ label: t.label, path: t.pageNo ? undefined : t.path, imageUri: t.dataUrl })),
+          // 自动选档（G13）：每页按自身特征算一个档，主进程按档分桶，一批最多重启一次
+          targets: ocrTargets.map((t) => {
+            const f = pageFeature(t);
+            return {
+              label: t.label,
+              path: t.pageNo ? undefined : t.path,
+              imageUri: t.dataUrl,
+              ...(preset === 'auto' ? { preset: autoPreset(f) } : {}),
+              ...(f.textChars > 0 ? { pageTextChars: f.textChars, pageHan: pageHanChars(t) } : {}),
+            };
+          }),
           task,
           preset,
           parallel,
           kieSchema,
+          secondSample,
         });
 
         if (!res.ok) {
@@ -559,6 +939,10 @@ export default function App(): JSX.Element {
 
         const byLabel = new Map<string, PageResult>();
         for (const r of res.results as PageResult[]) byLabel.set(r.file, r);
+        // 逐页失败原因（G11）：只显示「未识别」等于让用户自己猜是超时、拒绝还是缺权重
+        const failureByLabel = new Map<string, string>(
+          ((res.failures ?? []) as { label: string; error: string }[]).map((f) => [f.label, f.error])
+        );
 
         const patched = new Map<string, PageResult>();
         for (const t of ocrTargets) {
@@ -579,9 +963,20 @@ export default function App(): JSX.Element {
               if (!ocrKeys.has(p.key)) return p;
               const r = patched.get(p.key);
               if (r) {
-                return { ...p, result: r, status: 'done' as const, resultTask: task, resultPreset: preset, error: undefined };
+                return {
+                  ...p,
+                  result: r,
+                  status: 'done' as const,
+                  resultTask: task,
+                  // 升档重试过的页实际用的是更高档：记实际档位，否则界面会一直标「需重跑」
+                  resultPreset: r.preset ?? preset,
+                  error: undefined,
+                };
               }
-              return failed.has(p.key) ? { ...p, status: 'error' as const, error: '这一页没有返回结果，可以重试' } : p;
+              const reason = failureByLabel.get(p.label);
+              return failed.has(p.key)
+                ? { ...p, status: 'error' as const, error: reason ?? '这一页没有返回结果，可以重试' }
+                : p;
             }),
           }))
         );
@@ -607,7 +1002,8 @@ export default function App(): JSX.Element {
         setBatch(null);
       }
     },
-    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone]
+    // secondSample 必须在这里：漏了的话勾上开关后点识别，用的还是上一次的闭包值
+    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone, secondSample]
   );
 
   const cancel = useCallback(() => {
@@ -721,6 +1117,9 @@ export default function App(): JSX.Element {
     setActiveKey(null);
     setBatch(null);
     setNotice(null);
+    setSessionNote(null);
+    // 会话文件一起清掉：否则下次启动「清空」过的列表会自己回来（G20）
+    void api.sessionClear();
   }, []);
 
   const toggleCollapse = useCallback((id: string) => {
@@ -741,6 +1140,107 @@ export default function App(): JSX.Element {
     [busy, patchPage, run]
   );
 
+  // ── 框选识别（G14）─────────────────────────────────────────
+  /**
+   * 只把框里那块送给模型。
+   *
+   * 扫描件整页进模型要几千 token，页面其它内容还会干扰表格输出；框一块之后
+   * token 降一个量级（验收口径就是这条）。结果挂在 `regionResult` 上而不是
+   * 覆盖整页结果 —— 它回答的是「这块是什么」，与「这页是什么」两件事。
+   */
+  const runRegion = useCallback(
+    async (page: PageItem, rect: { x: number; y: number; width: number; height: number }) => {
+      const kind = regionTask ?? 'table';
+      if (!page.dataUrl) {
+        setNotice({ kind: 'info', text: '这一页的位图还没渲出来，等它出来再框选' });
+        return;
+      }
+      const crop = await cropDataUrl(page.dataUrl, rect);
+      if (!crop) {
+        setNotice({ kind: 'info', text: '框太小了（不到 16 像素），重新拉一个' });
+        return;
+      }
+      const label = `${page.label} · 框选`;
+      const res = await api.identify({
+        targets: [
+          { label, imageUri: crop, ...(preset === 'auto' ? { preset: autoPreset(pageFeature(page)) } : {}) },
+        ],
+        task: kind,
+        preset,
+        parallel: 1,
+      });
+      if (!res.ok) {
+        setNotice({ kind: 'error', text: `框选识别失败：${res.error}` });
+        return;
+      }
+      const r = (res.results as PageResult[])[0];
+      if (!r) {
+        setNotice({ kind: 'warn', text: '框选识别没有返回结果，可以重拉一次' });
+        return;
+      }
+      patchPage(page.key, {
+        regionResult: { rect, task: kind, markdown: r.markdown, promptTokens: r.timings.promptTokens },
+      });
+      setNotice({
+        kind: 'info',
+        text: `框选识别完成：输入 ${r.timings.promptTokens ?? '?'} tok（整页进模型通常是几千）`,
+      });
+    },
+    [regionTask, preset, patchPage]
+  );
+
+  // ── 手工修订（G22）─────────────────────────────────────────
+  /** 改的是这一页的 markdown；模型原文留在 result.base，供「还原」回滚 */
+  const revise = useCallback((page: PageItem, markdown: string) => {
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.pages.some((p) => p.key === page.key)
+          ? { ...g, pages: g.pages.map((p) => (p.key === page.key ? revisePage(p, markdown) : p)) }
+          : g
+      )
+    );
+  }, []);
+
+  const revertEdit = useCallback((page: PageItem) => {
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.pages.some((p) => p.key === page.key)
+          ? { ...g, pages: g.pages.map((p) => (p.key === page.key ? revertPage(p) : p)) }
+          : g
+      )
+    );
+  }, []);
+
+  // ── 搜索与跳页（G21）───────────────────────────────────────
+  const hits = useMemo(() => matchPages(groups, search), [groups, search]);
+
+  /** 回车：跳到下一处命中（从当前页往后找，绕回开头） */
+  const jumpToMatch = useCallback(() => {
+    const list = flattenVisible(groupsRef.current).filter((p) => hits.has(p.key));
+    if (list.length === 0) {
+      setNotice({ kind: 'info', text: search.trim() ? `没有结果包含「${search.trim()}」` : '先输入要搜的词' });
+      return;
+    }
+    const i = list.findIndex((p) => p.key === activeKey);
+    const next = list[(i + 1) % list.length];
+    activateAndFocus(next.key);
+    setNotice({
+      kind: 'info',
+      text: `命中 ${list.length} 页，跳到${next.pageNo ? `第 ${next.pageNo} 页` : ` ${next.name}`}`,
+    });
+  }, [hits, search, activeKey, activateAndFocus]);
+
+  const jumpToPage = useCallback(() => {
+    const n = Number.parseInt(jumpNo, 10);
+    const key = jumpTarget(groupsRef.current, activeKey, n);
+    if (!key) {
+      setNotice({ kind: 'warn', text: `没有第 ${jumpNo || '?'} 页` });
+      return;
+    }
+    activateAndFocus(key);
+    setJumpNo('');
+  }, [jumpNo, activeKey, activateAndFocus]);
+
   // ── 导出 ────────────────────────────────────────────────────
   const activeGroupId = useMemo(
     () => groups.find((g) => g.pages.some((p) => p.key === activeKey))?.id ?? null,
@@ -757,7 +1257,7 @@ export default function App(): JSX.Element {
   );
 
   const doExport = useCallback(
-    async (format: 'md' | 'html' | 'docx') => {
+    async (format: 'md' | 'html' | 'docx' | 'xlsx' | 'csv') => {
       setExportOpen(false);
       // 选中的范围可能被删空：回退到全部，而不是导出一个空文件
       const scope: Scope =
@@ -774,8 +1274,14 @@ export default function App(): JSX.Element {
       const defaultName = exportName(groups, pages, activeGroupId ?? undefined);
       const r = await api.export({ format, pages, defaultName, pageMode: keepPages ? 'keep' : 'merge' });
       if (r.ok) {
-        // 导出的页数少于文件总页数时，成功提示必须带上范围（G2）
-        setNotice({ kind: 'info', text: `已导出 ${r.path}${exportRangeNote(groups, pages)}`, path: r.path });
+        // 导出的页数少于文件总页数时，成功提示必须带上范围（G2）；
+        // CSV 一张表一个文件，多文件时要把个数说出来（G23）
+        const many = r.paths && r.paths.length > 1 ? `（共 ${r.paths.length} 个文件）` : '';
+        setNotice({
+          kind: 'info',
+          text: `已导出 ${r.path}${many}${exportRangeNote(groups, pages)}`,
+          path: r.path,
+        });
       } else if (!r.canceled) {
         setNotice({ kind: 'error', text: `导出失败：${r.error ?? '未知错误'}` });
       }
@@ -845,8 +1351,18 @@ export default function App(): JSX.Element {
         case 'export-docx':
           void doExport('docx');
           break;
+        case 'export-xlsx':
+          void doExport('xlsx');
+          break;
+        case 'export-csv':
+          void doExport('csv');
+          break;
         case 'clear-list':
           if (groups.length > 0) setConfirmClear(true);
+          break;
+        case 'clear-cache':
+          // 清完要重读占用，否则界面上的数字停在清空前（G29）
+          void api.menuAction(action).then(() => refreshCacheInfo());
           break;
         case 'theme-system':
         case 'theme-light':
@@ -860,7 +1376,7 @@ export default function App(): JSX.Element {
           void api.menuAction(action);
       }
     },
-    [pickFiles, doExport, groups.length]
+    [pickFiles, doExport, groups.length, refreshCacheInfo]
   );
 
   // ── 派生值 ──────────────────────────────────────────────────
@@ -914,7 +1430,11 @@ export default function App(): JSX.Element {
 
           <label>
             预设
-            <select value={preset} onChange={(e) => setPreset(e.target.value)}>
+            <select
+              value={preset}
+              onChange={(e) => setPreset(e.target.value)}
+              title={`固定档位按 ${PRESET_ORDER.join(' / ')} 排队；选 auto 则每页自己判档（同档的页放一批跑，最多重启一次服务）`}
+            >
               {(caps?.presets ?? []).map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.id} — {PRESET_HINTS[p.id] ?? `${p.imageMaxTokens} token`}
@@ -934,6 +1454,11 @@ export default function App(): JSX.Element {
               <option value={2}>2 — 大页/长表格</option>
               <option value={4}>4 — 大批量大页，约 8G 显存</option>
             </select>
+          </label>
+
+          <label className="check" title="每页再跑一次短采样并比对两次结果（G12）：能发现「看着正常但内容少了」，代价是每页多一次前向">
+            <input type="checkbox" checked={secondSample} onChange={(e) => setSecondSample(e.target.checked)} />
+            二次采样
           </label>
 
           {task === 'kie' && (
@@ -959,6 +1484,26 @@ export default function App(): JSX.Element {
             截屏
           </button>
 
+          {/* 框选识别（G14）：不引入版面检测模型，让用户自己指一块 */}
+          <div className="dropdown">
+            <button
+              className={regionTask ? 'ghost on' : 'ghost'}
+              title="在中栏图片上拉一个框，只把框里那块送去识别 —— token 比整页少一个量级"
+              onClick={() => setRegionTask((v) => (v ? null : 'table'))}
+              disabled={!!loading}
+            >
+              {regionTask ? `框选：${regionTask === 'table' ? '表格' : '公式'}` : '框选识别'}
+            </button>
+            {regionTask && (
+              <div className="menu">
+                <button onClick={() => setRegionTask('table')}>按表格识别</button>
+                <button onClick={() => setRegionTask('formula')}>按公式识别</button>
+                <div className="menu-sep" />
+                <button onClick={() => setRegionTask(null)}>退出框选</button>
+              </div>
+            )}
+          </div>
+
           <div className="dropdown">
             <button onClick={() => setExportOpen((v) => !v)} disabled={doneCount === 0}>
               导出 ▾
@@ -968,6 +1513,10 @@ export default function App(): JSX.Element {
                 <button onClick={() => void doExport('md')}>Markdown (.md)</button>
                 <button onClick={() => void doExport('html')}>HTML (.html)</button>
                 <button onClick={() => void doExport('docx')}>Word (.docx)</button>
+                <div className="menu-sep" />
+                {/* 表格单独出口（G23）：抽出 20 张表想进 Excel，不必手工转 */}
+                <button onClick={() => void doExport('xlsx')}>表格 → Excel (.xlsx)</button>
+                <button onClick={() => void doExport('csv')}>表格 → CSV（一张表一个文件）</button>
                 <div className="menu-sep" />
                 <div className="menu-scope">
                   <label>
@@ -1017,6 +1566,50 @@ export default function App(): JSX.Element {
               {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
             </span>
           )}
+          {/* 搜索与跳页（G21）：几百页里找「附件 A」不必狂按方向键 */}
+          <span className="find">
+            <input
+              type="search"
+              value={search}
+              placeholder="搜结果…（回车跳下一处）"
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                jumpToMatch();
+              }}
+            />
+            {search.trim() !== '' && (
+              <span className="find-count" title="命中的页数">
+                {hits.size}
+              </span>
+            )}
+            <input
+              className="jump"
+              type="text"
+              inputMode="numeric"
+              value={jumpNo}
+              placeholder="跳到页"
+              title="输入页号后回车：先在本文件里找物理页号，找不到再按可见顺序数"
+              onChange={(e) => setJumpNo(e.target.value.replace(/[^\d]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                jumpToPage();
+              }}
+            />
+          </span>
+          {/* 缓存占用（G29）：不给数字的话「清缓存」永远是一件凭感觉的事 */}
+          {cacheInfo && (
+            <span
+              className="cache-use"
+              title={`识别结果缓存 ${cacheInfo.entries} 条，命中 ${cacheInfo.hits} 次 / 未命中 ${cacheInfo.misses} 次；截图 ${mb(
+                cacheInfo.capturesBytes
+              )}，粘贴 ${mb(cacheInfo.pastesBytes)}`}
+            >
+              缓存 {mb(cacheInfo.bytes)} / {mb(cacheInfo.limitBytes)}
+            </span>
+          )}
           <div className={`server ${server.state}`}>
             {server.state === 'idle' && '服务未启动'}
             {server.state === 'starting' && (server.message ?? '加载模型…')}
@@ -1047,6 +1640,38 @@ export default function App(): JSX.Element {
         </div>
       )}
       {loading && <div className="banner info">{loading}</div>}
+      {/* 密码询问（G19）：只有弹一次输入，才知道「渲染失败」其实是缺密码 */}
+      {passwordAsk && (
+        <div className="banner info password-bar">
+          {passwordAsk.name} 需要密码
+          {passwordAsk.wrong ? '（上一次输错了，再试一次）' : ''}：
+          <input
+            type="password"
+            autoFocus
+            value={passwordText}
+            placeholder="输入后回车"
+            onChange={(e) => setPasswordText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') answerPassword(passwordText);
+              if (e.key === 'Escape') answerPassword(null);
+            }}
+          />
+          <button className="inline-action" onClick={() => answerPassword(passwordText)}>
+            打开
+          </button>
+          <button className="inline-action" onClick={() => answerPassword(null)}>
+            跳过这个文件
+          </button>
+        </div>
+      )}
+      {sessionNote && (
+        <div className="banner warn">
+          {sessionNote}
+          <button className="inline-action" onClick={() => setSessionNote(null)}>
+            知道了
+          </button>
+        </div>
+      )}
       {notice && (
         <div className={`banner ${notice.kind ?? 'warn'}`}>
           {notice.text}
@@ -1082,6 +1707,7 @@ export default function App(): JSX.Element {
           preset={preset}
           busy={busy}
           batch={batch}
+          hits={hits}
           registerScroll={regFiles}
           onActivate={activateAndFocus}
           onToggleSelect={toggleSelect}
@@ -1100,9 +1726,12 @@ export default function App(): JSX.Element {
           task={task}
           preset={preset}
           busy={busy}
+          hits={hits}
           registerScroll={regPreview}
           onActivate={(k) => activateIn(k, 'preview')}
           onRerun={(p) => runOrWarn([p])}
+          regionTask={regionTask}
+          onRegion={(p, rect) => void runRegion(p, rect)}
         />
         <ResultStack
           groups={groups}
@@ -1110,9 +1739,12 @@ export default function App(): JSX.Element {
           task={task}
           preset={preset}
           busy={busy}
+          hits={hits}
           registerScroll={regResult}
           onActivate={(k) => activateIn(k, 'result')}
           onRerun={(p) => runOrWarn([p])}
+          onRevise={revise}
+          onRevert={revertEdit}
         />
       </main>
 

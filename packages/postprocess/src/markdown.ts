@@ -100,6 +100,8 @@ export function normalizeMarkdown(raw: string, opts: NormalizeOptions = {}): Nor
 }
 
 /** 简单统计，用于 CLI/UI 展示与回归对比 */
+export type MarkdownSummary = ReturnType<typeof summarizeMarkdown>;
+
 export function summarizeMarkdown(md: string) {
   const chars = [...md].length;
   const lines = md.split('\n');

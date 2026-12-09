@@ -1226,3 +1226,143 @@ pre.json {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ── 搜索命中（G21）───────────────────────────────────────────── */
+/* 命中页在文件列表里左侧加一道竖线：只改文字颜色的话，滚到跟前才看得见 */
+.file.hit {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.result-block.hit > .page-head {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.result-block.hit.active > .page-head {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* ── 框选识别（G14）──────────────────────────────────────────── */
+/* 拉框必须相对图片容器定位：框是屏幕坐标画的，原图坐标要按缩放比换算 */
+.page-canvas {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+.preview-block.region-mode .page-canvas {
+  cursor: crosshair;
+}
+/* 拉框时别让浏览器把拖拽当图片拖动 / 选中文本 */
+.preview-block.region-mode .page-canvas img {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.region-box {
+  position: absolute;
+  border: 1.5px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none;
+}
+.region-note {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  pointer-events: none;
+}
+.region-hint {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  padding: 6px 12px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--warn-line);
+}
+
+/* ── 结果编辑（G22）──────────────────────────────────────────── */
+.editor {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--sunken);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font: 12.5px/1.65 var(--mono);
+  outline: none;
+}
+.editor:focus {
+  border-color: var(--accent);
+}
+
+/* ── 密码询问（G19）──────────────────────────────────────────── */
+.password-bar input {
+  margin-left: 8px;
+  padding: 3px 8px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font: inherit;
+  outline: none;
+}
+.password-bar input:focus {
+  border-color: var(--accent);
+}
+
+/* ── 搜索与跳页（G21）────────────────────────────────────────── */
+.find {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.find input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.find input[type='search'] {
+  width: 168px;
+}
+.find input.jump {
+  width: 74px;
+}
+.find input:focus {
+  border-color: var(--accent);
+}
+.find-count {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-fg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 缓存占用（G29）：给数字才谈得上「该不该清」 */
+.cache-use {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* 处于开启态的开关按钮（框选识别）：不给反馈就看不出它是不是开着 */
+.controls button.on {
+  border-color: var(--accent);
+  color: var(--accent);
+}

@@ -131,6 +131,99 @@ export function detectTables(page: PageText, minClosure = 0.6): TableCandidate[]
 }
 
 /**
+ * 仅横线的表格（三线表 / 两横线表）。
+ *
+ * 学术论文、国标、规范里最常见的表只有顶线、表头下线、底线，**一条竖线都没有**，
+ * 而框线路径要求 ≥3 横 × ≥3 竖，这类表直接 `return []`，被当成普通文本输出成散行
+ * （capability-gaps G5）。这里补一条「只有横线」的路径：
+ *
+ *   1. 按 x 跨度把横线分组（同一张表的几条线左右对齐）；
+ *   2. 组内相邻线的垂直间距要合理（比整页高度小得多）—— 页面上下边框也是两条
+ *      通栏横线，但间距接近页高，用它挡掉；
+ *   3. 框内必须有≥2 行文字（2 条线之间只有一行的是标题下划线，不是表）；
+ *   4. 列数按框内文字行的 x 投影切分。
+ *
+ * 网格尺寸只用于日志与探针：真正出表结构的是模型对裁片的识别结果。
+ */
+export function detectRulerTables(page: PageText): TableCandidate[] {
+  const { horizontal, vertical } = splitRules(page.rules);
+  // 有完整框线的表交给 detectTables：两条路都跑会在同一块上各出一份区域
+  if (vertical.length >= 3) return [];
+  if (horizontal.length < 2) return [];
+
+  const pageW = page.pageWidth || 1;
+  const pageH = page.pageHeight || 1;
+  const minRuleWidth = Math.max(40, pageW * 0.15);
+  const xTol = Math.max(6, pageW * 0.03);
+  const maxGap = pageH * 0.5;
+
+  const rules = horizontal
+    .filter((h) => h.to - h.from >= minRuleWidth)
+    .sort((a, b) => b.pos - a.pos); // 从上到下（PDF 的 y 向上）
+  if (rules.length < 2) return [];
+
+  const groups: Cluster[][] = [];
+  for (const rule of rules) {
+    const last = groups[groups.length - 1];
+    const prev = last?.[last.length - 1];
+    const fits =
+      prev &&
+      Math.abs(rule.from - prev.from) <= xTol &&
+      Math.abs(rule.to - prev.to) <= xTol &&
+      prev.pos - rule.pos > 1.5 &&
+      prev.pos - rule.pos <= maxGap;
+    if (fits) last.push(rule);
+    else groups.push([rule]);
+  }
+
+  const out: TableCandidate[] = [];
+  for (const g of groups) {
+    if (g.length < 2) continue;
+    const x = Math.min(...g.map((r) => r.from));
+    const right = Math.max(...g.map((r) => r.to));
+    const bottom = Math.min(...g.map((r) => r.pos));
+    const top = Math.max(...g.map((r) => r.pos));
+    const rect: Rect = { x, y: bottom, width: right - x, height: top - bottom };
+    if (rect.height < 6 || rect.width < minRuleWidth) continue;
+
+    const inside = page.lines.filter((l) => {
+      const cy = l.y + l.size / 2;
+      return l.y >= rect.y - 2 && cy <= rect.y + rect.height + 2 && l.x >= x - 4 && l.x + l.width <= right + 4;
+    });
+    // 2 条线夹一行字：标题下划线，不是表。2 行以上才当表。
+    if (inside.length < 2) continue;
+    const rowCount = cluster(
+      inside.map((l) => ({ pos: l.y, from: l.x, to: l.x + l.width })),
+      Math.max(2, (inside[0]?.size ?? 10) * 0.5)
+    ).length;
+    if (rowCount < 2) continue;
+
+    out.push({ rect, rows: rowCount, cols: countColumns(inside), closure: 1 });
+  }
+  return out.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height);
+}
+
+/**
+ * 框内文字的列数：按 x 投影切分。
+ *
+ * 相邻两段文字的水平间隙大于一个「宽字符」的宽度才切列 —— 用固定阈值会把
+ * 「2024 年」切成两列。表格里跨列的长单元格会把两列粘成一列，这是宁可少算的取舍：
+ * 列数只用于日志，模型看的是裁片。
+ */
+function countColumns(lines: TextLine[]): number {
+  if (lines.length === 0) return 0;
+  const spans = lines.map((l) => ({ from: l.x, to: l.x + l.width })).sort((a, b) => a.from - b.from);
+  const gap = Math.max(6, (lines[0].size || 10) * 1.2);
+  let cols = 1;
+  let end = spans[0].to;
+  for (const s of spans.slice(1)) {
+    if (s.from - end > gap) cols++;
+    end = Math.max(end, s.to);
+  }
+  return cols;
+}
+
+/**
  * 公式行判定：数学符号够多，或字体名像数学字体。
  *
  * 汉字门必须在最前面，而不是挂在某一个分支上：含汉字的行是**正文语境**
@@ -225,6 +318,11 @@ export function detectRegions(page: PageText, alreadyOrdered?: TextLine[]): Regi
   const regions: Region[] = [];
 
   for (const t of detectTables(page)) {
+    const rect = rectOfRegion(t.rect, REGION_PAD, page);
+    regions.push({ kind: 'table', rect, rows: t.rows, cols: t.cols, lineIndexes: linesInRect(lines, rect) });
+  }
+  // 三线表（只有横线）：框线路径看不见它们，得单独跑一遍
+  for (const t of detectRulerTables(page)) {
     const rect = rectOfRegion(t.rect, REGION_PAD, page);
     regions.push({ kind: 'table', rect, rows: t.rows, cols: t.cols, lineIndexes: linesInRect(lines, rect) });
   }
