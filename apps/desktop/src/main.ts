@@ -33,6 +33,9 @@ const PORT = 8090;
 // dev 运行时 Electron 默认把 userData 放在 .../Electron 下，和装机版分开；
 // 统一成 moocr，缓存与 pid 记录才不会因启动方式不同而各自为政。
 app.setName('moocr');
+// Windows 任务栏靠 AppUserModelId 认应用：dev 与装机版用同一个 id，
+// 任务栏图标/固定项才不会分裂成两个（与 package.json 的 build.appId 一致）
+if (process.platform === 'win32') app.setAppUserModelId('app.moocr.desktop');
 
 let win: BrowserWindow | null = null;
 let server: RunningServer | null = null;
@@ -43,6 +46,8 @@ let pendingArgv: string[] = [];
 let capturing = false;
 let cache: ResultCache | null = null;
 let runtimeService: RuntimeService | null = null;
+/** 当前这批识别是否已被用户取消（只影响「还要不要派下一页」） */
+let identifyCanceled = false;
 
 function appendRuntimeLog(line: string): void {
   try {
@@ -221,8 +226,22 @@ function argvFiles(): string[] {
   return out;
 }
 
+/**
+ * 窗口图标。
+ *
+ * 打包版由 electron-builder 把 assets/icon.ico 写进 exe，窗口跟着 exe 走；
+ * 开发模式是裸 electron.exe，不显式给图标就会一直顶着 Electron 的默认图标。
+ */
+function windowIcon(): string | undefined {
+  return ['icon.ico', 'icon.png']
+    .map((name) => path.join(appRoot(), 'assets', name))
+    .find((p) => fs.existsSync(p));
+}
+
 function createWindow(): void {
+  const icon = windowIcon();
   win = new BrowserWindow({
+    ...(icon ? { icon } : {}),
     width: 1440,
     height: 940,
     minWidth: 1080,
@@ -373,9 +392,11 @@ ipcMain.handle(
       kieSchema?: Record<string, unknown> | string;
     }
   ): Promise<
-    | { ok: true; results: PageResult[] }
-    | { ok: false; error: string; code?: 'RUNTIME_MISSING'; missing?: string[] }
+    | { ok: true; results: PageResult[]; canceled?: boolean }
+    | { ok: false; error: string; canceled?: boolean; code?: 'RUNTIME_MISSING'; missing?: string[] }
   > => {
+    identifyCanceled = false;
+    let canceledSlots = false;
     try {
       const targets = (req.targets ?? []).filter((t) => {
         if (t.imageUri) return true;
@@ -441,23 +462,32 @@ ipcMain.handle(
               ok: !('error' in r),
             });
           },
-          runPageResilient
+          runPageResilient,
+          () => identifyCanceled
         );
 
-        raw.forEach((r, k) => {
-          const idx = pending[k].index;
+        // 取消后尾部是空槽：别再当成「失败」，那样会把用户取消报成一堆错误
+        pending.forEach((p, k) => {
+          const r = raw[k];
+          if (!r) {
+            canceledSlots = true;
+            return;
+          }
           if ('error' in r) {
             errors.push(`${r.file}: ${r.error}`);
             return;
           }
-          slots[idx] = r;
-          if (keys[idx]) cache.write(keys[idx], r);
+          slots[p.index] = r;
+          if (keys[p.index]) cache.write(keys[p.index], r);
         });
       }
 
       const results = slots.filter((r): r is PageResult => r !== null);
-      if (results.length === 0) return { ok: false, error: errors.join('; ') || '全部失败' };
-      return { ok: true, results };
+      if (results.length === 0) {
+        if (canceledSlots && errors.length === 0) return { ok: false, canceled: true, error: '已取消' };
+        return { ok: false, error: errors.join('; ') || '全部失败' };
+      }
+      return canceledSlots ? { ok: true, results, canceled: true } : { ok: true, results };
     } catch (e) {
       if (e instanceof RuntimeMissingError) {
         return { ok: false, code: e.code, missing: e.missing, error: e.message };
@@ -466,6 +496,11 @@ ipcMain.handle(
     }
   }
 );
+
+ipcMain.handle('identify-cancel', () => {
+  identifyCanceled = true;
+  return { ok: true };
+});
 
 ipcMain.handle(
   'export',

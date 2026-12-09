@@ -1,0 +1,245 @@
+/**
+ * 渲染进程列表模型的单测：不连网、不碰 DOM，只喂纯数据。
+ *   node apps/renderer/test/run.ts
+ */
+import {
+  exportName,
+  exportPages,
+  flattenAll,
+  flattenVisible,
+  groupSelection,
+  groupStats,
+  isPending,
+  isStale,
+  labelIndex,
+  moveActive,
+  pageKey,
+  pageLabel,
+  planScope,
+  selectGroup,
+  selectRange,
+  toggleSelection,
+  type FileGroup,
+  type PageItem,
+  type PageResult,
+} from '../src/session.ts';
+
+let pass = 0;
+let fail = 0;
+
+function check(name: string, cond: boolean, detail?: unknown): void {
+  if (cond) {
+    pass++;
+    console.log(`  ok   ${name}`);
+  } else {
+    fail++;
+    console.log(`  FAIL ${name}`, detail === undefined ? '' : detail);
+  }
+}
+
+function eq<T>(name: string, actual: T, expected: T): void {
+  check(name, Object.is(actual, expected), `实际 ${String(actual)} 期望 ${String(expected)}`);
+}
+
+function eqList(name: string, actual: string[], expected: string[]): void {
+  check(name, actual.join(',') === expected.join(','), `实际 [${actual.join(',')}] 期望 [${expected.join(',')}]`);
+}
+
+function pageResult(markdown = '正文'): PageResult {
+  return {
+    file: 'x',
+    task: 'document',
+    markdown,
+    summary: { chars: markdown.length, lines: 1, nonEmpty: 1, headings: 0, latexBlocks: 0, inlineLatex: 0, tables: 0 },
+    timings: { wallMs: 1, promptTokens: null, cachedTokens: null, predictedTokens: null, prefillTps: null, decodeTps: null },
+    attempts: [],
+    finishReason: 'stop',
+    degenerated: false,
+    warnings: [],
+  };
+}
+
+function page(groupId: string, pageNo: number | undefined, patch: Partial<PageItem> = {}): PageItem {
+  return {
+    key: pageKey(groupId, pageNo),
+    path: groupId,
+    label: pageLabel(groupId, pageNo),
+    name: pageNo === undefined ? groupId.split(/[\\/]/).pop()! : `p${pageNo}`,
+    pageNo,
+    status: 'idle',
+    ...patch,
+  };
+}
+
+function group(id: string, pages: PageItem[], patch: Partial<FileGroup> = {}): FileGroup {
+  return {
+    id,
+    path: id,
+    name: id.split(/[\\/]/).pop()!,
+    kind: pages.length > 1 || pages[0]?.pageNo ? 'pdf' : 'image',
+    collapsed: false,
+    loading: null,
+    pages,
+    ...patch,
+  };
+}
+
+const donePage = (groupId: string, pageNo: number, task = 'document', preset = 'standard') =>
+  page(groupId, pageNo, { status: 'done', result: pageResult(), resultTask: task, resultPreset: preset });
+
+// ── label 唯一性（原来同名 PDF 会串页） ─────────────────────────
+console.log('label');
+{
+  const a = pageLabel('C:\\a\\spec.pdf', 3);
+  const b = pageLabel('C:\\b\\spec.pdf', 3);
+  check('不同目录的同名 PDF 得到不同 label', a !== b, `${a} / ${b}`);
+  eq('页 label 带页号', a, 'C:\\a\\spec.pdf · p3');
+  eq('图片 label 就是路径', pageLabel('C:\\a\\x.png'), 'C:\\a\\x.png');
+  eq('图片与 PDF 首页不撞', pageLabel('C:\\a\\x.png') === pageLabel('C:\\a\\x.png', 1), false);
+}
+
+// ── 可见顺序与折叠 ─────────────────────────────────────────────
+console.log('flatten');
+{
+  const groups = [
+    group('C:\\a.pdf', [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2)]),
+    group('C:\\b.png', [page('C:\\b.png', undefined)], { kind: 'image' }),
+    group('C:\\c.pdf', [page('C:\\c.pdf', 1)], { collapsed: true }),
+  ];
+  eqList('可见顺序跳过折叠组', flattenVisible(groups).map((p) => p.key), ['C:\\a.pdf#1', 'C:\\a.pdf#2', 'C:\\b.png#0']);
+  eq('全部页包含折叠组', flattenAll(groups).length, 4);
+  eq('label 索引覆盖折叠组', labelIndex(groups).size, 4);
+  eq('label 索引能回指到 key', labelIndex(groups).get('C:\\c.pdf · p1'), 'C:\\c.pdf#1');
+}
+
+// ── 过期与待识别 ───────────────────────────────────────────────
+console.log('pending');
+{
+  const fresh = donePage('C:\\a.pdf', 1, 'document', 'standard');
+  check('同设置不算过期', !isStale(fresh, 'document', 'standard'));
+  check('换预设即过期', isStale(fresh, 'document', 'accurate'));
+  check('过期算待识别', isPending(fresh, 'document', 'accurate'));
+  check('未识别算待识别', isPending(page('C:\\a.pdf', 2), 'document', 'standard'));
+  check('失败算待识别', isPending(page('C:\\a.pdf', 3, { status: 'error' }), 'document', 'standard'));
+  check('识别中不算待识别', !isPending(page('C:\\a.pdf', 4, { status: 'running' }), 'document', 'standard'));
+}
+
+// ── 组统计 ─────────────────────────────────────────────────────
+console.log('stats');
+{
+  const g = group('C:\\a.pdf', [
+    donePage('C:\\a.pdf', 1),
+    donePage('C:\\a.pdf', 2, 'document', 'fast'),
+    page('C:\\a.pdf', 3, { status: 'error' }),
+    page('C:\\a.pdf', 4, { status: 'running' }),
+    page('C:\\a.pdf', 5),
+  ]);
+  const s = groupStats(g, 'document', 'standard');
+  eq('总数', s.total, 5);
+  eq('完成数', s.done, 2);
+  eq('过期数', s.stale, 1);
+  eq('失败数', s.failed, 1);
+  eq('进行中', s.running, 1);
+  eq('待识别（含过期）', s.pending, 3);
+}
+
+// ── 选中 ───────────────────────────────────────────────────────
+console.log('selection');
+{
+  const sel = new Set<string>();
+  const one = toggleSelection(sel, 'a');
+  check('勾选加入', one.has('a') && !sel.has('a'));
+  check('再点取消', !toggleSelection(one, 'a').has('a'));
+
+  const order = [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2), page('C:\\a.pdf', 3), page('C:\\b.png', undefined)];
+  const forward = selectRange(new Set(['C:\\b.png#0']), order, 'C:\\a.pdf#1', 'C:\\a.pdf#3');
+  eqList('向后范围选中', [...forward].sort(), ['C:\\a.pdf#1', 'C:\\a.pdf#2', 'C:\\a.pdf#3', 'C:\\b.png#0'].sort());
+  const backward = selectRange(new Set<string>(), order, 'C:\\a.pdf#3', 'C:\\a.pdf#2');
+  eqList('反向范围与正向等价', [...backward].sort(), ['C:\\a.pdf#2', 'C:\\a.pdf#3'].sort());
+  eq('未知 key 不改选中', selectRange(new Set<string>(), order, 'nope', 'C:\\a.pdf#1').size, 0);
+
+  const g = group('C:\\a.pdf', [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2)]);
+  eq('整组全选', selectGroup(new Set<string>(), g, true).size, 2);
+  eq('整组取消', selectGroup(new Set(['C:\\a.pdf#1']), g, false).size, 0);
+  const partial = groupSelection(new Set(['C:\\a.pdf#1']), g);
+  check('部分选中标记', !partial.all && partial.partial, JSON.stringify(partial));
+  const all = groupSelection(new Set(['C:\\a.pdf#1', 'C:\\a.pdf#2']), g);
+  check('全选标记', all.all && !all.partial, JSON.stringify(all));
+}
+
+// ── 识别范围 ───────────────────────────────────────────────────
+console.log('planScope');
+{
+  const groups = [
+    group('C:\\a.pdf', [donePage('C:\\a.pdf', 1), page('C:\\a.pdf', 2), page('C:\\a.pdf', 3, { status: 'running' })]),
+    group('C:\\b.png', [page('C:\\b.png', undefined)], { kind: 'image' }),
+  ];
+  const all = planScope(groups, new Set<string>(), 'all', 'document', 'standard');
+  eqList('全部分支排除进行中页', all.pages.map((p) => p.key), ['C:\\a.pdf#1', 'C:\\a.pdf#2', 'C:\\b.png#0']);
+  eqList('全部分支只跑待识别', all.pending.map((p) => p.key), ['C:\\a.pdf#2', 'C:\\b.png#0']);
+  eqList('targets 等于 pending', all.targets.map((p) => p.key), ['C:\\a.pdf#2', 'C:\\b.png#0']);
+
+  const sel = new Set(['C:\\a.pdf#1', 'C:\\b.png#0']);
+  const bySel = planScope(groups, sel, 'selection', 'document', 'standard');
+  eqList('选中分支范围', bySel.pages.map((p) => p.key), ['C:\\a.pdf#1', 'C:\\b.png#0']);
+  eqList('选中分支只跑待识别的那一个', bySel.targets.map((p) => p.key), ['C:\\b.png#0']);
+
+  const g2 = planScope(groups, new Set<string>(), 'group', 'document', 'standard', 'C:\\a.pdf');
+  eqList('指定组只取该组', g2.pages.map((p) => p.key), ['C:\\a.pdf#1', 'C:\\a.pdf#2']);
+  eq('未知组得到空计划', planScope(groups, new Set<string>(), 'group', 'document', 'standard', 'C:\\nope').pages.length, 0);
+
+  // 全部已完成 → 按钮退化为「重跑」，targets 就是整组
+  const done = [group('C:\\a.pdf', [donePage('C:\\a.pdf', 1), donePage('C:\\a.pdf', 2)])];
+  const force = planScope(done, new Set<string>(), 'group', 'document', 'standard', 'C:\\a.pdf');
+  eq('无 pending 时 pending 为空', force.pending.length, 0);
+  eq('无 pending 时退化为全部重跑', force.targets.length, 2);
+  // 换预设后整组过期 → 又回到「识别」
+  const stale = planScope(done, new Set<string>(), 'group', 'document', 'fast', 'C:\\a.pdf');
+  eq('换预设后全部过期', stale.pending.length, 2);
+}
+
+// ── 导航 ───────────────────────────────────────────────────────
+console.log('moveActive');
+{
+  const order = [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2), page('C:\\a.pdf', 3)];
+  eq('下一张', moveActive(order, 'C:\\a.pdf#1', 'next'), 'C:\\a.pdf#2');
+  eq('上一张', moveActive(order, 'C:\\a.pdf#2', 'prev'), 'C:\\a.pdf#1');
+  eq('首张再上一张不变', moveActive(order, 'C:\\a.pdf#1', 'prev'), 'C:\\a.pdf#1');
+  eq('末张再下一张不变', moveActive(order, 'C:\\a.pdf#3', 'next'), 'C:\\a.pdf#3');
+  eq('无选中时下一张落到首张', moveActive(order, null, 'next'), 'C:\\a.pdf#1');
+  eq('Home', moveActive(order, 'C:\\a.pdf#2', 'first'), 'C:\\a.pdf#1');
+  eq('End', moveActive(order, 'C:\\a.pdf#2', 'last'), 'C:\\a.pdf#3');
+  eq('空列表返回 null', moveActive([], null, 'next'), null);
+}
+
+// ── 导出范围 ───────────────────────────────────────────────────
+console.log('export');
+{
+  const groups = [
+    group('C:\\a.pdf', [donePage('C:\\a.pdf', 2), page('C:\\a.pdf', 1), donePage('C:\\a.pdf', 3)]),
+    group('C:\\b.pdf', [donePage('C:\\b.pdf', 1)]),
+  ];
+  // 组内页序与插入顺序无关：导出必须按 group.pages 的顺序，而不是「完成的先后」
+  const all = exportPages(groups, 'all', new Set<string>());
+  eqList('导出按组与页序', all.map((p) => `${p.label}`), ['a.pdf p2', 'a.pdf p3', 'b.pdf p1']);
+  eq('未完成的页不进导出', all.length, 3);
+  check('导出锚点带文件名', all[0].label === 'a.pdf p2', all[0].label);
+
+  const sel = new Set(['C:\\b.pdf#1', 'C:\\a.pdf#3']);
+  const bySel = exportPages(groups, 'selection', sel);
+  eqList('选中导出只含选中页', bySel.map((p) => p.label), ['a.pdf p3', 'b.pdf p1']);
+
+  const byGroup = exportPages(groups, 'group', new Set<string>(), 'C:\\a.pdf');
+  eq('按组导出', byGroup.length, 2);
+
+  eq('单文件范围用文件名', exportName(groups, byGroup, 'C:\\a.pdf'), 'a-2页');
+  const oneGroup = exportPages(groups, 'selection', new Set(['C:\\b.pdf#1']));
+  eq('单文件选中范围用文件名', exportName(groups, oneGroup), 'b-1页');
+  const twoGroups = exportPages(groups, 'selection', new Set(['C:\\a.pdf#3', 'C:\\b.pdf#1']));
+  eq('多文件选中按页数命名', exportName(groups, twoGroups), 'moocr-2pages');
+  eq('多文件全部按页数命名', exportName(groups, all), 'moocr-3pages');
+  eq('只导出选中里的已完成页', exportPages(groups, 'selection', new Set(['C:\\a.pdf#1', 'C:\\b.pdf#1'])).length, 1);
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail > 0) process.exitCode = 1;

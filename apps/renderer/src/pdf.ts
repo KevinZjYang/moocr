@@ -71,6 +71,12 @@ export interface RenderPdfOptions {
   quality?: number;
   /** 逐页回调，便于 UI 显示进度 */
   onPage?: (pageNo: number, total: number) => void;
+  /**
+   * 每渲完一页就回调一次，让列表逐页入列 —— 整本渲完才显示的话，
+   * 打开一本 200 页的文档要空等很久（见 docs/compose/spec/usability.md S2.8）。
+   * 注意这不改变内存模型：所有页的位图仍会全部生成并留在 items 里。
+   */
+  onRenderedPage?: (page: PdfPageImage) => void;
   /** 最多渲染多少页（防御超大文档），默认 200 */
   maxPages?: number;
   /** 是否抽文本层与裁剪区域，默认 true */
@@ -145,6 +151,7 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
     maxEdge = 1600,
     quality = 0.9,
     onPage,
+    onRenderedPage,
     maxPages = 200,
     textLayer = true,
     structure = true,
@@ -202,7 +209,7 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
     // 内嵌图片抽不出来不该让这一页失败：extractImages 内部已兜底成空数组
     const images = structure ? await extractImages(page, pageText, imageOpts) : [];
 
-    out.push({
+    const rendered: PdfPageImage = {
       pageNo: n,
       dataUrl: canvas.toDataURL('image/jpeg', quality),
       width: canvas.width,
@@ -210,7 +217,9 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
       structure: withImages(pageText, images),
       textLayer: pageText,
       crops,
-    });
+    };
+    out.push(rendered);
+    onRenderedPage?.(rendered);
     page.cleanup();
   }
 

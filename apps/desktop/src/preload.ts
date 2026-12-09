@@ -42,9 +42,11 @@ export interface Api {
     parallel?: number;
     kieSchema?: Record<string, unknown> | string;
   }): Promise<
-    | { ok: true; results: unknown[] }
-    | { ok: false; error: string; code?: 'RUNTIME_MISSING'; missing?: string[] }
+    | { ok: true; results: unknown[]; canceled?: boolean }
+    | { ok: false; error: string; canceled?: boolean; code?: 'RUNTIME_MISSING'; missing?: string[] }
   >;
+  /** 让当前这批识别不再派新页；已开工的页会跑完并回传 */
+  identifyCancel(): Promise<{ ok: boolean }>;
   export(req: {
     format: 'md' | 'html' | 'docx';
     pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
@@ -91,6 +93,7 @@ const api: Api = {
     }
   },
   identify: (req) => ipcRenderer.invoke('identify', req),
+  identifyCancel: () => ipcRenderer.invoke('identify-cancel'),
   export: (req) => ipcRenderer.invoke('export', req),
   reveal: (filePath) => ipcRenderer.invoke('reveal', filePath),
   openModelsDir: () => ipcRenderer.invoke('open-models-dir'),

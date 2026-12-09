@@ -218,7 +218,8 @@ async function main(): Promise<void> {
 
   // 落盘
   for (const r of results) {
-    if ('error' in r) continue;
+    // 被取消时尾部是空槽（runBatch 的 shouldStop 只影响是否派新页）
+    if (!r || 'error' in r) continue;
     const base = path.basename(r.file, path.extname(r.file));
     const dir = outDir ?? path.dirname(path.resolve(r.file));
     if (args.out === '-') {

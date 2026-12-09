@@ -148,6 +148,11 @@ function ocrPages() {
         '',
         'We report the accuracy of each variant below; the table spans two pages and repeats its header row.',
         '',
+        // 公式三种位置都要能渲染：独立成行、正文行内、表格单元格里
+        '\\[\\sum_{i \\geqslant 1} G_{ik} + \\gamma_P P \\tag{2-1}\\]',
+        '',
+        '跨径 \\(L_{0} \\leqslant 50\\) 时按 3.0 取值。',
+        '',
         table([
           ['Model', 'Score', 'Delta'],
           ['baseline', '92.6', '0.0'],
@@ -214,6 +219,10 @@ ok(
 ok('重复图注时不再额外输出 figcaption', !htmlMerged.includes('<figcaption>'), '图注段落已在正下方');
 ok('html 没有给页标签加强制分页', !/class="page-label page-break"/.test(htmlMerged), 'keep 专用类不该出现在 merge 模式');
 ok('html 页标签带页码', /class="page-label" data-page="1"/.test(htmlMerged));
+// 公式必须在导出的 HTML 里就渲染成 MathML，不能留 LaTeX 源码（预览与导出同一套实现）
+ok('html 里公式渲染成 MathML', (htmlMerged.match(/<math[ >]/g) ?? []).length > 0, 'no <math>');
+ok('html 里没有残留的 \\[ 源码', !htmlMerged.includes('\\['), 'raw block math left');
+ok('html 里没有残留的 \\( 源码', !htmlMerged.includes('\\('), 'raw inline math left');
 
 const docxMerged = await toDocxBuffer(pages, { title: 'layout-3p' });
 fs.writeFileSync(path.join(OUT, 'layout-merged.docx'), docxMerged);

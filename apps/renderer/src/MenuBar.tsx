@@ -7,6 +7,8 @@ export interface MenuEntry {
   action?: string;
   /** 需要结果才能用的项（导出） */
   needsResult?: boolean;
+  /** 需要有文件才能用的项（清空列表：列表里有文件但还没识别时也要能清） */
+  needsItems?: boolean;
   /** 当前选中项（主题） */
   checked?: boolean;
 }
@@ -31,7 +33,7 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
       { label: '导出 HTML', action: 'export-html', needsResult: true },
       { label: '导出 Word', action: 'export-docx', needsResult: true },
       { kind: 'sep' },
-      { label: '清空列表', action: 'clear-list', needsResult: true },
+      { label: '清空列表', action: 'clear-list', needsItems: true },
       { label: '清空识别缓存', action: 'clear-cache' },
       { kind: 'sep' },
       { label: '退出', accel: 'Alt+F4', action: 'quit' },
@@ -82,10 +84,12 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
 export function MenuBar({
   onAction,
   hasResult,
+  hasItems,
   theme,
 }: {
   onAction: (action: string) => void;
   hasResult: boolean;
+  hasItems: boolean;
   theme: ThemeMode;
 }) {
   const [open, setOpen] = useState<string | null>(null);
@@ -108,9 +112,11 @@ export function MenuBar({
     };
   }, [open]);
 
+  const blocked = (entry: MenuEntry): boolean => (entry.needsResult && !hasResult) || (entry.needsItems && !hasItems);
+
   const fire = (entry: MenuEntry) => {
     setOpen(null);
-    if (entry.action && !(entry.needsResult && !hasResult)) onAction(entry.action);
+    if (entry.action && !blocked(entry)) onAction(entry.action);
   };
 
   return (
@@ -141,7 +147,7 @@ export function MenuBar({
                       className={`menu-item${it.checked ? ' checked' : ''}`}
                       role="menuitemradio"
                       aria-checked={it.checked}
-                      disabled={it.needsResult && !hasResult}
+                      disabled={blocked(it)}
                       onClick={() => fire(it)}
                     >
                       <span>
