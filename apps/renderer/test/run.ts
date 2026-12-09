@@ -3,17 +3,21 @@
  *   node apps/renderer/test/run.ts
  */
 import {
+  BITMAP_MAX_ATTEMPTS,
+  bitmapRetry,
   exportName,
   exportPages,
   exportRangeNote,
   flattenAll,
   flattenVisible,
+  forgetResident,
   groupSelection,
   groupStats,
   isPending,
   isStale,
   jumpTarget,
   labelIndex,
+  liveResident,
   matchPages,
   moveActive,
   pageFeature,
@@ -27,6 +31,8 @@ import {
   selectGroup,
   selectRange,
   toggleSelection,
+  touchResident,
+  visibleHits,
   type FileGroup,
   type PageItem,
   type PageResult,
@@ -338,6 +344,23 @@ console.log('搜索与跳页');
   eq('无物理页号时按可见顺序', jumpTarget(imgs, null, 2), 'C:\\b.png#0');
   eq('越界返回 null', jumpTarget(imgs, null, 9), null);
   eq('页号非法返回 null', jumpTarget(imgs, null, 0), null);
+
+  // 计数与「跳到下一处」必须用同一套页集合：折叠组里的命中数得到、跳不到
+  const folded = [
+    group('C:\\a.pdf', [
+      page('C:\\a.pdf', 1, { status: 'done', result: pageResult('附件 A') }),
+      page('C:\\a.pdf', 2, { status: 'done', result: pageResult('附件 A 续') }),
+    ]),
+    group('C:\\b.pdf', [page('C:\\b.pdf', 1, { status: 'done', result: pageResult('附件 A') })], { collapsed: true }),
+  ];
+  const allHits = matchPages(folded, '附件 a');
+  eq('原始命中含折叠组', allHits.size, 3);
+  eqList(
+    '可见命中跳过折叠组',
+    visibleHits(folded, allHits).map((p) => p.key),
+    ['C:\\a.pdf#1', 'C:\\a.pdf#2']
+  );
+  eq('空命中集得到空列表', visibleHits(folded, new Set<string>()).length, 0);
 }
 
 // ── 手工修订（G22） ───────────────────────────────────────────
@@ -372,6 +395,40 @@ console.log('位图驻留');
   eqList('当前页不淘汰', pickEviction(groups, 'C:\\a.pdf#1', new Set(), 0, resident).includes('C:\\a.pdf#1') ? ['bad'] : [], []);
   eqList('正在识别的页不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(['C:\\a.pdf#1']), 3, resident), ['C:\\a.pdf#2']);
   eqList('没超上限不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(), 9, resident), []);
+
+  // 失败必须有上限：每次失败都把 needsBitmap 写回去会触发依赖 groups 的 effect，自己叫自己
+  const firstTry = bitmapRetry(0);
+  check('首次失败再试一次', firstTry.retry && firstTry.tries === 1, JSON.stringify(firstTry));
+  const secondTry = bitmapRetry(firstTry.tries);
+  check(
+    '到上限就停手',
+    !secondTry.retry && secondTry.tries === BITMAP_MAX_ATTEMPTS,
+    JSON.stringify(secondTry)
+  );
+  check('再往后也不会复活', !bitmapRetry(BITMAP_MAX_ATTEMPTS).retry);
+
+  eqList('刚碰过的挪到末尾', touchResident(['a', 'b', 'c'], 'b'), ['a', 'c', 'b']);
+  eqList('新 key 追加到末尾', touchResident(['a'], 'd'), ['a', 'd']);
+
+  // 幽灵 key：页已经删了，驻留表里还留着 → 淘汰会挑到不存在的 key，真实页永不淘汰
+  const ghosts = ['C:\\gone.pdf#1', 'C:\\gone.pdf#2', 'C:\\a.pdf#1'];
+  const only = [group('C:\\a.pdf', [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2)])];
+  eqList(
+    '驻留表剔掉已不存在的页',
+    liveResident(only, ghosts),
+    ['C:\\a.pdf#1']
+  );
+  eqList(
+    '未过滤时超限全花在幽灵 key 上',
+    pickEviction(only, 'C:\\a.pdf#2', new Set(), 1, ghosts),
+    ['C:\\gone.pdf#1', 'C:\\gone.pdf#2']
+  );
+  eqList(
+    '过滤后按真实驻留量淘汰',
+    pickEviction(only, 'C:\\a.pdf#2', new Set(), 0, liveResident(only, ghosts)),
+    ['C:\\a.pdf#1']
+  );
+  eqList('整组移除时清掉它的 key', forgetResident(['C:\\a.pdf#1', 'C:\\b.png#0'], 'C:\\a.pdf'), ['C:\\b.png#0']);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -12,14 +12,17 @@ import { applyTheme, readTheme, saveTheme } from './theme';
 import { useScrollSync } from './useScrollSync';
 import {
   baseName,
+  bitmapRetry,
   exportName,
   exportPages,
   exportRangeNote,
   flattenAll,
   flattenVisible,
+  forgetResident,
   isPdf,
   jumpTarget,
   labelIndex,
+  liveResident,
   matchPages,
   moveActive,
   pageFeature,
@@ -33,12 +36,14 @@ import {
   selectGroup,
   selectRange,
   toggleSelection,
+  touchResident,
+  visibleHits,
   type FileGroup,
   type PageItem,
   type PageResult,
   type Scope,
 } from './session';
-import { autoPreset, PRESET_ORDER } from '../../../packages/core/src/preset.ts';
+import { autoPreset, autoPresetForBatch, PRESET_ORDER } from '../../../packages/core/src/preset.ts';
 import { cropDataUrl, imageSize } from './crop';
 import './runtime-panel.css';
 
@@ -105,6 +110,9 @@ interface SessionSnapshotLike {
     }[];
   }[];
 }
+
+/** 位图取不到时的终态说明：说清怎么补救，别只说「失败」 */
+const BITMAP_FAILED = '这一页的位图渲不出来（PDF 可能已被移动或损坏）：重新打开这个文件后再试';
 
 /** 键盘导航只认这些键；输入框聚焦时一律让路 */
 const NAV_KEYS: Record<string, 'prev' | 'next' | 'first' | 'last'> = {
@@ -178,6 +186,8 @@ export default function App(): JSX.Element {
   const pdfDocs = useRef<Map<string, OpenedPdf>>(new Map());
   /** 当前驻留在内存里的位图 key（越靠前越旧） */
   const resident = useRef<string[]>([]);
+  /** 每页位图渲染失败过几次：不记次数的话失败一次就会自激成死循环 */
+  const bitmapTries = useRef<Map<string, number>>(new Map());
   /** 本次打开 PDF 是否被用户取消 */
   const cancelLoad = useRef(false);
   /** 密码询问的 resolver：renderPdf 在等这个 Promise（G19） */
@@ -242,6 +252,35 @@ export default function App(): JSX.Element {
     });
   }, []);
 
+  /**
+   * 放掉一个文件占着的 PDF 文档与位图记账。
+   *
+   * PDFDocumentProxy 抓着整份原始字节，不 close 就是每开过一份 PDF 常驻一份；
+   * 驻留表里留下幽灵 key 还会让淘汰算错，真正该释放的页永远淘汰不掉。
+   */
+  const releaseGroup = useCallback((id: string) => {
+    const doc = pdfDocs.current.get(id);
+    if (doc) {
+      pdfDocs.current.delete(id);
+      void doc.close().catch(() => {});
+    }
+    resident.current = forgetResident(resident.current, id);
+    for (const key of [...bitmapTries.current.keys()]) {
+      if (key.startsWith(`${id}#`)) bitmapTries.current.delete(key);
+    }
+  }, []);
+
+  /**
+   * 取消正在进行的 PDF 解析/渲染。
+   *
+   * openPdf 逐页渲染，每页开始前问一次 shouldCancel：置位后当前页渲完就停，
+   * 已渲好的页留在列表里可用（这不是失败，组不标 error）。
+   */
+  const cancelPdfLoad = useCallback(() => {
+    cancelLoad.current = true;
+    setNotice({ kind: 'info', text: '正在取消：当前这一页渲完就停，已渲染的页保留' });
+  }, []);
+
   // ── 打开文件 ────────────────────────────────────────────────
 
   /** 内存里最多留多少页位图（G24）：再多的页滚到跟前再渲 */
@@ -286,7 +325,7 @@ export default function App(): JSX.Element {
       ...(pg.dataUrl ? {} : { needsBitmap: true }),
     };
     if (pg.dataUrl) {
-      resident.current = [...resident.current.filter((k) => k !== item.key), item.key];
+      resident.current = touchResident(resident.current, item.key);
     }
     setGroups((prev) =>
       prev.map((x) => (x.id === groupId ? { ...x, pages: [...x.pages, item], loading: { done: x.pages.length + 1, total: x.loading?.total ?? null } } : x))
@@ -355,9 +394,17 @@ export default function App(): JSX.Element {
         }
       }
 
+      // 取消是「这一批都别再打开了」：点一次取消不该还要等完后面每个文件
+      cancelLoad.current = false;
+      /** 取消时还没渲出任何一页的 PDF：整组收回，留着只是一个永远 0 页的空壳 */
+      const skipped: string[] = [];
+
       for (const g of pdfGroups) {
+        if (cancelLoad.current) {
+          skipped.push(g.id);
+          continue;
+        }
         setLoading(`解析 PDF：${g.name}`);
-        cancelLoad.current = false;
         /** 文档总页数/是否截断：openPdf 拿到 document 后立刻回调（G2） */
         const info: { value: PdfDocumentInfo | null } = { value: null };
         /** 只让第一个 PDF 的第一页抢焦点：后面的 PDF 不该把视野拽走 */
@@ -382,12 +429,15 @@ export default function App(): JSX.Element {
           pdfDocs.current.set(g.id, doc);
           patchGroup(g.id, { loading: { done: 0, total: doc.renderedPages } });
 
+          /** 已经入列的页数：取消时据此判断要不要把这个文件收回 */
+          let rendered = 0;
           for (let n = 1; n <= doc.renderedPages; n++) {
             if (cancelLoad.current) break;
             setLoading(`渲染 ${g.name} 第 ${n}/${doc.renderedPages} 页`);
             const pg = await doc.renderPage(n);
             if (!pg) break;
             const item = pushPage(g.id, pg);
+            rendered++;
             if (pendingFirstPage.current && !firstTaken) {
               firstTaken = true;
               pendingFirstPage.current = false;
@@ -402,7 +452,10 @@ export default function App(): JSX.Element {
             totalPages: info.value?.totalPages ?? doc.totalPages,
             truncated: info.value?.truncated ?? doc.truncated,
           });
-          if (canceled) {
+          if (canceled && rendered === 0) {
+            skipped.push(g.id);
+          } else if (canceled) {
+            // 取消不是失败：已渲好的页照常可用，进度条撤掉，组不标 error（G24）
             setNotice({
               kind: 'info',
               text: `已取消渲染 ${g.name}：只载入了前 ${done} 页中的已渲部分，已渲染的页保留可用`,
@@ -427,8 +480,17 @@ export default function App(): JSX.Element {
           setLoading(null);
         }
       }
+
+      if (skipped.length > 0) {
+        for (const id of skipped) releaseGroup(id);
+        setGroups((prev) => prev.filter((x) => !skipped.includes(x.id)));
+        setNotice({
+          kind: 'info',
+          text: skipped.length === 1 ? '已取消打开这个 PDF' : `已取消打开 ${skipped.length} 个 PDF`,
+        });
+      }
     },
-    [askPassword, patchGroup, patchPage, pushPage]
+    [askPassword, patchGroup, patchPage, pushPage, releaseGroup]
   );
 
   /**
@@ -436,27 +498,51 @@ export default function App(): JSX.Element {
    *
    * 中栏滚到哪一页，就把那一页的位图从已打开的 PDF 里渲出来；超过驻留上限时
    * 淘汰离当前页最远的那些。这样 200 页 PDF 常驻内存不随页数线性增长。
+   *
+   * 返回这一页可用的位图，拿不到就是 null。识别前也要走这里 —— 会话恢复后的
+   * PDF 页只有 needsBitmap 标记（位图不落盘），不补渲就发出去，主进程会当作
+   * 没有图片而把这一页过滤掉，用户看到的是「没有返回结果」。
    */
   const ensureBitmap = useCallback(
-    async (key: string) => {
+    async (key: string, force = false): Promise<string | null> => {
       const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === key));
       const page = group?.pages.find((p) => p.key === key);
-      if (!group || !page || !page.needsBitmap || !page.pageNo) return;
+      if (!group || !page || !page.pageNo) return null;
+      if (!force) {
+        if (page.dataUrl) return page.dataUrl;
+        // 已放弃的页不再自动重试：这里返回 null 而不是改状态，改动状态会再触发本函数
+        if (!page.needsBitmap) return null;
+      }
       const doc = pdfDocs.current.get(group.id);
-      if (!doc) return;
+      if (!doc) return null;
+      if (force) bitmapTries.current.delete(key);
       // 先清标记再渲：避免滚动抖动时同一页反复进这条路径
       patchPage(key, { needsBitmap: false });
       const pg = await doc.renderPage(page.pageNo);
       if (!pg?.dataUrl) {
-        patchPage(key, { needsBitmap: true });
-        return;
+        const { tries, retry } = bitmapRetry(bitmapTries.current.get(key) ?? 0);
+        if (retry) {
+          bitmapTries.current.set(key, tries);
+          // 还要再试：标记放回去让滚动再触发一次，次数由 bitmapTries 兜住
+          patchPage(key, { needsBitmap: true });
+        } else {
+          bitmapTries.current.delete(key);
+          // 到上限：置终态，并且绝不把标记写回去 —— 写回去会让依赖 groups 的 effect 自激
+          patchPage(
+            key,
+            page.result ? { needsBitmap: false } : { needsBitmap: false, status: 'error', error: BITMAP_FAILED }
+          );
+        }
+        return null;
       }
-      resident.current = [...resident.current.filter((k) => k !== key), key];
+      bitmapTries.current.delete(key);
 
-      const evict = pickEviction(groupsRef.current, activeKey, new Set([key]), MAX_RESIDENT, resident.current);
-      resident.current = resident.current.filter((k) => !evict.includes(k));
+      const live = liveResident(groupsRef.current, touchResident(resident.current, key));
+      const evict = pickEviction(groupsRef.current, activeKey, new Set([key]), MAX_RESIDENT, live);
+      resident.current = live.filter((k) => !evict.includes(k));
       for (const k of evict) patchPage(k, { dataUrl: undefined, needsBitmap: true });
       patchPage(key, { dataUrl: pg.dataUrl, needsBitmap: false });
+      return pg.dataUrl;
     },
     [activeKey, patchPage]
   );
@@ -683,7 +769,7 @@ export default function App(): JSX.Element {
         if (p) paths.push(p);
       }
       if (paths.length === 0) {
-        setNotice({ text: '拖拽拿不到文件路径，请用「打开文件」按钮' });
+        setNotice({ kind: 'warn', text: '拖拽拿不到文件路径，请用「打开文件」按钮' });
         return;
       }
       await addPaths(paths);
@@ -761,6 +847,12 @@ export default function App(): JSX.Element {
         return;
       }
       if (e.key === 'Escape') {
+        // 正在解析 PDF 时 Esc 先当「取消打开」：渲染 200 页的文档不等人的时候最容易被想起
+        if (loading) {
+          e.preventDefault();
+          cancelPdfLoad();
+          return;
+        }
         if (selected.size === 0) return;
         e.preventDefault();
         setSelected(new Set());
@@ -777,7 +869,7 @@ export default function App(): JSX.Element {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [order, activeKey, selected, activateAndFocus]);
+  }, [order, activeKey, selected, activateAndFocus, loading, cancelPdfLoad]);
 
   // ── 识别 ────────────────────────────────────────────────────
   const run = useCallback(
@@ -785,7 +877,7 @@ export default function App(): JSX.Element {
       if (busy) return;
       if (runtime && !runtime.ready) {
         setRuntimeOpen(true);
-        setNotice({ text: '先把运行时资产下载完，才能开始识别。' });
+        setNotice({ kind: 'warn', text: '先把运行时资产下载完，才能开始识别。' });
         return;
       }
 
@@ -813,7 +905,7 @@ export default function App(): JSX.Element {
       const before = new Map(targets.map((t) => [t.key, { status: t.status, error: t.error, result: t.result }]));
       const targetKeys = new Set(targets.map((t) => t.key));
       const cancelNotice = (settled: number) =>
-        setNotice({ text: `已取消：本批 ${targets.length} 页里完成了 ${settled} 页，剩余 ${targets.length - settled} 页未识别` });
+        setNotice({ kind: 'info', text: `已取消：本批 ${targets.length} 页里完成了 ${settled} 页，剩余 ${targets.length - settled} 页未识别` });
 
       cancelRef.current = false;
       setBusy(true);
@@ -841,13 +933,17 @@ export default function App(): JSX.Element {
       try {
         const settled = new Set<string>();
         const fallbackReasons = new Map<string, string>();
+        // 一次识别只用一个档位：换档要重启 sidecar，逐页换档就是逐页重启，
+        // 一批混合页会比不换更慢。auto 因此对整批算一次，这一批内所有请求都带它。
+        const runPreset = preset === 'auto' ? autoPresetForBatch(targets.map(pageFeature)) : preset;
+        const resultPresetTag = preset === 'auto' ? runPreset : preset;
 
         if (task === 'document') {
           for (const t of targets) {
             if (cancelRef.current) break;
             if (!t.textLayer || t.forceOcr || !t.crops) continue;
-            // 自动选档下裁片也要用本页的档，否则「auto」在文本层这一路上等于 standard
-            const cropPreset = preset === 'auto' ? autoPreset(pageFeature(t)) : preset;
+            // 裁片也用整批那一个档位：逐页换档 = 逐页重启 sidecar
+            const cropPreset = runPreset;
             // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉
             const fingerprint = textLayerFingerprint({ pageText: t.textLayer, crops: t.crops, preset: cropPreset });
             const hit = (await api.cacheGet(fingerprint)) as PageResult | null;
@@ -897,16 +993,52 @@ export default function App(): JSX.Element {
         const ocrTargets = targets.filter((t) => !settled.has(t.key));
         if (ocrTargets.length === 0) return;
 
-        const ocrKeys = new Set(ocrTargets.map((t) => t.key));
+        // 先把位图补齐：会话恢复出来的 PDF 页只有 needsBitmap 标记，位图不落盘。
+        // 这时直接把 undefined 当 imageUri 发出去，主进程认不出这是张图，整页变「没有返回结果」。
+        const imageByKey = new Map<string, string>();
+        const noBitmap: string[] = [];
+        for (const t of ocrTargets) {
+          if (t.dataUrl) {
+            imageByKey.set(t.key, t.dataUrl);
+            continue;
+          }
+          // 图片页不需要位图：主进程按 path 自己读盘
+          if (!t.pageNo) continue;
+          const url = await ensureBitmap(t.key, true);
+          if (url) imageByKey.set(t.key, url);
+          else noBitmap.push(t.key);
+        }
+        if (noBitmap.length > 0) {
+          const dead = new Set(noBitmap);
+          setGroups((prev) =>
+            prev.map((g) => ({
+              ...g,
+              pages: g.pages.map((p) => {
+                if (!dead.has(p.key)) return p;
+                // 有结果的页位图只影响预览：还原成有结果的样子，别把好结果标成失败
+                if (p.result) return { ...p, status: 'done' as const };
+                return { ...p, status: 'error' as const, error: BITMAP_FAILED };
+              }),
+            }))
+          );
+          setNotice({
+            kind: 'warn',
+            text: `${noBitmap.length} 页的位图渲不出来，已跳过：重新打开这个 PDF 再试`,
+          });
+        }
+        const sent = ocrTargets.filter((t) => !noBitmap.includes(t.key));
+        if (sent.length === 0) return;
+
+        const ocrKeys = new Set(sent.map((t) => t.key));
         const res = await api.identify({
-          // 自动选档（G13）：每页按自身特征算一个档，主进程按档分桶，一批最多重启一次
-          targets: ocrTargets.map((t) => {
+          // 自动选档（G13）已经按整批算好一个档位，这里直接带上
+          targets: sent.map((t) => {
             const f = pageFeature(t);
             return {
               label: t.label,
               path: t.pageNo ? undefined : t.path,
-              imageUri: t.dataUrl,
-              ...(preset === 'auto' ? { preset: autoPreset(f) } : {}),
+              imageUri: imageByKey.get(t.key),
+              preset: runPreset,
               ...(f.textChars > 0 ? { pageTextChars: f.textChars, pageHan: pageHanChars(t) } : {}),
             };
           }),
@@ -945,7 +1077,7 @@ export default function App(): JSX.Element {
         );
 
         const patched = new Map<string, PageResult>();
-        for (const t of ocrTargets) {
+        for (const t of sent) {
           const r = byLabel.get(t.label);
           if (!r) continue;
           const reason = fallbackReasons.get(t.key);
@@ -1003,7 +1135,7 @@ export default function App(): JSX.Element {
       }
     },
     // secondSample 必须在这里：漏了的话勾上开关后点识别，用的还是上一次的闭包值
-    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone, secondSample]
+    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone, secondSample, ensureBitmap]
   );
 
   const cancel = useCallback(() => {
@@ -1016,7 +1148,7 @@ export default function App(): JSX.Element {
   const runOrWarn = useCallback(
     (pages: PageItem[]) => {
       if (busy) {
-        setNotice({ text: '正在识别中，先点主按钮「取消」再单独重跑这一页' });
+        setNotice({ kind: 'warn', text: '正在识别中，先点主按钮「取消」再单独重跑这一页' });
         return;
       }
       void run(pages);
@@ -1039,7 +1171,7 @@ export default function App(): JSX.Element {
         ]);
         pendingFocus.current = item.key;
         if (ready.dataUrl) await run([ready]);
-        else setNotice({ text: `${name}：读取失败，可直接点识别重试` });
+        else setNotice({ kind: 'warn', text: `${name}：读取失败，可直接点识别重试` });
       })();
     });
     return off;
@@ -1071,12 +1203,18 @@ export default function App(): JSX.Element {
       const flat = flattenAll(groupsRef.current);
       const idx = flat.findIndex((p) => p.key === key);
       const neighbor = flat[idx + 1]?.key ?? flat[idx - 1]?.key ?? null;
+      const owner = groupsRef.current.find((g) => g.pages.some((p) => p.key === key));
+      // 删掉的是这一组的最后一页，组本身也会被过滤掉：文档句柄跟着一起放掉
+      const dropsGroup = !!owner && owner.pages.length === 1 && owner.loading === null && owner.error === undefined;
       setGroups((prev) =>
         prev
           .map((g) => (g.pages.some((p) => p.key === key) ? { ...g, pages: g.pages.filter((p) => p.key !== key) } : g))
           // 整组被删空且没在渲染：连组一起走，避免留下一个空壳
           .filter((g) => g.pages.length > 0 || g.loading !== null || g.error !== undefined)
       );
+      resident.current = resident.current.filter((k) => k !== key);
+      bitmapTries.current.delete(key);
+      if (dropsGroup && owner) releaseGroup(owner.id);
       setSelected((prev) => {
         if (!prev.has(key)) return prev;
         const next = new Set(prev);
@@ -1085,7 +1223,7 @@ export default function App(): JSX.Element {
       });
       if (activeKey === key) setActiveKey(neighbor);
     },
-    [activeKey]
+    [activeKey, releaseGroup]
   );
 
   const removeGroup = useCallback(
@@ -1098,6 +1236,7 @@ export default function App(): JSX.Element {
       const idx = flat.findIndex((p) => own.has(p.key));
       const neighbor = rest[idx]?.key ?? rest[idx - 1]?.key ?? null;
       knownIds.current.delete(id);
+      releaseGroup(id);
       setGroups((prev) => prev.filter((g) => g.id !== id));
       setSelected((prev) => {
         const next = new Set(prev);
@@ -1106,12 +1245,15 @@ export default function App(): JSX.Element {
       });
       if (activeKey?.startsWith(`${id}#`)) setActiveKey(neighbor);
     },
-    [activeKey]
+    [activeKey, releaseGroup]
   );
 
   const clearAll = useCallback(() => {
     setConfirmClear(false);
     knownIds.current.clear();
+    for (const id of [...pdfDocs.current.keys()]) releaseGroup(id);
+    resident.current = [];
+    bitmapTries.current.clear();
     setGroups([]);
     setSelected(new Set());
     setActiveKey(null);
@@ -1120,7 +1262,7 @@ export default function App(): JSX.Element {
     setSessionNote(null);
     // 会话文件一起清掉：否则下次启动「清空」过的列表会自己回来（G20）
     void api.sessionClear();
-  }, []);
+  }, [releaseGroup]);
 
   const toggleCollapse = useCallback((id: string) => {
     setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, collapsed: !g.collapsed } : g)));
@@ -1129,7 +1271,7 @@ export default function App(): JSX.Element {
   const toggleForceOcr = useCallback(
     (page: PageItem) => {
       if (busy) {
-        setNotice({ text: '正在识别中，先点主按钮「取消」再切换这一页的来源' });
+        setNotice({ kind: 'warn', text: '正在识别中，先点主按钮「取消」再切换这一页的来源' });
         return;
       }
       const next = !page.forceOcr;
@@ -1212,23 +1354,37 @@ export default function App(): JSX.Element {
   }, []);
 
   // ── 搜索与跳页（G21）───────────────────────────────────────
-  const hits = useMemo(() => matchPages(groups, search), [groups, search]);
+  // 每敲一个字就把全量 markdown 重扫一遍，在几千页的会话里会明显掉帧：只让停顿后的
+  // 那一次真正开扫（回车会跳过去抖直接生效）。
+  const [searchQuery, setSearchQuery] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setSearchQuery(search), 150);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const hits = useMemo(() => matchPages(groups, searchQuery), [groups, searchQuery]);
+  /** 折叠组里的命中数得到却跳不到，所以计数与跳转共用这一个可见集合 */
+  const hitPages = useMemo(() => visibleHits(groups, hits), [groups, hits]);
 
   /** 回车：跳到下一处命中（从当前页往后找，绕回开头） */
-  const jumpToMatch = useCallback(() => {
-    const list = flattenVisible(groupsRef.current).filter((p) => hits.has(p.key));
-    if (list.length === 0) {
-      setNotice({ kind: 'info', text: search.trim() ? `没有结果包含「${search.trim()}」` : '先输入要搜的词' });
-      return;
-    }
-    const i = list.findIndex((p) => p.key === activeKey);
-    const next = list[(i + 1) % list.length];
-    activateAndFocus(next.key);
-    setNotice({
-      kind: 'info',
-      text: `命中 ${list.length} 页，跳到${next.pageNo ? `第 ${next.pageNo} 页` : ` ${next.name}`}`,
-    });
-  }, [hits, search, activeKey, activateAndFocus]);
+  const jumpToMatch = useCallback(
+    (rawQuery?: string) => {
+      const q = rawQuery ?? searchQuery;
+      const list = visibleHits(groupsRef.current, matchPages(groupsRef.current, q));
+      if (list.length === 0) {
+        setNotice({ kind: 'info', text: q.trim() ? `没有结果包含「${q.trim()}」` : '先输入要搜的词' });
+        return;
+      }
+      const i = list.findIndex((p) => p.key === activeKey);
+      const next = list[(i + 1) % list.length];
+      activateAndFocus(next.key);
+      setNotice({
+        kind: 'info',
+        text: `命中 ${list.length} 页，跳到${next.pageNo ? `第 ${next.pageNo} 页` : ` ${next.name}`}`,
+      });
+    },
+    [searchQuery, activeKey, activateAndFocus]
+  );
 
   const jumpToPage = useCallback(() => {
     const n = Number.parseInt(jumpNo, 10);
@@ -1448,8 +1604,10 @@ export default function App(): JSX.Element {
             <select
               value={parallel}
               onChange={(e) => setParallel(Number(e.target.value))}
-              title="实测：短页并发无收益（固定开销主导），长输出/大页才有 1.6 倍左右"
+              title="实测：短页并发无收益（固定开销主导），长输出/大页才有 1.6 倍左右；自动 = 主进程按页复杂度分桶"
             >
+              {/* 0 是主进程约定的「自动」：槽位按上限开，实际并发由分桶决定（G16） */}
+              <option value={0}>自动 — 按页复杂度分档</option>
               <option value={1}>1 — 默认</option>
               <option value={2}>2 — 大页/长表格</option>
               <option value={4}>4 — 大批量大页，约 8G 显存</option>
@@ -1576,12 +1734,14 @@ export default function App(): JSX.Element {
               onKeyDown={(e) => {
                 if (e.key !== 'Enter') return;
                 e.preventDefault();
-                jumpToMatch();
+                // 回车不等去抖：先让关键词立即生效，再按它跳
+                setSearchQuery(search);
+                jumpToMatch(search);
               }}
             />
             {search.trim() !== '' && (
-              <span className="find-count" title="命中的页数">
-                {hits.size}
+              <span className="find-count" title="命中的可见页数（折叠起来的组不算）">
+                {hitPages.length}
               </span>
             )}
             <input
@@ -1639,7 +1799,15 @@ export default function App(): JSX.Element {
           </button>
         </div>
       )}
-      {loading && <div className="banner info">{loading}</div>}
+      {loading && (
+        <div className="banner info">
+          {loading}
+          {/* 取消入口必须一直在：200 页文档的打开过程长得足以让人以为程序卡住了 */}
+          <button className="inline-action" onClick={cancelPdfLoad}>
+            取消（Esc）
+          </button>
+        </div>
+      )}
       {/* 密码询问（G19）：只有弹一次输入，才知道「渲染失败」其实是缺密码 */}
       {passwordAsk && (
         <div className="banner info password-bar">

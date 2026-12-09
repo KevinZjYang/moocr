@@ -14,6 +14,16 @@
  *
  * 刻意不做的事：不猜「哪个字错了」（模型不吐坐标，猜出来也无法定位），
  * 不给「准确率」这种没有依据的数。分数只用于排序与提示，用户仍可无视它导出。
+ *
+ * 每个信号对应一种**不同的**失败形态，别把它们混成一句「可能错了」：
+ *   - 近空输出 + 有文本层 → 整页漏识别（文本层证明这页真有一整页字，结果却是空的）；
+ *   - 近空输出 + 没有文本层 → 只记弱分：扫描件里的空白页、签字页、整页图本来就该几乎没字，
+ *     「没有文本层」本身不是错误信号，它就是扫描件；
+ *   - degenerated → 模型陷入重复，内容被自己截断；
+ *   - finish_reason=length → 预算不够（设置问题，不是模型看错）；
+ *   - attempts>1 → 这页前向走过不止一次，说明前面失败过（信号最弱）；
+ *   - 输出远短于文本层 / 汉字覆盖率低 → 整块漏段，或整段被跳过；
+ *   - baselineChars → 同批里异常短（单页识别时没有这个信号）。
  */
 import type { PageResult } from './pipeline.ts';
 
@@ -32,7 +42,11 @@ export interface RiskInput {
   degenerated: boolean;
   finishReason: string;
   attempts: number;
-  /** 这一页文本层的字数（只有 PDF 文本层页才有） */
+  /**
+   * 这一页文本层的字数。**null/undefined 表示这页没有文本层**（扫描件、图片页），
+   * 不等于「这页有 0 个字」：没有文本层时我们对页面本来有多少内容一无所知，
+   * 不能用它反推「输出近空=漏识别」。
+   */
   pageTextChars?: number | null;
   /** 这一页文本层的汉字集合（去重后拼起来即可） */
   pageHan?: string | null;
@@ -61,12 +75,21 @@ export function assessRisk(input: RiskInput): RiskSignal {
   let score = 0;
   const reasons: string[] = [];
 
-  // 近空页：只有「页面本来有内容」时才算异常。短页（封面、图题页）本来就几个字，
-  // 拿它当漏段会把最正常的一页标成高风险。
-  const pageCharsForEmpty = input.pageTextChars ?? null;
-  if (chars < 10 && (pageCharsForEmpty === null || pageCharsForEmpty >= 40)) {
-    score += 0.45;
-    reasons.push('这一页几乎没有输出内容');
+  // 页面本来有多少字，决定「近空输出」能不能算异常。
+  const pageChars = input.pageTextChars ?? null;
+
+  // 近空页：只有「页面确实有一整页字」时才是漏识别。
+  // 有文本层且字数够（≥40）= 硬信号；没有文本层 = 软信号，单独不够黄标（阈值 0.25），
+  // 只有和「比同批其它页短很多」(+0.2) 叠加才提级 —— 扫描件里的空白页、签字页、
+  // 整页图本来就该几乎没字，把它们一律标黄等于让每份扫描件都有假警报。
+  if (chars < 10) {
+    if (pageChars !== null && pageChars >= 40) {
+      score += 0.45;
+      reasons.push('这一页几乎没有输出内容');
+    } else if (pageChars === null) {
+      score += 0.2;
+      reasons.push('这一页几乎没有输出内容（没有文本层可比对，可能是整页图或空白页）');
+    }
   }
   if (input.degenerated) {
     score += 0.5;
@@ -77,11 +100,14 @@ export function assessRisk(input: RiskInput): RiskSignal {
     reasons.push('输出被 token 上限截断');
   }
   if (input.attempts > 1) {
-    score += 0.1;
-    reasons.push(`经过 ${input.attempts - 1} 次重试才出结果`);
+    // 没有文本层时「重试过」说明不了什么：扫描件本来就可能要重跑一次，
+    // 而这条 +0.1 会和「比同批短」的 +0.2 叠加，把空白页/签字页稳稳推进黄标。
+    if (pageChars !== null) {
+      score += 0.1;
+      reasons.push(`经过 ${input.attempts - 1} 次重试才出结果`);
+    }
   }
 
-  const pageChars = input.pageTextChars ?? null;
   if (pageChars && pageChars >= 80 && chars < pageChars * 0.55) {
     score += 0.3;
     reasons.push(`输出 ${chars} 字，明显少于本页文本层的 ${pageChars} 字（疑似漏段）`);
@@ -94,7 +120,7 @@ export function assessRisk(input: RiskInput): RiskSignal {
   }
 
   const base = input.baselineChars ?? null;
-  if (base && base >= 150 && chars < base * 0.45) {
+  if (base && base >= 150 && chars < base * 0.45 && pageChars !== null) {
     score += 0.2;
     reasons.push(`比同批其它页短很多（${chars} 字 vs 中位 ${base} 字）`);
   }

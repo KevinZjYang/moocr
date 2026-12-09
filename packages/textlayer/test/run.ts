@@ -307,6 +307,54 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   const framedPage = pageOf([line('表头', 110, 690, 10, 30), line('数据', 110, 670, 10, 30)], framed);
   eq('框线表不重复计入三线表路径', detectRulerTables(framedPage).length, 0);
   eq('框线表仍只产出 1 个区域', detectRegions(framedPage).length, 1);
+
+  // 同页既有框线表、又有三线表：整页否决会让三线表彻底消失（旧行为），
+  // 现在改成逐块比对 IoU，两条路径各管各的。
+  const twoPathRules: Rule[] = [
+    { x1: 100, y1: 740, x2: 400, y2: 740 },
+    { x1: 100, y1: 720, x2: 400, y2: 720 },
+    { x1: 100, y1: 700, x2: 400, y2: 700 },
+    { x1: 100, y1: 700, x2: 100, y2: 740 },
+    { x1: 200, y1: 700, x2: 200, y2: 740 },
+    { x1: 300, y1: 700, x2: 300, y2: 740 },
+    { x1: 400, y1: 700, x2: 400, y2: 740 },
+    { x1: 100, y1: 500, x2: 400, y2: 500 },
+    { x1: 100, y1: 470, x2: 400, y2: 470 },
+    { x1: 100, y1: 440, x2: 400, y2: 440 },
+  ];
+  const twoPathPage = pageOf(
+    [
+      line('表头', 110, 732, 10, 30),
+      line('数据', 110, 712, 10, 30),
+      line('甲', 110, 480, 10, 20),
+      line('乙', 110, 460, 10, 20),
+    ],
+    twoPathRules
+  );
+  eq('同页有框线表时三线表仍检出', detectRulerTables(twoPathPage).length, 1);
+  eq('同页两条路径各出一个区域', detectRegions(twoPathPage).length, 2);
+
+  // 上下相邻、左右对齐的两张两线表：横线间距分不开它们（旧行为会把两张
+  // 并成一块、矩形跨过中间的正文，正文随后被当表格裁走），靠文字行间距切开。
+  const adjacentRules: Rule[] = [740, 700, 640, 600].map((y) => ({ x1: 100, y1: y, x2: 400, y2: y }));
+  const adjacentPage = pageOf(
+    [
+      line('甲', 110, 722, 10, 20),
+      line('乙', 110, 706, 10, 20),
+      line('丙', 110, 622, 10, 20),
+      line('丁', 110, 606, 10, 20),
+    ],
+    adjacentRules
+  );
+  const adjacent = detectRulerTables(adjacentPage);
+  eq('上下相邻的两张三线表各出一块', adjacent.length, 2);
+  check(
+    '两块不重叠且各自只含 2 行',
+    adjacent.length === 2 &&
+      adjacent.every((t) => t.rows === 2) &&
+      Math.min(...adjacent.map((t) => t.rect.y + t.rect.height)) <= Math.max(...adjacent.map((t) => t.rect.y)),
+    adjacent.map((t) => `${t.rows}行@${Math.round(t.rect.y)}`)
+  );
 }
 
 // ---------------------------------------------------------------- 公式区域
@@ -388,16 +436,33 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
     line('表后的正文。', 100, 640, 10, 120),
   ]);
   const dup = assemblePage(mixed, [
-    { kind: 'table', rect: { x: 110, y: 670, width: 200, height: 40 }, replacement: '<table><tr><td>甲</td></tr></table>', ok: true },
+    {
+      kind: 'table',
+      rect: { x: 110, y: 670, width: 200, height: 40 },
+      replacement:
+        '<table><tr><td>单元格一比较长的一行文字</td><td>短</td><td>中等长度的单元格文字</td></tr></table>',
+      ok: true,
+    },
   ]);
   eq('框内三行全部被认领', dup.applied.tables, 1);
-  check('替换后不再出现表格内的原始文字', !dup.markdown.includes('单元格一') && !dup.markdown.includes('中等长度'), dup.markdown);
+  // 表格替换后，原来的行不能再作为正文重复输出一次（各行只应出现在表格里）
+  const occurrences = (hay: string, needle: string) => hay.split(needle).length - 1;
+  check(
+    '替换后表格内的原始文字不再单独成行',
+    occurrences(dup.markdown, '单元格一') === 1 && occurrences(dup.markdown, '中等长度') === 1,
+    dup.markdown
+  );
   check('表格前后的正文都保留', dup.markdown.includes('表前的正文') && dup.markdown.includes('表后的正文'), dup.markdown);
 
   const formula = assemblePage(pageOf([line('E = mc²', 100, 700, 10, 60)]), [
     { kind: 'formula', rect: { x: 96, y: 694, width: 76, height: 20 }, replacement: 'E = mc^{2}', ok: true },
   ]);
   check('公式包进 $$', formula.markdown.includes('$$') && formula.markdown.includes('E = mc^{2}'), formula.markdown);
+
+  // 汉字门要覆盖假名/谚文：只认汉字时，日/韩正文行带着两个符号就会被裁成公式
+  check('日文正文行不当公式', !looksLikeFormula(line('この値は x ≥ 2 のとき成り立つ', 100, 700, 10, 200)));
+  check('韩文正文行不当公式', !looksLikeFormula(line('이 값은 x ≥ 2 이다', 100, 700, 10, 160)));
+  check('纯公式行仍是公式', looksLikeFormula(line('E = mc²', 100, 700, 10, 60)));
 
   // G1 验收：区域盖到了正文行，而回填是纯 LaTeX —— 必须放弃替换，不能把汉字吞掉
   const bodyLine = pageOf([line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200)]);
@@ -407,7 +472,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('会吞掉正文的替换被拒，整句汉字保留', swallowed.markdown.includes('当 x ≤ 5 且 y ≥ 3 时取大值'), swallowed.markdown);
   eq('被拒的替换不计入公式数', swallowed.applied.formulas, 0);
   eq('被拒的替换计入失败', swallowed.applied.failed, 1);
-  check('被拒时给出 warning', swallowed.warnings.some((w) => w.includes('含正文')), swallowed.warnings);
+  check('被拒时给出 warning', swallowed.warnings.some((w) => w.includes('回填只剩')), swallowed.warnings);
   check('被拒时不出现 $$ 包裹', !swallowed.markdown.includes('$$'), swallowed.markdown);
 
   // 反过来：无汉字的纯公式区域照旧替换，保护不能误伤正常路径

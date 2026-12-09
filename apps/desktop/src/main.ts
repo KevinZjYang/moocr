@@ -16,10 +16,14 @@ import fs from 'node:fs';
 import { runBatch, runPage, type PageRequest, type PageResult, type TaskKind } from '../../../packages/core/src/pipeline.ts';
 import { KIE_SCHEMA } from '../../../packages/core/src/prompts.ts';
 import { withBatchBaseline } from '../../../packages/core/src/risk.ts';
-import { bucketByPreset, isPreset, nextPreset, PRESET_ORDER } from '../../../packages/core/src/preset.ts';
+import { bucketByPreset, isPreset, nextPreset } from '../../../packages/core/src/preset.ts';
 import { bucketByWeight, concurrencyFor, pageWeight } from '../../../packages/core/src/concurrency.ts';
+import type { PageFeature } from '../../../packages/core/src/preset.ts';
 import { captureRegion, cancelCapture, isCapturing, overlayConfig, overlayFinish } from './capture.ts';
 import { ResultCache } from './result-cache.ts';
+import { imageMegapixels } from './image-size.ts';
+import { resolveCallPreset } from './call-preset.ts';
+import { StartGate } from './start-gate.ts';
 import {
   isServerCrashed,
   startServer,
@@ -43,7 +47,7 @@ import {
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import { clearSession, readSession, writeSession, type SessionSnapshot } from './session-store.ts';
 import { limitCaptures, limitPastes, pruneCacheDir } from './housekeeping.ts';
-import { checkForUpdate, downloadUpdate, type UpdateInfo } from './updater.ts';
+import { checkForUpdate, downloadUpdate, verifyDigest, type DigestVerdict, type UpdateInfo } from './updater.ts';
 
 const PRESETS: Record<string, number> = {
   fast: 1024,
@@ -66,7 +70,7 @@ const PORT = 8090;
 /** 截图目录上限：长期使用无界增长会吃掉几十 GB（G29） */
 const CAPTURE_MAX_FILES = 200;
 const CAPTURE_MAX_BYTES = 512 * 1024 * 1024;
-/** 结果缓存上限，超过后按最后访问时间淘汰 */
+/** 结果缓存上限：超过后按写入时间从旧到新淘汰（不是 LRU，见 housekeeping.ts 的说明） */
 const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 
 // dev 运行时 Electron 默认把 userData 放在 .../Electron 下，和装机版分开；
@@ -81,6 +85,23 @@ let tray: Tray | null = null;
 let server: RunningServer | null = null;
 let activePreset: string | null = null;
 let activeParallel = 0;
+/**
+ * 正在启动的那一次。
+ *
+ * 批内多路并发同时遇连接错时会各自去重启同一个端口：后一路把前一路刚起来的 sidecar
+ * 掐掉重起，谁也没跑成，表现成「每页重启一次」。同一个配置的启动共享同一次，
+ * 后来者等价等待；`ensureServer` 里挂这条 promise，限频则交给 `recoveryGate`。
+ */
+let startingServer: { key: string; promise: Promise<RunningServer> } | null = null;
+/**
+ * 自愈重启的限频闸：60 秒内最多重启一次。
+ *
+ * 与「换档」不是一回事：换档是调用方明确要求的（每批至多一次），必须立刻生效；
+ * 自愈是撞上连接断开后的补救，一路遇错就重启一次的话，一批里会串成一片抖动，
+ * 不如让这一页直接报一条可读错误，下一批再来。
+ */
+const RESTART_MIN_INTERVAL_MS = 60_000;
+const recoveryGate = new StartGate(() => Date.now(), RESTART_MIN_INTERVAL_MS);
 /** 命令行带来的文件，等渲染进程挂载完主动来取（早发会丢） */
 let pendingArgv: string[] = [];
 let capturing = false;
@@ -95,6 +116,13 @@ let identifyCanceled = false;
 let escalateEligible = false;
 /** 待确认的更新（托盘菜单与「检查更新」共用） */
 let pendingUpdate: UpdateInfo | null = null;
+/**
+ * 本次会话里我们自己下载的安装包。
+ *
+ * 只有它才会被执行：`update-apply` 拿到的路径必须与这里一致，
+ * 光靠「路径在 updates 目录里」不足以说明这个 exe 是我们下的。
+ */
+let downloadedUpdate: { path: string; name: string; source: string; digest: DigestVerdict } | null = null;
 
 function appendRuntimeLog(line: string): void {
   try {
@@ -141,8 +169,21 @@ function prefsFile(): string {
 interface Prefs {
   bounds?: { x?: number; y?: number; width: number; height: number; maximized?: boolean };
   openAtLogin?: boolean;
-  /** 上次检查更新的时间，避免每次启动都打一次 GitHub API */
+  /**
+   * 自动检查更新，默认关闭。
+   *
+   * 产品承诺「全程本地、不联网、不上传」：启动时自己去打一次 api.github.com
+   * 是唯一一处用户没点头的网络请求，只能由用户显式开启（托盘菜单里随时可关）。
+   * 没这个字段（老版本升级上来）一律当 false。
+   */
+  autoUpdateCheck?: boolean;
+  /** 上次检查更新的时间，自动检查开着时避免每次启动都打一次 GitHub API */
   lastUpdateCheck?: string;
+}
+
+/** 自动检查是否被用户打开：只有明确存了 true 才算开 */
+function autoUpdateCheckEnabled(): boolean {
+  return readPrefs().autoUpdateCheck === true;
 }
 
 function readPrefs(): Prefs {
@@ -192,33 +233,55 @@ function isTimeout(msg: string): boolean {
 async function runPageResilient(req: PageRequest): Promise<PageResult> {
   const opts = escalateEligible ? { escalate: (r: PageRequest) => escalateOnce(r) } : {};
   try {
-    return tagPreset(await runPage(req, opts));
+    return tagPreset(await runPage(req, opts), req.preset);
   } catch (e) {
     const msg = (e as Error).message ?? '';
     if (isTimeout(msg)) return retryAfterTimeout(req, msg);
     if (!isConnectionLoss(msg)) throw e;
-    const preset = activePreset ?? 'standard';
-    const par = Math.max(1, activeParallel);
+    await restartForRecovery();
+    send('notice', noticePayload('warn', '推理服务中断，已重启并重试该页'));
+    return tagPreset(await runPage(req, escalateEligible ? { escalate: (r) => escalateOnce(r) } : {}), req.preset);
+  }
+}
+
+/**
+ * 撞上连接断开后的重启。
+ *
+ * 并发共享一次（批内几路同时失败时只真正重启一次），且 60 秒内最多一次：
+ * 每页都重启一遍比直接失败更糟 —— 用户看到一串「连接被拒」，还要多等几十秒。
+ * 超频时抛一条能照做的错误，这一页记成失败，下一批再跑就恢复正常。
+ */
+async function restartForRecovery(): Promise<void> {
+  const preset = activePreset ?? 'standard';
+  const par = Math.max(1, activeParallel);
+  const outcome = await recoveryGate.start(`${preset}:${par}`, async () => {
     send('server-state', { state: 'restarting', preset });
     if (server) {
       await stopServer(server).catch(() => {});
       server = null;
       activeParallel = 0;
     }
-    await ensureServer(preset, par);
-    send('notice', noticePayload('warn', '推理服务中断，已重启并重试该页'));
-    return tagPreset(await runPage(req, escalateEligible ? { escalate: (r) => escalateOnce(r) } : {}));
+    return ensureServer(preset, par);
+  });
+  if (!outcome.ok) {
+    throw new Error(
+      `推理服务刚刚重启过，为避免每页重启一次，${Math.ceil(outcome.waitMs / 1000)} 秒内不会再自动重启；这一页稍后重试即可`
+    );
   }
 }
 
 /**
  * 在结果上记下这一页**实际**用的档位（G9/G13）。
  *
- * 升档会换掉 `activePreset`（`ensureServer` 之后），而管线不知道自己在哪个档上跑。
- * 不记的话，自动升档过的页在界面上仍标「档位 standard」，用户看不出这页被重跑过。
+ * 兜底优先用**请求**上的档位（`requested`），而不是当前的 `activePreset`：
+ * 自愈重启会按新档把 sidecar 起起来，这时 `activePreset` 已经变了，
+ * 拿它去标一个按旧档跑出来的结果，界面的档位标签和缓存键都会错位。
+ *
+ * 正常路径上 `PageRequest.preset` 已经带了档位、管线会原样回填，不会走到兜底；
+ * 这层是给「调用方没报档位」的路径（文本层裁片、CLI）留的。
  */
-function tagPreset(res: PageResult): PageResult {
-  return res.preset ? res : { ...res, preset: activePreset ?? undefined };
+function tagPreset(res: PageResult, requested?: string): PageResult {
+  return res.preset ? res : { ...res, preset: requested ?? activePreset ?? undefined };
 }
 
 /**
@@ -227,8 +290,11 @@ function tagPreset(res: PageResult): PageResult {
  * 退化之后管线已经知道这页难，却只写一句「可改用高保真档重跑」，让用户自己
  * 找那一页、记档位名、点行内 ↻。这里替用户做完：换档（代价是重启一次 sidecar）、
  * 用新档重跑同一页。已经是最高档就返回 null，不去做无意义的重启。
+ *
+ * `preset` 必须回报：管线据此把这一页标成新档，主进程也据此把结果写进**新档**的
+ * 缓存键（写回请求档位的键会让下次按旧档查缓存拿到高保真内容）。
  */
-async function escalateOnce(req: PageRequest): Promise<{ req: PageRequest; note: string } | null> {
+async function escalateOnce(req: PageRequest): Promise<{ req: PageRequest; note: string; preset: string } | null> {
   const from = activePreset ?? 'standard';
   const next = nextPreset(from);
   if (!next) return null;
@@ -236,8 +302,9 @@ async function escalateOnce(req: PageRequest): Promise<{ req: PageRequest; note:
   send('notice', noticePayload('warn', `这一页输出有重复，已自动升到「${PRESET_LABELS[next]}」档重跑`));
   const srv = await ensureServer(next, slots);
   return {
-    req: { ...req, baseUrl: srv.baseUrl },
+    req: { ...req, baseUrl: srv.baseUrl, preset: next },
     note: `已自动升到「${PRESET_LABELS[next]}」档（${next}）重跑这一页`,
+    preset: next,
   };
 }
 
@@ -322,7 +389,26 @@ function ctxFor(preset: string): { imageMaxTokens: number; ctxPerSlot: number } 
   return { imageMaxTokens, ctxPerSlot: Math.max(12288, imageMaxTokens + 4096 + 512) };
 }
 
+/**
+ * 确保 sidecar 跑在指定档位 / 槽位数上。
+ *
+ * 并发调用同样的配置时只启动一次（单飞）：批内多路同时遇连接错时，它们会各自调进来，
+ * 没有单飞就是「起—掐—起」的抖动，端口上永远只有一个半死的 sidecar。
+ */
 async function ensureServer(preset: string, parallel = 1): Promise<RunningServer> {
+  const key = `${preset}:${parallel}`;
+  if (startingServer && startingServer.key === key) return startingServer.promise;
+
+  const promise = startServerFor(preset, parallel);
+  startingServer = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (startingServer?.promise === promise) startingServer = null;
+  }
+}
+
+async function startServerFor(preset: string, parallel: number): Promise<RunningServer> {
   if (server && isServerCrashed(server)) {
     // sidecar 自己死了（OOM、被任务管理器结束）。原来要等下一次请求报连接错才发现，
     // 那一页必然白跑一次；现在派活之前就认出来（capability-gaps G28）。
@@ -536,6 +622,13 @@ function refreshTray(): void {
         label: pendingUpdate ? `有新版本 ${pendingUpdate.version}，可在应用内更新` : '检查更新',
         click: () => void checkUpdateInteractive(),
       },
+      // 默认关闭：这是产品里唯一一处用户没点头就发出的网络请求
+      {
+        label: '自动检查更新',
+        type: 'checkbox',
+        checked: autoUpdateCheckEnabled(),
+        click: () => setAutoUpdateCheck(!autoUpdateCheckEnabled()),
+      },
       { label: '开机自启', type: 'checkbox', checked: autoStartEnabled(), click: () => setAutoStart(!autoStartEnabled()) },
       { type: 'separator' },
       {
@@ -558,22 +651,80 @@ function createTray(): void {
   refreshTray();
 }
 
-/** 检查更新：有新版就提示并提供下载（托盘与菜单共用一条路径） */
+/**
+ * 打开/关闭自动检查更新。
+ *
+ * 打开这个开关就是用户对「启动时访问 api.github.com」的显式同意；
+ * 关闭后立刻停手 —— 下一次启动不再联网，手动「检查更新」仍然随时可用。
+ */
+function setAutoUpdateCheck(on: boolean): void {
+  writePrefs({ autoUpdateCheck: on });
+  refreshTray();
+  if (!on) {
+    send('notice', noticePayload('info', '已关闭自动检查更新；需要时仍可在托盘菜单里手动检查'));
+    return;
+  }
+  send('notice', noticePayload('info', '已开启自动检查更新：启动时会访问一次 api.github.com 查询版本'));
+  void checkUpdateInteractive();
+}
+
+/**
+ * 检查更新：有新版就提示，并让用户决定要不要就地下载安装（托盘与菜单共用一条路径）。
+ *
+ * 手动检查是产品里唯一允许联网的入口，所以它必须一次走完「查到 → 问 → 下 → 校验 → 执行」，
+ * 不让用户下完再去菜单里找第二步；每一步都可能被拒绝：没有资产、下载失败、
+ * 摘要对不上、用户在确认框里点取消，都停在原地，不静默继续。
+ */
 async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateInfo | null; error?: string }> {
   const info = await checkForUpdate(app.getVersion());
   pendingUpdate = info;
   refreshTray();
-  if (info) {
+  if (!info) {
+    send('notice', noticePayload('info', `已是最新版本（${app.getVersion()}）`));
+    return { ok: true, update: null };
+  }
+  if (tray) tray.displayBalloon?.({ title: '墨客有新版本', content: `${info.version} 可以更新了` });
+  if (!info.assetUrl) {
     send(
       'notice',
       noticePayload(
         'info',
-        `发现新版本 ${info.version}（当前 ${app.getVersion()}）。可在「帮助 → 检查更新」里下载安装包。`
+        `发现新版本 ${info.version}，但这个发布没有可下载的安装包，可到发布页手动下载：${info.pageUrl}`
       )
     );
-    if (tray) tray.displayBalloon?.({ title: '墨客有新版本', content: `${info.version} 可以更新了` });
-  } else {
-    send('notice', noticePayload('info', `已是最新版本（${app.getVersion()}）`));
+    return { ok: true, update: info };
+  }
+
+  const ask: Electron.MessageBoxOptions = {
+    type: 'info',
+    title: '发现新版本',
+    message: `发现新版本 ${info.version}（当前 ${app.getVersion()}）`,
+    detail: [
+      `安装包：${info.assetName ?? '（未知文件名）'}`,
+      `来源：${info.assetUrl}`,
+      info.digest ? '发布方提供了 SHA-256 摘要，下载后会校验' : '发布方没有提供 SHA-256 摘要，下载后只能核对来源',
+      '',
+      '下载完成后还会再确认一次是否运行安装程序。',
+    ].join('\n'),
+    buttons: ['下载并安装', '稍后'],
+    // 默认落在「稍后」：弹窗出现时用户可能正在打字，回车不该直接开始下载
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  };
+  const answer = win && !win.isDestroyed() ? await dialog.showMessageBox(win, ask) : await dialog.showMessageBox(ask);
+  if (answer.response !== 0) return { ok: true, update: info };
+
+  const dl = await performUpdateDownload();
+  if (!dl.ok) {
+    send('notice', noticePayload('error', `下载安装包失败：${dl.error}`));
+    return { ok: false, update: info, error: dl.error };
+  }
+  // 执行入口自己会再确认一次（来源、文件名、校验结论），这里不替用户点头
+  const applied = await performUpdateApply(dl.path);
+  if (!applied.ok && applied.error !== 'canceled') {
+    send('notice', noticePayload('error', `没法运行安装程序：${applied.error}`));
+    return { ok: false, update: info, error: applied.error };
   }
   return { ok: true, update: info };
 }
@@ -661,7 +812,10 @@ interface IdentifyTarget {
   imageUri?: string;
   /**
    * 这一页自己的档位（G13 自动选档）。
-   * 缺省用请求上的 preset；一批里可以混档，主进程按档分桶、每桶重启一次。
+   *
+   * 只在请求 preset 是**具体档位**时生效（旧行为，保留）：渲染层传了逐页档位就按它跑。
+   * 请求 preset 是 `auto` 时这里一律忽略 —— auto 由主进程按整批解析成一个档位，
+   * 逐页 override 会把一批拆成多个档位桶，等于每桶重启一次 sidecar。
    */
   preset?: string;
   /** 这一页的文本层字数 / 汉字集合，供页级风险分用（G8） */
@@ -675,6 +829,15 @@ interface PageFailure {
   error: string;
 }
 
+/** 判档位与分桶都要的页特征；像素量拿不到就是 undefined，别拿 0 冒充 */
+function pageFeatureOf(t: IdentifyTarget, uri: string): PageFeature {
+  return {
+    textChars: t.pageTextChars,
+    // 路径图片转成 dataURI 之后同样能读出像素量：整批都是扫描件时 auto 只看字数会一无所知
+    megapixels: imageMegapixels(uri),
+  };
+}
+
 ipcMain.handle(
   'identify',
   async (
@@ -682,7 +845,7 @@ ipcMain.handle(
     req: {
       targets: IdentifyTarget[];
       task: TaskKind;
-      /** 档位；'auto' 表示每页由渲染进程按页面特征算好放在 target.preset 上 */
+      /** 档位；'auto' 表示由主进程按整批页面特征解析成一个档位（一次调用最多因档位重启一次） */
       preset: string;
       /** 并发槽位；0/省略 = 自动（按页复杂度分桶） */
       parallel?: number;
@@ -713,25 +876,44 @@ ipcMain.handle(
       const auto = par <= 0;
       const slots = auto ? 4 : Math.max(1, Math.min(par, 4));
 
-      // 先按内容寻址查缓存：命中的页直接出结果，既省 GPU 也天然支持「跑到一半崩了再续」
-      const cache = resultCache();
-      const results: (PageResult | null)[] = new Array(targets.length).fill(null);
-      const keys: string[] = new Array(targets.length).fill('');
-      const presets: string[] = new Array(targets.length).fill('');
-      const pending: { index: number; preset: string; req: PageRequest; feature: { textChars?: number; megapixels?: number } }[] = [];
-
+      // 第一遍只取位图与页面特征：auto 档位要看完**整批**才能定，而定档之前算不出缓存键
+      const items: { index: number; uri: string; feature: PageFeature }[] = [];
       for (let i = 0; i < targets.length; i++) {
         const t = targets[i];
         const uri = t.imageUri ?? (t.path ? await imageDataUri(t.path) : undefined);
         if (!uri) continue;
+        items.push({ index: i, uri, feature: pageFeatureOf(t, uri) });
+      }
 
-        // 逐页档位：target 带来的优先，其次请求级，最后兜底标准档
-        const preset = isPreset(t.preset ?? '') ? (t.preset as string) : isPreset(req.preset) ? req.preset : 'standard';
-        presets[i] = preset;
+      // auto 按整次调用解析成一个具体档位：换档要重启 sidecar，逐页换就是逐页重启
+      const callPreset: string = req.preset === 'auto' ? resolveCallPreset(items.map((it) => it.feature)) : req.preset;
 
-        const key = cache.key(uri, req.task, preset, req.kieSchema);
-        keys[i] = key;
-        const hit = cache.read(key);
+      // 先按内容寻址查缓存：命中的页直接出结果，既省 GPU 也天然支持「跑到一半崩了再续」
+      const cache = resultCache();
+      const results: (PageResult | null)[] = new Array(targets.length).fill(null);
+      /** 每页请求档位 + 位图：升档后的结果要按**实际**档位另算一个键写回 */
+      const pending: {
+        index: number;
+        preset: string;
+        uri: string;
+        req: PageRequest;
+        feature: PageFeature;
+      }[] = [];
+
+      for (const it of items) {
+        const i = it.index;
+        const t = targets[i];
+        // 逐页档位只认具体档位请求：auto 下统一用整批解析出来的那个
+        const preset =
+          req.preset === 'auto'
+            ? callPreset
+            : isPreset(t.preset ?? '')
+              ? (t.preset as string)
+              : isPreset(callPreset)
+                ? callPreset
+                : 'standard';
+
+        const hit = cache.read(cache.key(it.uri, req.task, preset, req.kieSchema, req.secondSample === true));
         if (hit) {
           // 缓存里存的是当次识别的 label，复用时要换成本次请求的 label，
           // 否则界面按 label 回填会对不上，表现为「点了识别但一直转圈」。
@@ -742,21 +924,21 @@ ipcMain.handle(
         pending.push({
           index: i,
           preset,
-          feature: {
-            textChars: t.pageTextChars,
-            // 位图 base64 长度 ≈ 字节数 × 4/3；粗略换算成「像素量级」只用于分桶
-            megapixels: t.imageUri ? estimateMegapixels(t.imageUri) : undefined,
-          },
+          uri: it.uri,
+          feature: it.feature,
           req: {
             file: t.label || t.path || `page-${i}`,
             baseUrl: '',
             task: req.task,
-            imageUri: uri,
+            imageUri: it.uri,
             kieSchema: req.kieSchema,
             timeoutMs: 900_000,
             secondSample: req.secondSample === true,
             pageTextChars: t.pageTextChars,
             pageHan: t.pageHan,
+            // 管线把档位原样回填到 PageResult.preset：升档与「升档后仍退化、保留原结果」
+            // 两条路径上的实际档位都靠它，主进程据此决定写进哪个缓存键
+            preset,
           },
         });
       }
@@ -777,11 +959,15 @@ ipcMain.handle(
             return;
           }
           // 升档跑出来的页已自带实际档位，别用桶里的档位覆盖掉（G9）
-          results[p.index] = { ...r, preset: r.preset ?? p.preset };
-          if (keys[p.index]) cache.write(keys[p.index], results[p.index]!);
+          const actual = r.preset ?? p.preset;
+          results[p.index] = { ...r, preset: actual };
+          // 键必须用**实际**档位重算：升档页的内容是在新档上跑出来的，
+          // 写回请求档位的键会让下次按旧档查缓存拿到高保真内容，而新档的键永远空着。
+          cache.write(cache.key(p.uri, req.task, actual, req.kieSchema, req.secondSample === true), results[p.index]!);
         };
 
-        // 按档位分桶：一批最多重启一次 sidecar（G13 的最小形态）
+        // 按档位分桶：同档的页一起跑掉，换档只发生一次。
+        // auto 只有一桶（整批解析成一个档位）；具体档位请求在渲染层不带逐页档位时也只有一桶。
         for (const bucket of bucketByPreset(pending, (p) => p.preset)) {
           const srv = await ensureServer(bucket.preset, slots);
           for (const p of bucket.items) p.req.baseUrl = srv.baseUrl;
@@ -846,16 +1032,6 @@ ipcMain.handle(
     }
   }
 );
-
-/** 位图 dataURI → 粗估像素量（百万像素），只用于分桶，不追求准确 */
-function estimateMegapixels(uri: string): number | undefined {
-  const comma = uri.indexOf(',');
-  if (comma < 0) return undefined;
-  const bytes = Math.floor(((uri.length - comma - 1) * 3) / 4);
-  // JPEG 按 0.6 字节/像素、PNG 按 2.2 字节/像素粗估
-  const perPixel = uri.startsWith('data:image/png') ? 2.2 : 0.6;
-  return bytes / perPixel / 1_000_000;
-}
 
 function baseNameOf(label: string): string {
   const parts = label.split(/[\\/]/);
@@ -1012,7 +1188,8 @@ ipcMain.handle('paste-image', async () => {
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `paste-${Date.now()}.png`);
     fs.writeFileSync(file, img.toPNG());
-    limitPastes(dir, CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES);
+    // 会话还指着的旧粘贴图不能因为这次写入被淘汰掉
+    limitPastes(dir, CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES, sessionReferencedPaths());
     const size = img.getSize();
     return { ok: true, path: file, width: size.width, height: size.height };
   } catch (e) {
@@ -1072,6 +1249,21 @@ ipcMain.handle('expand-paths', async (_e, paths: string[]) => {
 
 ipcMain.handle('session-load', () => readSession(sessionFile()));
 
+/**
+ * 当前会话引用着的本地图片路径。
+ *
+ * 截图与粘贴图是会话里 group 的 `path`，容量治理按时间淘汰时会把它们删掉，
+ * 下次恢复会话就指向不存在的文件。这里把引用集合交给 `limitCaptures/limitPastes` 跳过。
+ */
+function sessionReferencedPaths(): string[] {
+  const snap = readSession(sessionFile());
+  const out: string[] = [];
+  for (const g of snap?.groups ?? []) {
+    if (g && typeof g.path === 'string' && g.path) out.push(g.path);
+  }
+  return out;
+}
+
 ipcMain.handle('session-save', (_e, snap: SessionSnapshot) => {
   const r = writeSession(sessionFile(), snap);
   if (!r.ok) return { ok: false, error: r.error };
@@ -1111,26 +1303,101 @@ ipcMain.handle('update-check', async () => {
   return { ok: true, current: app.getVersion(), update: info };
 });
 
-ipcMain.handle('update-download', async () => {
+/**
+ * 下载待更新安装包并校验摘要（托盘、菜单与「检查更新」共用同一条链路）。
+ *
+ * 抽成函数而不是只留 IPC：`checkUpdateInteractive` 要在用户点「下载并安装」后
+ * 一路走到执行，走 IPC 还得绕回渲染进程一次。
+ */
+async function performUpdateDownload(): Promise<
+  { ok: true; path: string; verified: boolean } | { ok: false; error: string }
+> {
   if (!pendingUpdate) return { ok: false, error: '没有可下载的更新，请先检查更新' };
   try {
-    const file = await downloadUpdate(pendingUpdate, path.join(app.getPath('userData'), 'updates'), (received, total) =>
-      send('update-progress', { received, total })
+    const got = await downloadUpdate(
+      pendingUpdate,
+      path.join(app.getPath('userData'), 'updates'),
+      (received, total) => send('update-progress', { received, total })
     );
-    return { ok: true, path: file };
+    // 下完先对账：Release 给了 digest 就必须一致，不一致直接删掉，不给用户点「运行」的机会
+    const digest = verifyDigest(pendingUpdate.digest, got.sha256);
+    if (digest === 'mismatch') {
+      try {
+        fs.rmSync(got.path, { force: true });
+      } catch {
+        /* 删不掉也照样拒绝执行 */
+      }
+      return { ok: false, error: '安装包校验失败：文件内容与发布方公布的 SHA-256 不一致，已删除，请重试或去 Release 页面手动下载' };
+    }
+    downloadedUpdate = {
+      path: got.path,
+      name: path.basename(got.path),
+      source: pendingUpdate.assetUrl ?? pendingUpdate.pageUrl,
+      digest,
+    };
+    send(
+      'notice',
+      noticePayload(
+        'info',
+        digest === 'ok'
+          ? `安装包已下载并校验通过（SHA-256 与发布记录一致）：${downloadedUpdate.name}`
+          : `安装包已下载：${downloadedUpdate.name}。发布方没有提供 SHA-256，运行前请确认来源`
+      )
+    );
+    return { ok: true, path: got.path, verified: digest === 'ok' };
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
-});
+}
 
-ipcMain.handle('update-apply', async (_e, file: string) => {
-  // 只运行我们自己下载到 updates 目录里的安装包
+/**
+ * 执行安装包。
+ *
+ * 三道门，缺一不可：文件在 updates 目录里、是本次会话自己下载的那一个、校验结果不是失败。
+ * 下载完直接 `shell.openPath` 等于把「远端资产」直通到「本地执行」，中间没有任何人看过 ——
+ * 而这个应用承诺全程本地：它唯一的外网动作更不该是静默执行一个 exe。
+ */
+async function performUpdateApply(file: string): Promise<{ ok: boolean; error?: string }> {
   const dir = path.join(app.getPath('userData'), 'updates');
   const resolved = path.resolve(file);
   if (!resolved.startsWith(path.resolve(dir) + path.sep)) return { ok: false, error: '安装包不在更新目录里' };
+
+  const ours = downloadedUpdate;
+  if (!ours || path.resolve(ours.path) !== resolved) {
+    return { ok: false, error: '这个文件不是本次会话下载的安装包，请重新检查更新并下载' };
+  }
+  if (ours.digest === 'mismatch') return { ok: false, error: '安装包校验失败，已拒绝执行' };
+
+  const detail = [
+    `来源：${ours.source}`,
+    `文件：${resolved}`,
+    ours.digest === 'ok'
+      ? '校验：SHA-256 与 GitHub Release 公布的值一致'
+      : '校验：发布方没有公布 SHA-256，只能确认它是上面这个 https 地址下载的',
+    '',
+    '运行后安装程序会自行覆盖安装。',
+  ].join('\n');
+  // 默认按钮是「取消」：误按一次回车不该执行一个从网上下来的 exe
+  const confirm: Electron.MessageBoxOptions = {
+    type: 'warning',
+    title: '确认运行安装程序',
+    message: `运行 ${ours.name}？`,
+    detail,
+    buttons: ['运行安装程序', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  };
+  const ask = win && !win.isDestroyed() ? await dialog.showMessageBox(win, confirm) : await dialog.showMessageBox(confirm);
+  if (ask.response !== 0) return { ok: false, error: 'canceled' };
+
   const err = await shell.openPath(resolved);
   return err ? { ok: false, error: err } : { ok: true };
-});
+}
+
+ipcMain.handle('update-download', () => performUpdateDownload());
+
+ipcMain.handle('update-apply', (_e, file: string) => performUpdateApply(file));
 
 ipcMain.handle('reveal', (_e, filePath: string) => {
   shell.showItemInFolder(filePath);
@@ -1276,6 +1543,9 @@ ipcMain.handle('menu-action', async (_e, action: string) => {
     case 'check-update':
       await checkUpdateInteractive();
       break;
+    case 'toggle-auto-update':
+      setAutoUpdateCheck(!autoUpdateCheckEnabled());
+      break;
     case 'toggle-autostart':
       setAutoStart(!autoStartEnabled());
       break;
@@ -1367,17 +1637,22 @@ if (!app.requestSingleInstanceLock()) {
     // 启动时做一次容量治理：截图与缓存都不会自己变少（G29）
     void (async () => {
       try {
-        limitCaptures(path.join(app.getPath('userData'), 'captures'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES);
-        limitPastes(path.join(app.getPath('userData'), 'pastes'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES);
+        // 会话还指着的截图不能删：删了下次恢复会话就是一堆打不开的图
+        const keep = sessionReferencedPaths();
+        limitCaptures(path.join(app.getPath('userData'), 'captures'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES, keep);
+        limitPastes(path.join(app.getPath('userData'), 'pastes'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES, keep);
         pruneCacheDir(path.join(app.getPath('userData'), 'result-cache'), CACHE_MAX_BYTES);
       } catch {
         /* 治理失败不影响启动 */
       }
-      // 24 小时内查过一次就不再打接口
+      // 自动检查默认关闭：唯一一处用户没点头的联网动作，必须显式开启。
+      // 开着时 24 小时内查过一次就不再打接口。
+      if (!autoUpdateCheckEnabled()) return;
       const last = readPrefs().lastUpdateCheck;
       const recent = last ? Date.now() - Date.parse(last) < 24 * 3600_000 : false;
       if (!recent) {
         const info = await checkForUpdate(app.getVersion()).catch(() => null);
+        writePrefs({ lastUpdateCheck: new Date().toISOString() });
         pendingUpdate = info;
         refreshTray();
         if (info) {

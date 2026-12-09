@@ -76,6 +76,32 @@ export function autoPreset(f: PageFeature): PresetId {
 }
 
 /**
+ * 整批算一个档位，而不是逐页各算一个。
+ *
+ * 换 preset 必然重启 sidecar，逐页换档就是逐页重启 —— 一批混合页会比不换档更慢。
+ * 所以 auto 的粒度是「一次识别」：取批内各页档位的众数，票数相同时取更高的一档
+ * （宁可为难页多花时间，也不要让它欠采样）。
+ */
+export function autoPresetForBatch(features: PageFeature[]): PresetId {
+  if (!features.length) return 'standard';
+  const votes = new Map<PresetId, number>();
+  for (const f of features) {
+    const p = autoPreset(f);
+    votes.set(p, (votes.get(p) ?? 0) + 1);
+  }
+  let best: PresetId = 'standard';
+  let bestCount = -1;
+  for (const [p, n] of votes) {
+    const higher = PRESET_ORDER.indexOf(p) > PRESET_ORDER.indexOf(best);
+    if (n > bestCount || (n === bestCount && higher)) {
+      best = p;
+      bestCount = n;
+    }
+  }
+  return best;
+}
+
+/**
  * 按档位分桶：同档的页放一起跑，一批最多重启一次 sidecar
  * （capability-gaps G13 的最小形态 —— 不重启换 imageMaxTokens 要先解 sidecar 生命周期）。
  */

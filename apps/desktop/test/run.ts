@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   INVOKE_CHANNELS,
@@ -18,8 +19,15 @@ import {
   isNoticePayload,
   noticePayload,
 } from '../src/ipc-contract.ts';
+import { ResultCache } from '../src/result-cache.ts';
+import { StartGate } from '../src/start-gate.ts';
+import { resolveCallPreset } from '../src/call-preset.ts';
+import { safeAssetName, verifyDigest, isHttpsUrl } from '../src/updater.ts';
+import { planEvictions, pathKey } from '../src/housekeeping.ts';
+import { imageMegapixels } from '../src/image-size.ts';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = path.join(root, '..', '..');
 const read = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8');
 
 const mainSrc = read('src/main.ts');
@@ -122,6 +130,204 @@ console.log('notice 载荷');
   const kinds = [...mainSrc.matchAll(/noticePayload\(\s*'([a-z]+)'/g)].map((m) => m[1]);
   check('notice 的 kind 都合法', kinds.every((k) => (NOTICE_KINDS as readonly string[]).includes(k)), kinds);
   check('notice 至少有一处发送（扫到的数量不为 0）', kinds.length > 0, kinds.length);
+}
+
+// ── 缓存键：档位与二次采样都要进键 ─────────────────────────────
+console.log('结果缓存键');
+{
+  const cache = new ResultCache(path.join(os.tmpdir(), 'moocr-test-cache'), path.join(os.tmpdir(), 'no-model.gguf'));
+  const uri = 'data:image/png;base64,AAAA';
+  const base = cache.key(uri, 'document', 'standard');
+  check('同输入同键', base === cache.key(uri, 'document', 'standard'));
+  check('换档位换键', base !== cache.key(uri, 'document', 'accurate'));
+  check('二次采样开关进键', base !== cache.key(uri, 'document', 'standard', undefined, true));
+  check(
+    '二次采样两种取值互不相同',
+    cache.key(uri, 'document', 'standard', undefined, true) !== cache.key(uri, 'document', 'standard', undefined, false)
+  );
+  check('kie schema 仍进键', base !== cache.key(uri, 'document', 'standard', { a: 1 }));
+}
+
+// ── auto 档位：按整批解析成一个档位 ────────────────────────────
+console.log('auto 档位解析');
+{
+  check('空批回落到标准档', resolveCallPreset([]) === 'standard');
+  check('扫描大页（≥2.2MP）整批升到高保真', resolveCallPreset([{ megapixels: 3 }, { megapixels: 3.4 }]) === 'accurate');
+  check('扫描小页留在标准档', resolveCallPreset([{ megapixels: 0.6 }, { megapixels: 0.8 }]) === 'standard');
+  check('全批短文本层页降到轻量档', resolveCallPreset([{ textChars: 120 }, { textChars: 200 }]) === 'fast');
+  check('短页 + 长页回落标准档', resolveCallPreset([{ textChars: 120 }, { textChars: 900 }]) === 'standard');
+  check(
+    '过半页需要高保真就整批升档',
+    resolveCallPreset([{ megapixels: 3 }, { megapixels: 3 }, { megapixels: 0.4 }]) === 'accurate'
+  );
+  check(
+    '只有少数页难就留在标准档（升档留给单页）',
+    resolveCallPreset([{ megapixels: 3 }, { megapixels: 0.4 }, { megapixels: 0.5 }]) === 'standard'
+  );
+}
+
+// ── 重启闸门：单飞 + 限频 ─────────────────────────────────────
+console.log('sidecar 启动闸门');
+{
+  let now = 0;
+  let starts = 0;
+  const gate = new StartGate(() => now, 60_000);
+
+  let release!: (v: string) => void;
+  const pendingRun = new Promise<string>((res) => (release = res));
+  const a = gate.start('standard:1', async () => {
+    starts++;
+    return pendingRun;
+  });
+  const b = gate.start('standard:1', async () => {
+    starts++;
+    return pendingRun;
+  });
+  check('并发同配置只真正启动一次', starts === 1, starts);
+  check('单飞期间 isStarting 为真', gate.isStarting('standard:1'));
+  release('srv');
+  const [ra, rb] = await Promise.all([a, b]);
+  check('两个并发请求都拿到同一个 sidecar', ra.ok && rb.ok && ra.ok === rb.ok && (ra.ok ? ra.value : '') === 'srv');
+  check('后到的是共享的那一次', rb.ok && rb.shared === true && ra.ok && ra.shared === false);
+
+  now = 1_000;
+  const throttled = await gate.start('standard:1', async () => {
+    starts++;
+    return 'again';
+  });
+  check('60 秒内第二次启动被挡', !throttled.ok && throttled.waitMs === 59_000, throttled);
+  check('被挡时没有真的启动', starts === 1, starts);
+
+  now = 60_001;
+  const allowed = await gate.start('standard:1', async () => {
+    starts++;
+    return 'again';
+  });
+  check('冷却结束后可以再启动', allowed.ok && starts === 2);
+}
+
+// ── 像素量：读文件头，不拿 base64 长度估 ───────────────────────
+console.log('图片像素量');
+{
+  // 1) PNG：8 字节签名 + IHDR 里的宽高（1600×2200 ≈ 3.5 MP）
+  const png = Buffer.alloc(33);
+  png.writeUInt32BE(0x89504e47, 0);
+  png.write('PNG\r\n', 4, 'ascii');
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(1600, 16);
+  png.writeUInt32BE(2200, 20);
+  const pngUri = `data:image/png;base64,${png.toString('base64')}`;
+  const mp = imageMegapixels(pngUri);
+  check('PNG 宽高从 IHDR 读出', mp !== undefined && Math.abs(mp - 3.52) < 0.01, mp);
+
+  // 2) JPEG：APP0 跳过之后是 SOF0（高 2200、宽 1600）
+  const jpg = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x11, 0x08, 0x08, 0x98, 0x06, 0x40, 0x03,
+  ]);
+  const jpgUri = `data:image/jpeg;base64,${Buffer.concat([jpg, Buffer.alloc(8)]).toString('base64')}`;
+  const jmp = imageMegapixels(jpgUri);
+  check('JPEG 宽高从 SOF 读出', jmp !== undefined && Math.abs(jmp - 3.52) < 0.01, jmp);
+
+  // 3) 认不出的格式退回字节估算，且不会崩
+  const odd = imageMegapixels('data:image/webp;base64,AAAAAAAA');
+  check('未知格式退回字节估算而不是 undefined', typeof odd === 'number' && odd > 0, odd);
+  check('非 dataURI 返回 undefined', imageMegapixels('file:///x.png') === undefined);
+}
+
+// ── 更新包：资产名清洗与摘要校验 ──────────────────────────────
+console.log('更新包校验');
+{
+  check('去掉目录穿越', safeAssetName('..\\..\\Windows\\System32\\evil.exe') === 'evil.exe', safeAssetName('..\\..\\Windows\\System32\\evil.exe'));
+  check('去掉正斜杠路径', safeAssetName('a/b/c/setup.exe') === 'setup.exe');
+  check('正常安装包名保持不变', safeAssetName('moocr-0.4.0-setup-x64.exe') === 'moocr-0.4.0-setup-x64.exe');
+  check('全是点也不给出可执行名', safeAssetName('....') === 'moocr-update.bin', safeAssetName('....'));
+  check('残留分隔符一律清掉', !/[\\/]/.test(safeAssetName('x/../../y\\z.exe')), safeAssetName('x/../../y\\z.exe'));
+
+  const hex = 'a'.repeat(64);
+  check('digest 一致算通过', verifyDigest(`sha256:${hex}`, hex) === 'ok');
+  check('digest 不一致必须报 mismatch', verifyDigest(`sha256:${'b'.repeat(64)}`, hex) === 'mismatch');
+  check('没有 digest 是 absent（不等于通过）', verifyDigest(null, hex) === 'absent' && verifyDigest('', hex) === 'absent');
+  check('非 sha256 摘要当 absent', verifyDigest('md5:abcd', hex) === 'absent');
+  check('只接受 https 直链', isHttpsUrl('https://example.com/a.exe') && !isHttpsUrl('http://example.com/a.exe'));
+}
+
+// ── 目录清理：跳过会话引用的文件 ──────────────────────────────
+console.log('目录清理');
+{
+  const dir = path.join(os.tmpdir(), 'moocr-caps');
+  const mk = (name: string, at: number, size = 10) => ({ file: path.join(dir, name), size, at });
+  const oldest = mk('cap-1.png', 1);
+  const middle = mk('cap-2.png', 2);
+  const newest = mk('cap-3.png', 3);
+
+  check(
+    '超条数时删最旧的',
+    JSON.stringify(planEvictions([oldest, middle, newest], 1e9, 2).map((e) => e.file)) ===
+      JSON.stringify([oldest.file])
+  );
+  check(
+    '会话引用的最旧文件被跳过，改删次旧的',
+    JSON.stringify(planEvictions([oldest, middle, newest], 1e9, 2, [oldest.file]).map((e) => e.file)) ===
+      JSON.stringify([middle.file])
+  );
+  check(
+    '引用路径大小写 / 分隔符不同也算同一文件',
+    planEvictions([oldest], 1e9, 0, [oldest.file.toUpperCase().replace(/\//g, '\\')]).length === 0
+  );
+  check(
+    '全被引用时一条也不删',
+    planEvictions([oldest, middle], 1e9, 0, [oldest.file, middle.file]).length === 0
+  );
+  check(
+    '字节上限也生效',
+    planEvictions([mk('cap-a.png', 1, 100), mk('cap-b.png', 2, 100)], 150, 99).length === 1
+  );
+  check('pathKey 归一化分隔符与大小写', pathKey('C:\\a\\B.png') === pathKey('c:/a/b.png'));
+}
+
+// ── 静态核对：接线不能回退 ────────────────────────────────────
+console.log('接线核对');
+{
+  check(
+    '升档结果按实际档位写缓存（不是请求档位）',
+    mainSrc.includes('cache.key(p.uri, req.task, actual') && !mainSrc.includes('cache.write(keys[')
+  );
+  check('升档回调回报实际档位', /preset:\s*next/.test(mainSrc));
+  check('auto 由主进程整批解析', mainSrc.includes("req.preset === 'auto' ? resolveCallPreset("));
+  check('启动闸门里 single-flight 判据存在', mainSrc.includes('if (startingServer && startingServer.key === key)'));
+  check('自愈重启走限频闸', mainSrc.includes('recoveryGate.start(') && mainSrc.includes('RESTART_MIN_INTERVAL_MS'));
+  check('自动检查更新默认关闭（启动时有开关判断）', mainSrc.includes('if (!autoUpdateCheckEnabled()) return;'));
+  check('执行安装包前校验 digest', mainSrc.includes('verifyDigest(pendingUpdate.digest'));
+  check(
+    '执行安装包前要求是本次下载的那个文件',
+    mainSrc.includes('不是本次会话下载的安装包') && mainSrc.includes('defaultId: 1')
+  );
+  check(
+    '清理截图时带上会话引用集合',
+    mainSrc.includes("limitCaptures(path.join(app.getPath('userData'), 'captures'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES, keep)")
+  );
+
+  const scripts = [
+    'm3-export-real.mjs',
+    'm3-pdf-check.mjs',
+    'm5-export-e2e.mjs',
+    'm7-md-assets-check.mjs',
+    'm7-merged-smoke.mjs',
+  ];
+  for (const name of scripts) {
+    let src = '';
+    try {
+      src = fs.readFileSync(path.join(repoRoot, 'scripts', name), 'utf8');
+    } catch {
+      /* 缺文件由下一条断言报出来 */
+    }
+    check(
+      `${name} 自行开绝对路径导出闸门`,
+      src.includes("from './_save-path.mjs'") && src.includes('allowSavePath()') && src.includes('explainSavePathGate')
+    );
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

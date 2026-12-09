@@ -1,9 +1,15 @@
 /**
  * 验证主进程的 md 导出会把图片落到旁置目录（不需要点开保存对话框）。
  *   node scripts/m7-md-assets-check.mjs 9274
+ *
+ * 导出直传绝对 savePath（要断言旁置目录里的文件），主进程对绝对路径直写有闸门，
+ * 见 scripts/_save-path.mjs：UI 必须带 MOOCR_ALLOW_SAVE_PATH=1 启动。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { allowSavePath, explainSavePathGate } from './_save-path.mjs';
+
+allowSavePath();
 
 const PORT = process.argv[2] ?? '9274';
 const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
@@ -76,6 +82,7 @@ const res = await js(`window.moocr.export({
   ],
 })`);
 console.log('导出结果:', JSON.stringify(res));
+if (!res?.ok) throw explainSavePathGate(res, PORT, 'md');
 
 const md = fs.readFileSync(path.join(outDir, 'layout.md'), 'utf8');
 const assetsDir = path.join(outDir, 'layout.assets');

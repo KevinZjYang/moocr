@@ -181,7 +181,9 @@ const PAGE_WORD = /^page\s*\d{1,4}(?:\s*(?:of|[/／])\s*\d{1,4})?$/iu;
 /** `第 7 页`、`第 7 页 共 10 页` */
 const CN_PAGE = /^第\s*\d{1,4}\s*页(?:\s*[/／,，]?\s*共\s*\d{1,4}\s*页)?$/u;
 /** 罗马数字页码：`VII`，以及带装饰的 `- vii -` / `(vii)`（不加装饰的单个拉丁词会误伤正文） */
-const ROMAN_UPPER = /^[IVXLCDM]{1,7}$/;
+// 严格的罗马数字文法：`[IVXLCDM]{1,7}` 会把 CIVIL / XML / LCD / MIX 这类
+// 页眉单词全吃进来（它们是书名/章节名的运行页眉，删掉就丢了信息）。
+const ROMAN_UPPER = /^(?=[IVXLCDM]+$)M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/;
 const ROMAN_DECORATED = /^[-–—·.(\[]\s*[ivxlcdm]{1,7}\s*[-–—·.)\]]$/iu;
 const COPYRIGHT = /^(?:©|\(c\)|copyright\b|all rights reserved\b|版权所有|本页版权)/iu;
 

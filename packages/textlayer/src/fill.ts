@@ -101,16 +101,21 @@ export function assemblePage(page: PageText, patches: PatchInput[]): AssembleRes
       warnings.push('局部 OCR 的区域在文本层里找不到对应行，已忽略该结果');
       return;
     }
-    // 正文保护：区域里认领到的行带汉字，而回填内容一个汉字都没有
-    // → 这次替换会把句子（或表格里的中文）整段换成别的东西，属于静默丢数据。
+    // 正文保护：区域里认领到的行带汉字，回填内容却把这些汉字丢了大半
+    // → 这次替换会把句子（或表格里的中文）换成别的东西，属于静默丢数据。
     // 宁可放弃这次替换（原文照旧留在正文里），也不输出一句被吞掉的话。
+    //
+    // 判据对公式与表格用同一条「保住一半」：模型正常输出表格时会把单元格文字
+    // 原样带回来，截断或只回了表头时丢的是成片内容。早先只挡「零汉字」，
+    // 实测 164 个汉字的表回填只剩 3 个也能通过 —— 那是 144 个字静默消失。
     const sourceHan = hanCount(idxs.map((i) => lines[i].text).join(''));
-    if (sourceHan > 0 && hanCount(replacement) === 0) {
+    const keptHan = hanCount(replacement);
+    if (sourceHan > 0 && keptHan * 2 < sourceHan) {
       failed++;
       warnings.push(
-        patch.kind === 'table'
-          ? '表格区域的原文含正文，替换会丢掉这些文字，已保留文本层原文'
-          : '公式区域的原文含正文，替换会丢掉这些文字，已保留文本层原文'
+        `${
+          patch.kind === 'table' ? '表格' : '公式'
+        }区域的原文含 ${sourceHan} 个汉字，回填只剩 ${keptHan} 个，已保留文本层原文`
       );
       return;
     }

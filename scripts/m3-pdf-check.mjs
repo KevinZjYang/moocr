@@ -5,6 +5,9 @@
  * 这样验证的是真实链路而不是测试专用后门。
  *
  * 用法: node scripts/m3-pdf-check.mjs [port] [outDir]
+ *
+ * 导出直传绝对 savePath（脚本要自己 stat 三份产物），主进程对此有闸门，
+ * 见 scripts/_save-path.mjs：UI 必须带 MOOCR_ALLOW_SAVE_PATH=1 启动。
  */
 const PORT = process.argv[2] ?? '9222';
 const OUT = process.argv[3] ?? 'out/_m3';
@@ -12,6 +15,9 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { allowSavePath, explainSavePathGate } from './_save-path.mjs';
+
+allowSavePath();
 
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -114,6 +120,7 @@ for (const [fmt, ext] of [
     ],
   });
   const r = await evalJs(`window.moocr.export(${payload})`, true);
+  if (!r?.ok) throw explainSavePathGate(r, PORT, fmt);
   const size = fs.existsSync(target) ? fs.statSync(target).size : 0;
   exportResults.push({ fmt, ok: r?.ok, path: r?.path, size });
   console.log(`export ${fmt}: ok=${r?.ok} size=${size}`);

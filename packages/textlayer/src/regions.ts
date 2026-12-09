@@ -11,7 +11,8 @@ import type { PageText, Rect, Region, Rule, TextLine } from './types.ts';
 import { iou, rectOfRegion } from './types.ts';
 
 const MATH_SYMBOLS = /[∑∏∫∮√≤≥±×÷∞∂∇∈∉⊂⊆→←⇒⇔≈≠≡⟨⟩⌈⌉⌊⌋⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ₀₁₂₃₄₅₆₇₈₉]/g;
-const CJK_ANY = /[\u3400-\u9fff]/;
+/** 汉字/假名/谚文：这些字符出现即说明这一行是正文语境，不是一条纯公式 */
+const CJK_ANY = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
 const MATH_FONT = /math|stix|cambria|symbol|mtmi|cmex|msam|euclid/i;
 
 /** 区域外扩量（pt）：边框线本身贴着文字，留点余量给模型认 */
@@ -140,16 +141,24 @@ export function detectTables(page: PageText, minClosure = 0.6): TableCandidate[]
  *   1. 按 x 跨度把横线分组（同一张表的几条线左右对齐）；
  *   2. 组内相邻线的垂直间距要合理（比整页高度小得多）—— 页面上下边框也是两条
  *      通栏横线，但间距接近页高，用它挡掉；
- *   3. 框内必须有≥2 行文字（2 条线之间只有一行的是标题下划线，不是表）；
- *   4. 列数按框内文字行的 x 投影切分。
+ *   3. **组内再按文字行间距切开**：两张表上下相邻、左右对齐时，横线间距分不开它们
+ *      （两线表之间的空档可能和一个表内部的粗行距一样大），但段间距是行距的两倍以上，
+ *      文字行的空档能分；
+ *   4. 每块必须有≥2 行文字（2 条线之间只有一行的是标题下划线，不是表）；
+ *   5. 列数按框内文字行的 x 投影切分。
+ *
+ * 与框线路径的关系：不用「整页有竖线就放弃」这种全局否决 —— 同一页完全可以既有
+ * 框线表（例如页眉里的）又有三线表。改成逐块比对：已被框线路径认领的块（IoU>0.3）
+ * 不再出第二份，框线表的信息更全（有网格）。
  *
  * 网格尺寸只用于日志与探针：真正出表结构的是模型对裁片的识别结果。
  */
-export function detectRulerTables(page: PageText): TableCandidate[] {
-  const { horizontal, vertical } = splitRules(page.rules);
-  // 有完整框线的表交给 detectTables：两条路都跑会在同一块上各出一份区域
-  if (vertical.length >= 3) return [];
+export function detectRulerTables(page: PageText, framed?: TableCandidate[]): TableCandidate[] {
+  const { horizontal } = splitRules(page.rules);
   if (horizontal.length < 2) return [];
+  // 不传就自己算一遍：本函数必须能单独调用而不重复计入框线表，
+  // 否则调用方一不小心就会让同一张表被裁两次。
+  const framedTables = framed ?? detectTables(page);
 
   const pageW = page.pageWidth || 1;
   const pageH = page.pageHeight || 1;
@@ -183,24 +192,103 @@ export function detectRulerTables(page: PageText): TableCandidate[] {
     const right = Math.max(...g.map((r) => r.to));
     const bottom = Math.min(...g.map((r) => r.pos));
     const top = Math.max(...g.map((r) => r.pos));
-    const rect: Rect = { x, y: bottom, width: right - x, height: top - bottom };
-    if (rect.height < 6 || rect.width < minRuleWidth) continue;
+    const span = top - bottom;
+    if (span < 6 || right - x < minRuleWidth) continue;
 
     const inside = page.lines.filter((l) => {
       const cy = l.y + l.size / 2;
-      return l.y >= rect.y - 2 && cy <= rect.y + rect.height + 2 && l.x >= x - 4 && l.x + l.width <= right + 4;
+      return l.y >= bottom - 2 && cy <= top + 2 && l.x >= x - 4 && l.x + l.width <= right + 4;
     });
     // 2 条线夹一行字：标题下划线，不是表。2 行以上才当表。
     if (inside.length < 2) continue;
-    const rowCount = cluster(
-      inside.map((l) => ({ pos: l.y, from: l.x, to: l.x + l.width })),
-      Math.max(2, (inside[0]?.size ?? 10) * 0.5)
-    ).length;
-    if (rowCount < 2) continue;
 
-    out.push({ rect, rows: rowCount, cols: countColumns(inside), closure: 1 });
+    for (const block of splitRows(inside)) {
+      const blockRows = rowGroups(block);
+      if (blockRows.length < 2) continue;
+      // 行距必须一致：两张表上下相邻、中间又夹着一行表题时，几何上分不开它们，
+      // 而把两块并进同一个矩形，中间的正文会在替换时被裁走。这种情况宁可不认表，
+      // 退回普通文本行 —— 与这个功能上线前一致，且不会静默吞字。
+      if (!evenPitch(block)) continue;
+      const blockTop = Math.max(...block.map((l) => l.y + l.size));
+      const blockBottom = Math.min(...block.map((l) => l.y));
+      // 每块用夹住它的那两条横线定边界：g 是按 y 从大到小排的，
+      // 「上方最近」要从小往大找（reverse），「下方最近」要从大往小找。
+      const above = [...g].reverse().find((r) => r.pos >= blockTop - 2);
+      const below = g.find((r) => r.pos <= blockBottom + 2);
+      const rectTop = above?.pos ?? blockTop + (blockTop - blockBottom) * 0.1;
+      const rectBottom = below?.pos ?? blockBottom - (blockTop - blockBottom) * 0.1;
+      const rect: Rect = { x, y: rectBottom, width: right - x, height: rectTop - rectBottom };
+      if (rect.height < 6) continue;
+      if (framedTables.some((f) => iou(f.rect, rect) > 0.3)) continue;
+      out.push({ rect, rows: blockRows.length, cols: countColumns(block), closure: 1 });
+    }
   }
   return out.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height);
+}
+
+/** 按 baseline 聚成「行」，行内保留该行的所有片段（同一行的多列） */
+function rowGroups(lines: TextLine[]): TextLine[][] {
+  const sorted = [...lines].sort((a, b) => b.y - a.y);
+  const size = median(sorted.map((l) => l.size)) || 10;
+  const rowTol = Math.max(2, size * 0.5);
+  const rows: TextLine[][] = [];
+  for (const l of sorted) {
+    const last = rows[rows.length - 1];
+    if (last && Math.abs(last[0].y - l.y) <= rowTol) last.push(l);
+    else rows.push([l]);
+  }
+  return rows;
+}
+
+const pitchOf = (rows: TextLine[][]): number[] => {
+  const out: number[] = [];
+  for (let i = 1; i < rows.length; i++) out.push(rows[i - 1][0].y - rows[i][0].y);
+  return out;
+};
+
+/**
+ * 在「明显大于正常行距」的空档处切开。
+ *
+ * 一张表内部行距基本一致（上下浮动来自多行单元格），而两张表之间、表和正文之间
+ * 会空出一整行以上 —— 以组内最小行距为基准，超过 2.5 倍就当断点。
+ * 切不准的情况留给 evenPitch 兜底：宁可不出表，也不能把段落裁走。
+ */
+function splitRows(lines: TextLine[]): TextLine[][] {
+  const rows = rowGroups(lines);
+  if (rows.length < 3) return [rows.flat()];
+  const pitches = pitchOf(rows);
+  const size = median(lines.map((l) => l.size)) || 10;
+  const cut = Math.max(2.5 * Math.min(...pitches), 2.5 * size);
+
+  const blocks: TextLine[][] = [];
+  let cur = [rows[0]];
+  for (let i = 1; i < rows.length; i++) {
+    if (pitches[i - 1] > cut) {
+      blocks.push(cur.flat());
+      cur = [];
+    }
+    cur.push(rows[i]);
+  }
+  blocks.push(cur.flat());
+  return blocks;
+}
+
+/**
+ * 行距是否一致：最长的一段超过最短的 2.2 倍（再加 3pt 容差）就当成两块内容。
+ *
+ * 容差不能太紧：表格里的折行单元格会让行距在 12pt 与 24pt 之间跳，
+ * 按 1.8 倍判会把这类正常表格整个误杀（实测过）。
+ */
+function evenPitch(block: TextLine[]): boolean {
+  const pitches = pitchOf(rowGroups(block));
+  if (pitches.length < 2) return true;
+  return Math.max(...pitches) <= Math.min(...pitches) * 2.2 + 3;
+}
+
+function median(values: number[]): number {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
 }
 
 /**
@@ -317,12 +405,15 @@ export function detectRegions(page: PageText, alreadyOrdered?: TextLine[]): Regi
   const lines = alreadyOrdered ?? page.lines;
   const regions: Region[] = [];
 
-  for (const t of detectTables(page)) {
+  // 框线表算一次，两条路径共用：三线表路径要靠它逐块去重
+  const framed = detectTables(page);
+  for (const t of framed) {
     const rect = rectOfRegion(t.rect, REGION_PAD, page);
     regions.push({ kind: 'table', rect, rows: t.rows, cols: t.cols, lineIndexes: linesInRect(lines, rect) });
   }
-  // 三线表（只有横线）：框线路径看不见它们，得单独跑一遍
-  for (const t of detectRulerTables(page)) {
+  // 三线表（只有横线）：框线路径看不见它们，得单独跑一遍。
+  // 传框线结果进去是为了逐块去重 —— 同一页可能既有框线表又有三线表。
+  for (const t of detectRulerTables(page, framed)) {
     const rect = rectOfRegion(t.rect, REGION_PAD, page);
     regions.push({ kind: 'table', rect, rows: t.rows, cols: t.cols, lineIndexes: linesInRect(lines, rect) });
   }

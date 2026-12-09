@@ -1,9 +1,15 @@
 /**
  * 合并后的联合冒烟：文本层识别 + 导出结构，一条链路走通。
  *   node scripts/m7-merged-smoke.mjs 9276
+ *
+ * 导出直传绝对 savePath（要断言旁置目录与页锚点），主进程对绝对路径直写有闸门，
+ * 见 scripts/_save-path.mjs：UI 必须带 MOOCR_ALLOW_SAVE_PATH=1 启动。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { allowSavePath, explainSavePathGate } from './_save-path.mjs';
+
+allowSavePath();
 
 const PORT = process.argv[2] ?? '9276';
 const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
@@ -111,6 +117,7 @@ const res = await js(`window.moocr.export({
   ],
 })`);
 ok('导出成功', res && res.ok, JSON.stringify(res));
+if (!res?.ok) throw explainSavePathGate(res, PORT, 'md');
 const md = fs.readFileSync(path.join(outDir, 'smoke.md'), 'utf8');
 ok('导出物含标题', md.includes('# 测试标题'));
 ok('图片落到 assets 目录', fs.existsSync(path.join(outDir, 'smoke.assets')) && md.includes('smoke.assets/img-1.png'), md.slice(0, 160));

@@ -374,6 +374,64 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   ok('从逐页结果也能导 xlsx', fromPages.subarray(0, 2).toString('hex') === '504b');
 }
 
+// ---------------------------------------------------------------- XLSX 良构
+{
+  // 一条非法控制字符就能让 Excel 报「文件已损坏」，而且坏的不是那一格 ——
+  // 整个工作簿打不开。所以这里不检查"我们写出来的字符串长什么样"，
+  // 而是把产物当黑盒：解出每个 part，做 Excel 会做的两件事——非法字符检查
+  // 和标签配平检查。
+  function balancedTags(xml: string): boolean {
+    const stack: string[] = [];
+    const re = /<(\/?)([A-Za-z_][\w.:-]*)([^>]*?)(\/?)>/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(xml))) {
+      const [, closing, name, , selfClose] = m;
+      if (selfClose) continue;
+      if (closing) {
+        if (stack.pop() !== name) return false;
+      } else {
+        stack.push(name);
+      }
+    }
+    return stack.length === 0;
+  }
+
+  const mkTable = (head: string, rows: string) => `<table><tr>${head}</tr>${rows}</table>`;
+  const nasty = [
+    mkTable('<th>编号</th>', '<tr><td>007</td></tr><tr><td>-5</td></tr><tr><td>a\u000Bb\u000Cc</td></tr>'),
+    mkTable('<th>公式</th>', '<tr><td>=1+1</td></tr>'),
+  ].join('\n');
+  const tables = extractTables(nasty);
+  eq('两张表都抽出来', tables.length, 2);
+
+  const csv0 = gridToCsv(tables[0]);
+  // CSV 没有「文本格式」这回事，Excel 双击仍会把 007 转成 7 —— 这是格式的锅，
+  // 这里只保证不改写原文；要保住编号请导 XLSX。
+  ok('CSV 原样输出编号文本', csv0.includes('007'), csv0);
+  ok('CSV 剔掉控制字符', !/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(csv0), csv0);
+  ok('CSV 负数是数据，不加引号', csv0.includes('-5') && !csv0.includes("'-5"), csv0);
+  const csv1 = gridToCsv(tables[1]);
+  ok('CSV 给公式前缀加引号挡注入', csv1.includes("'=1+1"), csv1);
+
+  const xlsx = tablesToXlsx(tables, 'nasty');
+  for (const part of [
+    'xl/workbook.xml',
+    'xl/worksheets/sheet1.xml',
+    'xl/worksheets/sheet2.xml',
+    'xl/styles.xml',
+    '[Content_Types].xml',
+  ]) {
+    const xml = unzipStore(xlsx, part)?.toString('utf8');
+    ok(`${part} 解得出`, !!xml);
+    if (!xml) continue;
+    ok(`${part} 无 XML 非法控制字符`, !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(xml), xml.slice(0, 160));
+    ok(`${part} 标签配平`, balancedTags(xml), xml.slice(0, 240));
+  }
+  const sheet1 = unzipStore(xlsx, 'xl/worksheets/sheet1.xml')?.toString('utf8') ?? '';
+  ok('前导零按文本写并套文本格式（不能变成 7）', /<c r="A2"[^>]*t="inlineStr"[^>]*s="1"/.test(sheet1), sheet1);
+  ok('正文里的 0x0B 被剔掉、同格其余字符保留', sheet1.includes('abc'), sheet1);
+}
+
 console.log(`${passed} passed, ${fails.length} failed`);
 if (fails.length) {
   for (const f of fails) console.log(`  FAIL ${f}`);

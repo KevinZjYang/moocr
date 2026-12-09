@@ -421,6 +421,16 @@ export function matchPages(groups: FileGroup[], query: string): Set<string> {
 }
 
 /**
+ * 可见页里的命中。
+ *
+ * 「命中几页」与「跳到下一处」必须走这一条：matchPages 连折叠组一起扫，
+ * 而跳转只能在可见顺序上走，两边用不同的页集合就会出现「数得到、跳不到」。
+ */
+export function visibleHits(groups: FileGroup[], hits: Set<string>): PageItem[] {
+  return flattenVisible(groups).filter((p) => hits.has(p.key));
+}
+
+/**
  * 「跳到第 N 页」。
  *
  * 先在本文件里找物理页号；找不到（图片文件、或该页被截断）再退回可见顺序里
@@ -488,4 +498,39 @@ export function pickEviction(
   const live = resident.filter((k) => !keep.has(k) && k !== activeKey);
   const excess = resident.length - maxResident;
   return excess > 0 ? live.slice(0, excess) : [];
+}
+
+/** 一页位图的渲染最多试几次 */
+export const BITMAP_MAX_ATTEMPTS = 2;
+
+/**
+ * 记一次位图渲染失败后的处置。
+ *
+ * 必须有上限：失败后把 needsBitmap 原样写回去会改 groups，而渲染靠「依赖 groups
+ * 的 effect」触发，于是同一页会自己把自己叫起来，永远渲不完也永远报不完错。
+ */
+export function bitmapRetry(triesSoFar: number): { tries: number; retry: boolean } {
+  const tries = triesSoFar + 1;
+  return { tries, retry: tries < BITMAP_MAX_ATTEMPTS };
+}
+
+/** 最近使用排序：刚碰过的挪到末尾，淘汰时才挑得到真正最旧的那张 */
+export function touchResident(resident: string[], key: string): string[] {
+  return [...resident.filter((k) => k !== key), key];
+}
+
+/**
+ * 驻留表里只留还存在的页。
+ *
+ * 页被删了而 key 还留在表里时，pickEviction 的「超限多少」会算大，
+ * 被挑中的可能是已经不存在的 key —— 真正的旧位图反而一个都淘汰不掉。
+ */
+export function liveResident(groups: FileGroup[], resident: string[]): string[] {
+  const live = new Set(flattenAll(groups).map((p) => p.key));
+  return resident.filter((k) => live.has(k));
+}
+
+/** 整组被移除后，驻留表里属于它的位图 key 一并作废 */
+export function forgetResident(resident: string[], groupId: string): string[] {
+  return resident.filter((k) => !k.startsWith(`${groupId}#`));
 }

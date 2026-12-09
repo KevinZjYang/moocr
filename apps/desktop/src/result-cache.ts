@@ -1,10 +1,10 @@
 /**
  * 识别结果缓存 —— 断点续跑的实际形态。
  *
- * 不引入「任务」概念，而是按「图片内容 + 任务 + 预设 + 模型版本」做内容寻址：
+ * 不引入「任务」概念，而是按「图片内容 + 任务 + 预设 + 二次采样 + 模型版本」做内容寻址：
  * - 同一张图重复识别立即返回（PDF 重开、批量重跑都不再烧 GPU）
  * - 跑到一半崩溃，重启后已完成的页自动命中，等价于断点续跑
- * - 换 preset / 换模型会让 key 变化，不会误命中旧精度结果
+ * - 换 preset / 换开关 / 换模型会让 key 变化，不会误命中旧结果
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -48,13 +48,24 @@ export class ResultCache {
     this.version = modelVersion(modelPath);
   }
 
-  key(imageUri: string, task: string, preset: string, kieSchema?: unknown): string {
+  /**
+   * @param secondSample 二次采样开关。它会让输出多一条一致性告警、风险分也会变，
+   *   所以必须进键：开了又关否则会命中带「二次采样」告警的旧结果，用户以为开关没生效。
+   */
+  key(imageUri: string, task: string, preset: string, kieSchema?: unknown, secondSample?: boolean): string {
     const h = crypto.createHash('sha256');
     // 图片字节可能几十 MB，先算内容摘要再拼元信息
     h.update(imageUri);
     h.update('\u0000');
     h.update(
-      [task, preset, this.version, PIPELINE_VERSION, kieSchema ? JSON.stringify(kieSchema) : ''].join('\u0001')
+      [
+        task,
+        preset,
+        this.version,
+        PIPELINE_VERSION,
+        secondSample === true ? 'second-sample' : 'single-sample',
+        kieSchema ? JSON.stringify(kieSchema) : '',
+      ].join('\u0001')
     );
     return h.digest('hex');
   }

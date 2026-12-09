@@ -3,8 +3,8 @@
  *   node packages/core/test/run.ts
  */
 import { runPage, PROMPTS, DEFAULT_MAX_TOKENS } from '../src/pipeline.ts';
-import { assessRisk, hanCoverage, medianChars, textSimilarity } from '../src/risk.ts';
-import { autoPreset, bucketByPreset, nextPreset } from '../src/preset.ts';
+import { assessRisk, hanCoverage, medianChars, textSimilarity, withBatchBaseline } from '../src/risk.ts';
+import { autoPreset, autoPresetForBatch, bucketByPreset, nextPreset } from '../src/preset.ts';
 import { bucketByWeight, concurrencyFor, pageWeight } from '../src/concurrency.ts';
 import { applyRevisions, diffRevision, isRevised, revise, revert } from '../src/revisions.ts';
 import { buildKiePrompt } from '../src/prompts.ts';
@@ -315,6 +315,98 @@ async function main(): Promise<void> {
     check('升档失败有可见记录', r.warnings.some((w) => w.includes('已保留原结果')), r.warnings);
   }
 
+  // ---- G9 上限：升档只有一次，且不与 prompt 重试叠乘 ----
+  // 修前：升档是完整递归 runPage —— 外层已经换过 prompt（2 次前向）之后还会再升档，
+  // 内层又跑一遍带 prompt 重试的完整流程，一页最多 4 次前向；把 escalate 继续传下去
+  // 还能连升两档（每档一次 sidecar 重启）。
+  {
+    const s = scripted([res(DEGENERATE)]);
+    let escalated = 0;
+    const r = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'text', completeFn: s.fn },
+      {
+        escalate: async (req) => {
+          escalated++;
+          return { req, note: '已升到「高保真」档重跑' };
+        },
+      }
+    );
+    eq('换过 prompt 的页仍可升一次档', escalated, 1);
+    eq('整页前向次数上限是 3', s.calls.length, 3);
+    eq('仍然标记退化', r.degenerated, true);
+
+    // 升档后的重跑只给一次前向：修前内层会按自己的表格退化逻辑再换一次 prompt（第 3 次）
+    const plainLoop = '这是一段正常的正文'.repeat(10);
+    const tableLoop = '<fcel>桥涵<fcel>主体结构<nl>' + '<fcel>中桥<fcel>100<nl>'.repeat(8);
+    const s2 = scripted([res(plainLoop), res(tableLoop), res('不该被用到')]);
+    const r2 = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', completeFn: s2.fn },
+      { escalate: async (req) => ({ req, note: '已升到「高保真」档重跑' }) }
+    );
+    eq('升档那次只跑一次前向', s2.calls.length, 2);
+    eq('整页最多 2 次前向：升档后不再换 prompt', s2.calls.some((c) => c.prompt === PROMPTS.table), false);
+    eq('升档仍退化时保留原档位结果', r2.degenerated, true);
+  }
+
+  // ---- G9：升档本身失败（端口被占 / sidecar 起不来）不能静默 ----
+  // 修前是 `.catch(() => null)`：ensureServer 抛错时用户只看到「输出有重复」，
+  // 完全不知道自动升档这条路已经走不通，也不知道该自己手动换档。
+  {
+    const s = scripted([res(DEGENERATE)]);
+    const r = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', completeFn: s.fn },
+      {
+        escalate: async () => {
+          throw new Error('端口 8080 已被占用，sidecar 起不来');
+        },
+      }
+    );
+    check('升档失败写进 warnings 且带原因', r.warnings.some((w) => w.includes('端口 8080 已被占用')), r.warnings);
+    eq('升档失败仍保留原档位结果（不判死）', r.degenerated, true);
+    eq('保留的是原档位那一次前向', r.attempts.length, 1);
+    eq('原结果来自第一次前向', r.attempts[0].chars, DEGENERATE.length);
+  }
+
+  // ---- G9/G13：PageResult.preset 必须是**实际**用的档位 ----
+  // 修前管线从不写 preset，全靠主进程按「当前档位」兜底打标；而升档会先把当前档位
+  // 换成新档，于是「升档失败、保留原结果」的页会被标成它根本没用过的新档。
+  {
+    const plain = () => scripted([res('# 正文\n\n内容完整，长度正常。')]);
+    const tagged = await runPage({
+      file: FILE,
+      baseUrl: 'http://x',
+      imageUri: URI,
+      task: 'document',
+      preset: 'fast',
+      completeFn: plain().fn,
+    });
+    eq('请求上的档位原样回填', tagged.preset, 'fast');
+
+    // 升档回调报了实际档位 → 用回调的
+    const up = scripted([res(DEGENERATE), res('# 正文\n\n内容完整，长度正常。')]);
+    const adopted = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', preset: 'standard', completeFn: up.fn },
+      { escalate: async (req) => ({ req, note: '已升档', preset: 'accurate' }) }
+    );
+    eq('采用升档结果时标的是新档位', adopted.preset, 'accurate');
+
+    // 升档回调没报档位 → 不要拿旧档位充数，留给调用方兜底
+    const up2 = scripted([res(DEGENERATE), res('# 正文\n\n内容完整，长度正常。')]);
+    const adopted2 = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', preset: 'standard', completeFn: up2.fn },
+      { escalate: async (req) => ({ req, note: '已升档' }) }
+    );
+    eq('回调没报档位时不瞎标', adopted2.preset, undefined);
+
+    // 升档失败、保留原结果 → 仍标原档位
+    const up3 = scripted([res(DEGENERATE), res(DEGENERATE)]);
+    const kept = await runPage(
+      { file: FILE, baseUrl: 'http://x', imageUri: URI, task: 'document', preset: 'standard', completeFn: up3.fn },
+      { escalate: async (req) => ({ req, note: '已升档', preset: 'accurate' }) }
+    );
+    eq('保留原结果时标的是原档位', kept.preset, 'standard');
+  }
+
   // ---- G12：二次短采样默认关闭，开启时只加信号不改结果 ----
   {
     const off = scripted([res('# 正文\n\n内容完整。')]);
@@ -335,6 +427,20 @@ async function main(): Promise<void> {
     eq('主结果不被第二次覆盖', r2.markdown, '# 正文\n\n内容完整。');
     check('两次差异大时给出告警', r2.warnings.some((w) => w.includes('二次采样一致性偏低')), r2.warnings);
     check('差异大提高风险分', (r2.risk?.score ?? 0) >= 0.3, r2.risk);
+
+    // 关闭态必须与「没有这条信号」逐字一致：+0.3 与那句告警都只能由 similarity !== null
+    // 触发，否则开关会在缓存里串味（关着也看到开着时的分数）
+    const pure = assessRisk({
+      markdown: r1.markdown,
+      degenerated: false,
+      finishReason: 'stop',
+      attempts: 1,
+      pageTextChars: null,
+      pageHan: null,
+      baselineChars: null,
+    });
+    eq('关掉时风险分与纯信号逐字一致', JSON.stringify(r1.risk), JSON.stringify(pure));
+    check('关掉时没有二次采样的理由', !(r1.risk?.reasons ?? []).some((x) => x.includes('二次采样')), r1.risk);
   }
 
   // ---- G8：风险信号 ----
@@ -377,7 +483,8 @@ async function main(): Promise<void> {
       { markdown: DEGENERATE, degenerated: true, finishReason: 'stop', attempts: 1 },
       { markdown: '正文写到一半', degenerated: false, finishReason: 'length', attempts: 1 },
       { markdown: '只出了一小段。', degenerated: false, finishReason: 'stop', attempts: 1, pageTextChars: 600 },
-      { markdown: '甲', degenerated: false, finishReason: 'stop', attempts: 1 },
+      // 漏识别：页面有一整页文本层，结果却只有一个字
+      { markdown: '甲', degenerated: false, finishReason: 'stop', attempts: 1, pageTextChars: 300 },
       {
         markdown: '这是完全不同的另一段文字，页面上的字几乎都没了。',
         degenerated: false,
@@ -402,6 +509,9 @@ async function main(): Promise<void> {
       { markdown: '短页正文。', degenerated: false, finishReason: 'stop', attempts: 1, pageTextChars: 12 },
       { markdown: body, degenerated: false, finishReason: 'stop', attempts: 1, pageTextChars: 210 },
       { markdown: `${body.slice(0, 40)}`, degenerated: false, finishReason: 'stop', attempts: 1 },
+      // 扫描件的空白页/签字页：没有文本层 == 这页就是图，近空输出是正确结果而不是漏识别
+      { markdown: '签字页', degenerated: false, finishReason: 'stop', attempts: 1 },
+      { markdown: '第 3 页', degenerated: false, finishReason: 'stop', attempts: 1 },
     ];
 
     const flagged = (x: Parameters<typeof assessRisk>[0]) => assessRisk(x).level !== 'ok';
@@ -412,6 +522,35 @@ async function main(): Promise<void> {
     console.log(`       召回 ${(recall * 100).toFixed(0)}%（${tp}/${bad.length}）· 误报 ${(fpr * 100).toFixed(0)}%（${fp}/${clean.length}）`);
     check('风险召回 ≥80%', recall >= 0.8, recall);
     check('干净页误报 ≤10%', fpr <= 0.1, fpr);
+  }
+
+  // ---- G8 回归：没有文本层不是错误信号 ----
+  // 修前：`pageTextChars === null` 也走进「近空输出 +0.45」那一支，于是**所有**没有文本层的页
+  // （图片页、签字页、空白页、整页图）只要输出不到 10 字就固定 watch。扫描件恰好全是这种页，
+  // 风险分在真实扫描件上因此系统性偏高；「干净页误报 0%」只在带文本层的样本上成立。
+  {
+    const blank = assessRisk({ markdown: '签字页', degenerated: false, finishReason: 'stop', attempts: 1 });
+    eq('没有文本层的近空页不再进 watch', blank.level, 'ok');
+    check('没有文本层时只记弱分（<0.25）', blank.score < 0.25, blank.score);
+    check('弱分仍写清原因', blank.reasons.some((r) => r.includes('没有文本层')), blank.reasons);
+
+    // 同一份近空输出，若这页确实有一整页字（文本层 300 字），就还是硬信号
+    const missed = assessRisk({ markdown: '甲', degenerated: false, finishReason: 'stop', attempts: 1, pageTextChars: 300 });
+    eq('有文本层的近空页仍判 high', missed.level, 'high');
+
+    // 弱分不是「永不报警」：混在一批正常页里（比同批短很多 +0.2）仍会被标出来
+    const para = '本条规定了系统的基本要求，适用于新建、改建和扩建工程的设计与施工。'.repeat(3);
+    const run = (text: string) => ({
+      file: FILE,
+      baseUrl: 'http://x',
+      imageUri: URI,
+      task: 'document' as const,
+      completeFn: scripted([res(text)]).fn,
+    });
+    const scanBlank = await runPage(run('签字页'));
+    eq('扫描件空页单独识别时是 ok', scanBlank.risk?.level, 'ok');
+    const batched = withBatchBaseline([await runPage(run(para)), await runPage(run(para)), scanBlank]);
+    eq('混在正常页里仍被标出来（弱分 + 同批偏短）', batched[2].risk?.level, 'watch');
   }
 
   // ---- G22：最小编辑 + 回滚 ----
@@ -447,6 +586,26 @@ async function main(): Promise<void> {
     eq('区域多给高保真', autoPreset({ textChars: 800, crops: 3 }), 'accurate');
     eq('扫描件按像素给档', autoPreset({ imageOnly: true, megapixels: 3 }), 'accurate');
     eq('小截图给标准档', autoPreset({ imageOnly: true, megapixels: 0.5 }), 'standard');
+
+  // 整批只算一个档：逐页换档 = 逐页重启 sidecar，比不换更慢（G13）
+  eq(
+    '整批取众数',
+    autoPresetForBatch([
+      { textChars: 120, crops: 0, mathRatio: 0 },
+      { textChars: 120, crops: 0, mathRatio: 0 },
+      { textChars: 900, crops: 0, mathRatio: 0 },
+    ]),
+    'fast'
+  );
+  eq(
+    '票数相同时取更高档（不让难页欠采样）',
+    autoPresetForBatch([
+      { textChars: 900, crops: 0, mathRatio: 0 },
+      { textChars: 800, crops: 0, mathRatio: 0.05 },
+    ]),
+    'accurate'
+  );
+  eq('空批退回标准档', autoPresetForBatch([]), 'standard');
 
     const buckets = bucketByPreset(
       [

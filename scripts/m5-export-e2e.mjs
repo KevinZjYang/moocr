@@ -1,6 +1,12 @@
 // 端到端验证：真实识别公式图 → 导出 docx → 交付给 Word 检查
+//
+// 导出直传绝对 savePath（下一步要 stat 这个 docx），主进程对绝对路径直写有闸门，
+// 见 scripts/_save-path.mjs：UI 必须带 MOOCR_ALLOW_SAVE_PATH=1 启动。
 import fs from 'node:fs';
 import path from 'node:path';
+import { allowSavePath, explainSavePathGate } from './_save-path.mjs';
+
+allowSavePath();
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -69,6 +75,7 @@ const exp = await evaluate(
   `window.moocr.export({format: 'docx', pages: ${JSON.stringify(pages)}, defaultName: 'moocr-e2e', savePath: ${JSON.stringify(savePath)}})`
 );
 console.log(`export ${JSON.stringify(exp)}`);
+if (!exp?.ok) throw explainSavePathGate(exp, PORT, 'docx');
 console.log(`exists ${fs.existsSync(savePath)} size ${fs.existsSync(savePath) ? fs.statSync(savePath).size : 0}`);
 
 ws.close();
