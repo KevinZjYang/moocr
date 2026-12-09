@@ -21,6 +21,17 @@ function modelVersion(modelPath: string): string {
   }
 }
 
+/**
+ * 管线版本。
+ *
+ * 缓存只按「图片 + 任务 + 预设 + 模型」寻址，改的是输出逻辑（prompt、退化守卫、
+ * OTSL 转换、Markdown 归一化……）时键不变，旧结果会一直被命中 —— 修好了 bug
+ * 用户却还在看旧结果。凡是影响输出的改动都要把这个数字加一。
+ *
+ * 3：退化判定不再把表格里的重复数值当复读；条款号 `2. 4.7` 归一成 `2.4.7`
+ */
+export const PIPELINE_VERSION = '3';
+
 export class ResultCache {
   private dir: string;
   private version: string;
@@ -42,7 +53,9 @@ export class ResultCache {
     // 图片字节可能几十 MB，先算内容摘要再拼元信息
     h.update(imageUri);
     h.update('\u0000');
-    h.update([task, preset, this.version, kieSchema ? JSON.stringify(kieSchema) : ''].join('\u0001'));
+    h.update(
+      [task, preset, this.version, PIPELINE_VERSION, kieSchema ? JSON.stringify(kieSchema) : ''].join('\u0001')
+    );
     return h.digest('hex');
   }
 
