@@ -4,6 +4,8 @@
 
 基于 [Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0)（0.87B）+ llama.cpp Vulkan 后端。**全程本地，不联网，不上传。**
 
+硬件不绑定 Intel：**任何有可用 Vulkan 驱动的显卡**都能跑 —— Intel（Arc / 核显）、AMD、NVIDIA 走同一份 Vulkan 后端。有文本层的原生 PDF 更快：正文直接读，不经过模型。
+
 > **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.3.0-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
 
 ![主界面](docs/screenshot-main.png)
@@ -17,6 +19,7 @@
 moocr 直接输出**结构化的结果**：
 
 - 整页 → Markdown，保持阅读顺序
+- 原生 PDF → 直接读文本层，有字的页不让模型认字
 - 表格 → `<table>`，`rowspan` / `colspan` 都在
 - 公式 → LaTeX，导出 DOCX 时转成 OMML 原生公式对象（不是 LaTeX 源码文本）
 - 收据 / 发票 → 按你给的 JSON 模板抽字段
@@ -27,7 +30,7 @@ moocr 直接输出**结构化的结果**：
 
 ## 能力（实测，不是模型卡宣传）
 
-测试平台 **Intel Arc A770 16 GB** + llama.cpp b12110 Vulkan + Q4_K_M。
+下表的数字来自一台参考机器：**Intel Arc A770 16 GB** + llama.cpp b12110 Vulkan + Q4_K_M。显卡不限定 Intel —— AMD / NVIDIA 跑同一份 Vulkan 后端，绝对耗时与显存占用随卡不同，能力等级不变；下面「实测表现」的准确率是模型本身的性质，与显卡无关。
 
 | 能力 | 状态 | 实测表现 |
 |---|---|---|
@@ -35,7 +38,7 @@ moocr 直接输出**结构化的结果**：
 | 表格 → HTML | ✅ 核心 | 合并单元格正确，含嵌套表头 |
 | 公式 → LaTeX | ✅ 核心 | 数学归一化后 94.8%，Word 里可编辑 |
 | KIE → JSON | ✅ 核心 | 收据 6/6 字段，日期金额归一化正确 |
-| PDF 逐页 | ✅ 核心 | 3 页 3.8 s |
+| PDF 逐页 | ✅ 核心 | 内有文本层 60 ms / 2 页；无文本层 3 页 3.8 s |
 | 日 / 俄 / 中英混排 | ✅ | 99–100% |
 | 手写 | ⚠️ 需高保真档 | 74%（标准档）→ 85%（`accurate` 档，慢 2.3 倍） |
 | 竖排中文 | ⚠️ 可读不保真 | 内容全对，但会自动补标点 |
@@ -47,7 +50,7 @@ moocr 直接输出**结构化的结果**：
 
 ## 速度
 
-同一台机器实测：
+同一台机器实测。下表是**走模型**的场景（图片、扫描件、以及 PDF 里被裁出来的表格/公式区域）：
 
 | 场景 | 输入 token | 整页耗时 |
 |---|---|---|
@@ -55,6 +58,8 @@ moocr 直接输出**结构化的结果**：
 | 收据 | 1500 | 3.3 s |
 | 密集公式页（A4） | 2400 | 12.5 s |
 | 手写公式页（高保真档） | 8230 | 29 s |
+
+有文本层的原生 PDF 不在这张表里：正文由本地代码组装，2 页 60 ms（`npm run e2e:textlayer`），同样两页走整页 OCR 约 11.6 s。
 
 decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像素数超线性增长**（约 950 token/MP，幂次接近平方）——所以画质档位是唯一的成本旋钮，UI 里给了四档。
 
@@ -68,9 +73,21 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 权重落在 `%APPDATA%\moocr\runtime\models`，升级或重装应用不会丢。全程只访问 Hugging Face / GitHub，不上传图片。
 
+### 系统要求
+
+| 项 | 要求 |
+|---|---|
+| 系统 | Windows x64（当前只发这一平台） |
+| 显卡 | **有可用 Vulkan 驱动的显卡即可**：Intel（Arc / 核显）、AMD、NVIDIA 都行，驱动装好一般就有 |
+| 显存 | Q4_K_M 约 4 GB 起；并发 4 时约 8 GB |
+| 内存 | 8 GB 以上 |
+| 磁盘 | 安装约 400 MB + 权重 702 MB |
+
+没有 Vulkan 驱动时安装与下载都正常，但模型起不来：下载完成后会先跑一次 `llama-server --version` 探活，把「DLL 缺失 / Vulkan 驱动不对」在下载阶段就报出来，而不是等到识别时超时。安装包没带 CPU 后端——能跑但整页要一分多钟，不如直接用有显卡的机器。
+
 ## 从源码运行
 
-前置：**Node.js ≥ 22**、支持 Vulkan 的显卡驱动（Intel Arc / AMD / NVIDIA 均可）。
+前置：**Node.js ≥ 22**、支持 Vulkan 的显卡驱动（Intel / AMD / NVIDIA 均可）。
 
 ```bash
 npm install
@@ -80,7 +97,7 @@ npm start
 
 开发版从仓库 `resources/` 读资产；打包版从安装目录与 `%APPDATA%\moocr\runtime` 读。两边用同一份 `packages/runtime/runtime-manifest.json`，所以 `npm run fetch` 下过的文件应用内也能识别。
 
-暂不支持 CPU-only 和 macOS：前者能跑但整页要一分多钟，后者缺 Vulkan 成熟后端。
+暂不支持纯 CPU 和 macOS：安装包里只有 Vulkan 后端（CPU 后端能跑，但整页要一分多钟），macOS 缺成熟的 Vulkan 驱动。
 
 ## 命令行
 
@@ -213,6 +230,7 @@ packages/cli        命令行入口
 - [M4 · 截图 / 并发 / 缓存 / 打包](docs/M4.md) —— 并发为什么只对大页有效
 - [M6 · 安装包与运行时下载](docs/M6-RUNTIME.md) —— 为什么权重不进安装包、断点续传怎么做
 - [M7 · 结构保真](docs/compose/spec/flow-structure.md) —— 为什么不还原原页、标题与图表怎么从 PDF 文字层取回来
+- [M9 · PDF 文本层优先](docs/compose/spec/textlayer-first.md) —— 为什么有字的 PDF 不该让模型认字、表格与公式区域怎么挑出来
 - [界面可用性 · 文件组与三栏联动](docs/compose/spec/usability.md) —— 为什么列表要按文件分组、识别为什么要分范围、三栏怎样联动
 
 ## 许可
