@@ -91,6 +91,13 @@ export interface FileGroup {
   loading: { done: number; total: number | null } | null;
   error?: string;
   pages: PageItem[];
+  /** PDF 的文档真实页数；图片与打不开的文件为 undefined */
+  totalPages?: number;
+  /**
+   * 文档页数超过单次载入上限，列表里只有前 N 页。
+   * 必须显性告诉用户 —— 静默截断等于让他交出少了三分之一的稿子（capability-gaps G2）。
+   */
+  truncated?: boolean;
 }
 
 export type Scope = 'all' | 'group' | 'selection';
@@ -289,6 +296,21 @@ export function exportPages(groups: FileGroup[], scope: Scope, sel: Set<string>,
       structure: p.structure,
       groupId: groups.find((g) => g.pages.includes(p))?.id ?? p.path,
     }));
+}
+
+/**
+ * 导出提示里的范围说明。
+ *
+ * 只在「一个文件、且导出的页数少于这个文件的总页数」时追加 —— 别的场合
+ * 「共 3 页中的 3 页」只是噪声。页数小于总页数的成因有两种：PDF 超过单次载入
+ * 上限被截断，或者用户只导了一部分页；两种都该让用户看见（capability-gaps G2）。
+ */
+export function exportRangeNote(groups: FileGroup[], exported: ExportPage[]): string {
+  const ids = new Set(exported.map((p) => p.groupId));
+  if (ids.size !== 1) return '';
+  const g = groups.find((x) => x.id === [...ids][0]);
+  if (!g || !g.totalPages || exported.length >= g.totalPages) return '';
+  return `（共 ${g.totalPages} 页中的 ${exported.length} 页）`;
 }
 
 /** 导出默认文件名：只涉及一个文件就用文件名，否则按页数 */

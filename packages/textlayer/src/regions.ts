@@ -130,14 +130,22 @@ export function detectTables(page: PageText, minClosure = 0.6): TableCandidate[]
   return out.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height);
 }
 
-/** 公式行判定：数学符号够多，或字体名像数学字体 */
+/**
+ * 公式行判定：数学符号够多，或字体名像数学字体。
+ *
+ * 汉字门必须在最前面，而不是挂在某一个分支上：含汉字的行是**正文语境**
+ * （「当 x ≤ 5 且 y ≥ 3 时取大值」），整行裁下来换 LaTeX 会把句子里的汉字一起换掉，
+ * 属于静默丢数据（capability-gaps G1）。宁可漏识一条公式（原文照旧留在正文里），
+ * 也不能吞掉一句话 —— 公式漏了用户看得见，句子少了用户看不见。
+ */
 export function looksLikeFormula(line: TextLine): boolean {
+  const text = line.text.trim();
+  if (CJK_ANY.test(text)) return false;
   if (line.fontKey && MATH_FONT.test(line.fontKey)) return true;
-  const symbols = (line.text.match(MATH_SYMBOLS) || []).length;
+  const symbols = (text.match(MATH_SYMBOLS) || []).length;
   if (symbols >= 2) return true;
-  // 单个符号 + 整行很短 + 没有汉字：典型的一行一条公式。
-  // 带汉字的短行（「价格 ≥ 5 元」）不算，否则会被裁出来换成 LaTeX。
-  return symbols >= 1 && line.text.trim().length <= 12 && !CJK_ANY.test(line.text);
+  // 单个符号 + 整行很短：典型的一行一条公式
+  return symbols >= 1 && text.length <= 12;
 }
 
 /** 相邻的公式行合成一个区域，避免一条多行公式被切碎 */

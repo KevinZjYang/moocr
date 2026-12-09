@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileTree } from './FileTree';
 import { MenuBar, type ThemeMode } from './MenuBar';
 import { PreviewStack, ResultStack } from './PageStack';
-import { renderPdf } from './pdf';
+import { renderPdf, type PdfDocumentInfo } from './pdf';
 import type { RuntimeProgressView, RuntimeStatusView } from './RuntimePanel';
 import { RuntimePanel } from './RuntimePanel';
 import { runTextLayerPage, type CropResponse } from './textlayer-run';
@@ -12,6 +12,7 @@ import {
   baseName,
   exportName,
   exportPages,
+  exportRangeNote,
   flattenAll,
   flattenVisible,
   isPdf,
@@ -31,7 +32,9 @@ import {
 import './runtime-panel.css';
 
 type ServerState = { state: string; preset?: string; message?: string; imageMaxTokens?: number };
-type Notice = { text: string; path?: string };
+/** 提示分级：主进程统一发 { kind, text }，渲染层按 kind 走不同底色（capability-gaps G3） */
+type NoticeKind = 'info' | 'warn' | 'error';
+type Notice = { kind?: NoticeKind; text: string; path?: string };
 
 const TASK_LABELS: Record<string, string> = {
   document: '整页文档',
@@ -201,17 +204,22 @@ export default function App(): JSX.Element {
       for (const g of pdfGroups) {
         setLoading(`解析 PDF：${g.name}`);
         let total: number | null = null;
+        /** 文档总页数/是否截断：renderPdf 拿到 document 后立刻回调（G2） */
+        const info: { value: PdfDocumentInfo | null } = { value: null };
         /** 只让第一个 PDF 的第一页抢焦点：后面的 PDF 不该把视野拽走 */
         let firstTaken = false;
         try {
           const r = await api.readPdf(g.path);
           if (!r.ok) {
             patchGroup(g.id, { error: r.error, loading: null });
-            setNotice({ text: `${g.name}：${r.error}` });
+            setNotice({ kind: 'error', text: `${g.name}：${r.error}` });
             continue;
           }
           await renderPdf(r.data, {
             maxEdge: 1600,
+            onDocumentInfo: (i) => {
+              info.value = i;
+            },
             onPage: (n, t) => {
               total = t;
               setLoading(`渲染 ${g.name} 第 ${n}/${t} 页`);
@@ -249,10 +257,18 @@ export default function App(): JSX.Element {
               }
             },
           });
-          patchGroup(g.id, { loading: null });
+          const doc = info.value;
+          patchGroup(g.id, { loading: null, totalPages: doc?.totalPages, truncated: doc?.truncated ?? false });
+          // 截断必须说出来：用户以为导全了，拿去交稿才发现少了三分之一（G2）
+          if (doc?.truncated) {
+            setNotice({
+              kind: 'warn',
+              text: `${g.name} 共 ${doc.totalPages} 页，单次最多载入 ${doc.renderedPages} 页，已只载入前 ${doc.renderedPages} 页；导出的结果同样不含后面的页。`,
+            });
+          }
         } catch (e) {
           patchGroup(g.id, { error: (e as Error).message, loading: null });
-          setNotice({ text: `PDF 渲染失败：${(e as Error).message}` });
+          setNotice({ kind: 'error', text: `PDF 渲染失败：${(e as Error).message}` });
         } finally {
           setLoading(null);
         }
@@ -426,7 +442,7 @@ export default function App(): JSX.Element {
         only ?? planScope(groups, selected, selected.size > 0 ? 'selection' : 'all', task, preset).targets
       ).filter((p) => p.status !== 'running' && p.status !== 'loading');
       if (targets.length === 0) {
-        setNotice({ text: '没有需要识别的页' });
+        setNotice({ kind: 'info', text: '没有需要识别的页' });
         return;
       }
 
@@ -436,7 +452,7 @@ export default function App(): JSX.Element {
           JSON.parse(schemaText);
           kieSchema = schemaText;
         } catch {
-          setNotice({ text: 'KIE schema 不是合法 JSON' });
+          setNotice({ kind: 'error', text: 'KIE schema 不是合法 JSON' });
           setShowSchema(true);
           return;
         }
@@ -531,7 +547,7 @@ export default function App(): JSX.Element {
             cancelNotice(settled.size + 0);
             return;
           }
-          setNotice({ text: res.error });
+          setNotice({ kind: 'error', text: res.error });
           setGroups((prev) =>
             prev.map((g) => ({
               ...g,
@@ -575,7 +591,7 @@ export default function App(): JSX.Element {
         if (res.canceled) cancelNotice(settled.size + patched.size);
       } catch (err) {
         const msg = (err as Error).message;
-        setNotice({ text: msg });
+        setNotice({ kind: 'error', text: msg });
         setGroups((prev) =>
           prev.map((g) => ({
             ...g,
@@ -596,7 +612,7 @@ export default function App(): JSX.Element {
 
   const cancel = useCallback(() => {
     cancelRef.current = true;
-    setNotice({ text: '正在取消…已开工的页会跑完' });
+    setNotice({ kind: 'info', text: '正在取消…已开工的页会跑完' });
     void api.identifyCancel();
   }, []);
 
@@ -633,7 +649,18 @@ export default function App(): JSX.Element {
     return off;
   }, [run]);
 
-  useEffect(() => api.onNotice((n: { text: string }) => setNotice({ text: n.text })), []);
+  // 主进程的提示一律走 { kind, text }；缺 text 的载荷在这里挡掉，
+  // 否则界面上只会闪一条空白的黄条（G3 的原始形态）
+  useEffect(() => {
+    const off = api.onNotice((n: { kind?: NoticeKind; text?: string }) => {
+      if (!n || !n.text) {
+        console.warn('notice 载荷缺少 text', n);
+        return;
+      }
+      setNotice({ kind: n.kind ?? 'warn', text: n.text });
+    });
+    return off;
+  }, []);
 
   // 清空是不可逆的破坏性操作，确认条留 3 秒，避免用户分心时一误点就清掉
   useEffect(() => {
@@ -741,13 +768,17 @@ export default function App(): JSX.Element {
             : exportScope;
       const pages = exportPages(groups, scope, selected, activeGroupId ?? undefined);
       if (pages.length === 0) {
-        setNotice({ text: '还没有识别结果可导出' });
+        setNotice({ kind: 'info', text: '还没有识别结果可导出' });
         return;
       }
       const defaultName = exportName(groups, pages, activeGroupId ?? undefined);
       const r = await api.export({ format, pages, defaultName, pageMode: keepPages ? 'keep' : 'merge' });
-      if (r.ok) setNotice({ text: `已导出 ${r.path}`, path: r.path });
-      else if (!r.canceled) setNotice({ text: `导出失败：${r.error ?? '未知错误'}` });
+      if (r.ok) {
+        // 导出的页数少于文件总页数时，成功提示必须带上范围（G2）
+        setNotice({ kind: 'info', text: `已导出 ${r.path}${exportRangeNote(groups, pages)}`, path: r.path });
+      } else if (!r.canceled) {
+        setNotice({ kind: 'error', text: `导出失败：${r.error ?? '未知错误'}` });
+      }
     },
     [groups, selected, exportScope, scopeCounts, activeGroupId, keepPages]
   );
@@ -755,7 +786,7 @@ export default function App(): JSX.Element {
   // ── 运行时 / 菜单 ───────────────────────────────────────────
   const openModelsDir = useCallback(async () => {
     const r = await api.openModelsDir();
-    setNotice(r.ok ? { text: `已打开模型目录：${r.path}` } : { text: `打开失败：${r.error}` });
+    setNotice(r.ok ? { kind: 'info', text: `已打开模型目录：${r.path}` } : { kind: 'error', text: `打开失败：${r.error}` });
   }, []);
 
   const startRuntime = useCallback(async () => {
@@ -764,7 +795,7 @@ export default function App(): JSX.Element {
     try {
       const r = await api.runtimeStart();
       if (r.status) setRuntime(r.status);
-      if (!r.ok) setNotice({ text: `下载失败：${r.error ?? '未知错误'}` });
+      if (!r.ok) setNotice({ kind: 'error', text: `下载失败：${r.error ?? '未知错误'}` });
     } finally {
       setRuntimeStarting(false);
     }
@@ -779,6 +810,7 @@ export default function App(): JSX.Element {
     if (r.status) setRuntime(r.status);
     if (r.canceled) return;
     setNotice({
+      kind: r.ok ? 'info' : 'error',
       text: r.ok ? `已导入：${(r.imported ?? []).join('、') || '模型文件'}` : `导入失败：${r.error ?? '文件名或大小对不上清单'}`,
     });
   }, []);
@@ -787,7 +819,7 @@ export default function App(): JSX.Element {
     const r = await api.runtimeReset(kind);
     if (r.status) setRuntime(r.status);
     setRtProgress(null);
-    setNotice({ text: '已删除应用内下载的权重，可重新下载或导入。' });
+    setNotice({ kind: 'info', text: '已删除应用内下载的权重，可重新下载或导入。' });
   }, []);
 
   const retryRuntime = useCallback(() => {
@@ -1016,7 +1048,7 @@ export default function App(): JSX.Element {
       )}
       {loading && <div className="banner info">{loading}</div>}
       {notice && (
-        <div className="banner warn">
+        <div className={`banner ${notice.kind ?? 'warn'}`}>
           {notice.text}
           {notice.path && (
             <button className="inline-action" onClick={() => void api.reveal(notice.path)}>

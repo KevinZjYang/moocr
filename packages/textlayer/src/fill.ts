@@ -9,9 +9,12 @@ import { dropMarginalLines, orderLines, segmentParagraphs } from './lines.ts';
 import { linesInRect } from './regions.ts';
 
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff\uac00-\ud7af]/;
+/** 只数汉字：判断「这段原文里有没有正文」用 */
+const HAN = /[\u3400-\u9fff]/g;
 
 const endsCjk = (s: string) => CJK.test([...s].pop() ?? '');
 const startsCjk = (s: string) => CJK.test(String.fromCodePoint(s.codePointAt(0) ?? 0));
+const hanCount = (s: string) => (s.match(HAN) || []).length;
 
 /** 把一组行拼成一段：CJK 之间不插空格，拉丁之间插一个空格，行尾软连字符接回 */
 export function paragraphText(lines: TextLine[], idx: number[]): string {
@@ -96,6 +99,19 @@ export function assemblePage(page: PageText, patches: PatchInput[]): AssembleRes
     if (!idxs.length) {
       failed++;
       warnings.push('局部 OCR 的区域在文本层里找不到对应行，已忽略该结果');
+      return;
+    }
+    // 正文保护：区域里认领到的行带汉字，而回填内容一个汉字都没有
+    // → 这次替换会把句子（或表格里的中文）整段换成别的东西，属于静默丢数据。
+    // 宁可放弃这次替换（原文照旧留在正文里），也不输出一句被吞掉的话。
+    const sourceHan = hanCount(idxs.map((i) => lines[i].text).join(''));
+    if (sourceHan > 0 && hanCount(replacement) === 0) {
+      failed++;
+      warnings.push(
+        patch.kind === 'table'
+          ? '表格区域的原文含正文，替换会丢掉这些文字，已保留文本层原文'
+          : '公式区域的原文含正文，替换会丢掉这些文字，已保留文本层原文'
+      );
       return;
     }
     idxs.forEach((i) => claimedBy.set(i, pi));

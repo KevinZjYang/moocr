@@ -5,7 +5,7 @@
  * 这样多个文件同时在列表里时，边界一眼可见 —— 原来是每行都重复文件名还被截断。
  */
 import { useEffect, useRef } from 'react';
-import { groupSelection, groupStats, isStale, type FileGroup, type PageItem } from './session';
+import { groupSelection, groupStats, isStale, type FileGroup, type GroupStats, type PageItem } from './session';
 
 /** 三态 checkbox：`indeterminate` 只能通过 DOM 设置 */
 function TriCheckbox({
@@ -78,6 +78,20 @@ function batchLine(group: FileGroup, batch: FileTreeProps['batch']): string | nu
   return total > 0 ? `识别中 ${done}/${total}` : null;
 }
 
+/**
+ * 组头第二行。截断必须在组头上说出来，而不是只闪一条提示 ——
+ * 用户关掉提示后还要能看见「这本 300 页的书只载入了 200 页」（G2）。
+ */
+function groupStatus(g: FileGroup, stats: GroupStats, running: string | null): string {
+  if (g.error) return '打开失败';
+  if (g.loading) return `渲染中 ${g.loading.done}${g.loading.total ? `/${g.loading.total}` : ''}`;
+  if (running) return running;
+  const loaded = g.truncated && g.totalPages ? `共 ${g.totalPages} 页，只载入前 ${g.pages.length} 页 · ` : '';
+  return `${loaded}${stats.done}/${stats.total} 页${stats.failed ? ` · 失败 ${stats.failed}` : ''}${
+    stats.stale && !stats.failed ? ` · 需重跑 ${stats.stale}` : ''
+  }`;
+}
+
 export function FileTree(props: FileTreeProps) {
   const { groups, activeKey, selected, task, preset, busy, batch } = props;
   const totalPages = groups.reduce((n, g) => n + g.pages.length, 0);
@@ -137,15 +151,7 @@ export function FileTree(props: FileTreeProps) {
                 <span className="info">
                   <span className="name">{g.name}</span>
                   <span className={`status${g.error ? ' err' : ''}`}>
-                    {g.error
-                      ? `打开失败`
-                      : g.loading
-                        ? `渲染中 ${g.loading.done}${g.loading.total ? `/${g.loading.total}` : ''}`
-                        : running
-                          ? running
-                          : `${stats.done}/${stats.total} 页${stats.failed ? ` · 失败 ${stats.failed}` : ''}${
-                              stats.stale && !stats.failed ? ` · 需重跑 ${stats.stale}` : ''
-                            }`}
+                    {groupStatus(g, stats, running)}
                   </span>
                 </span>
                 <span className="acts">

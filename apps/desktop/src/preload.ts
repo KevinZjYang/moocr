@@ -5,6 +5,7 @@ import type {
   RuntimeStatus,
 } from '../../../packages/runtime/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
+import type { NoticePayload } from './ipc-contract.ts';
 
 export interface IdentifyTarget {
   label: string;
@@ -70,7 +71,8 @@ export interface Api {
   /** 把主题结果告诉主进程，用来改窗口按钮配色 */
   setChromeTheme(dark: boolean): Promise<void>;
   onCapture(cb: (c: { path: string; width: number; height: number }) => void): () => void;
-  onNotice(cb: (n: { text: string }) => void): () => void;
+  /** 提示统一是 { kind, text }：渲染层按 kind 分级显示（G3） */
+  onNotice(cb: (n: NoticePayload) => void): () => void;
   onProgress(cb: (p: unknown) => void): () => void;
   onServerState(cb: (s: unknown) => void): () => void;
   onMenuOpen(cb: () => void): () => void;
@@ -114,7 +116,7 @@ const api: Api = {
     return () => ipcRenderer.off('capture-done', h);
   },
   onNotice: (cb) => {
-    const h = (_e: unknown, n: { text: string }) => cb(n);
+    const h = (_e: unknown, n: NoticePayload) => cb(n);
     ipcRenderer.on('notice', h);
     return () => ipcRenderer.off('notice', h);
   },

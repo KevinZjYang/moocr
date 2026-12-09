@@ -5,6 +5,8 @@ export {
   groupLines,
   orderLines,
   dropMarginalLines,
+  isMarginalLine,
+  stripMarginal,
   segmentParagraphs,
   type RawTextItem,
   type ParagraphBlock,

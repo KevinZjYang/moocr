@@ -5,7 +5,7 @@
  * 双栏页的内容流顺序还可能左右交错。这里做的是最保守的重建：
  * 只按 baseline 聚行、按间隙补空格、按行距与标点切段，双栏才重排。
  */
-import type { TextLine } from './types.ts';
+import type { PageText, TextLine } from './types.ts';
 
 export interface RawTextItem {
   text: string;
@@ -161,22 +161,62 @@ export function orderLines(lines: TextLine[], pageWidth: number): TextLine[] {
 const SENTENCE_END = /[。．.！!？?；;：:…][」』”’"')）\]]?$/;
 
 /**
- * 页眉页脚：页面上下边缘、短、且**像页码**的行直接丢掉。
- * 只认 1–3 位数字与带装饰的页码（`- 7 -` / `第 7 页`）：四位数多半是年份（「2024」），
- * 不能当页码删；页眉书名一律保留。
+ * 页眉页脚：页面上下边缘、且**像页码/版权行**的文字直接丢掉。
+ *
+ * 判定分两档长度：
+ *   - 短行（≤24）认页码的各种写法：`7`、`- 7 -`、`7 / 10`、`Page 7 of 10`、
+ *     `第 7 页 共 10 页`、`- vii -`、`VII`；
+ *   - 版权行放宽到 120 字：`©` / `Copyright` / `版权所有` 开头的整行本来就是页脚。
+ * 四位数不认作页码 —— 页边的「2024」多半是年份；页眉书名也一律保留。
  */
+const MARGIN_BAND = 0.07;
+const MARGINAL_MAX = 24;
+const COPYRIGHT_MAX = 120;
+
+const PAGE_NUMBER = /^[\s\-–—·.()\[\]]*\d{1,3}[\s\-–—·.()\[\]]*$/u;
+/** `7 / 10`、`7／10` */
+const PAGE_OF = /^[\s\-–—·.()\[\]]*\d{1,4}\s*[/／]\s*\d{1,4}[\s\-–—·.()\[\]]*$/u;
+/** `Page 7`、`Page 7 of 10` */
+const PAGE_WORD = /^page\s*\d{1,4}(?:\s*(?:of|[/／])\s*\d{1,4})?$/iu;
+/** `第 7 页`、`第 7 页 共 10 页` */
+const CN_PAGE = /^第\s*\d{1,4}\s*页(?:\s*[/／,，]?\s*共\s*\d{1,4}\s*页)?$/u;
+/** 罗马数字页码：`VII`，以及带装饰的 `- vii -` / `(vii)`（不加装饰的单个拉丁词会误伤正文） */
+const ROMAN_UPPER = /^[IVXLCDM]{1,7}$/;
+const ROMAN_DECORATED = /^[-–—·.(\[]\s*[ivxlcdm]{1,7}\s*[-–—·.)\]]$/iu;
+const COPYRIGHT = /^(?:©|\(c\)|copyright\b|all rights reserved\b|版权所有|本页版权)/iu;
+
+/** 这一行是不是页眉页脚（页码的常见写法与版权行） */
+export function isMarginalLine(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (t.length <= MARGINAL_MAX) {
+    if (PAGE_NUMBER.test(t) || PAGE_OF.test(t) || PAGE_WORD.test(t) || CN_PAGE.test(t)) return true;
+    if (ROMAN_UPPER.test(t) || ROMAN_DECORATED.test(t)) return true;
+  }
+  return t.length <= COPYRIGHT_MAX && COPYRIGHT.test(t);
+}
+
 export function dropMarginalLines(lines: TextLine[], pageHeight: number): TextLine[] {
   if (pageHeight <= 0) return lines;
-  const pageNumberish = /^[\s\-–—·.()\[\]]*\d{1,3}[\s\-–—·.()\[\]]*$/u;
-  const decorated = /^第\s*\d{1,4}\s*页$|^page\s*\d{1,4}$/iu;
   return lines.filter((l) => {
-    const nearTop = l.y > pageHeight * 0.93;
-    const nearBottom = l.y < pageHeight * 0.07;
+    const nearTop = l.y > pageHeight * (1 - MARGIN_BAND);
+    const nearBottom = l.y < pageHeight * MARGIN_BAND;
     if (!nearTop && !nearBottom) return true;
-    const text = l.text.trim();
-    if (text.length > 24) return true;
-    return !(pageNumberish.test(text) || decorated.test(text));
+    return !isMarginalLine(l.text);
   });
+}
+
+/**
+ * 在构造 PageStructure 之前清一次页眉页脚。
+ *
+ * 原来只有正文拼装（fill.ts）调 dropMarginalLines，标题推断与图注配对拿到的仍是未清洗的行，
+ * 于是一条大字号的页眉会进标题候选、一条页脚版权行会被当成图注 —— 三条消费者必须在
+ * 同一个源头上共享同一份「干净的行」（capability-gaps G4）。
+ */
+export function stripMarginal(page: PageText): PageText {
+  if (!page.hasTextLayer || page.lines.length === 0) return page;
+  const lines = dropMarginalLines(page.lines, page.pageHeight);
+  return lines.length === page.lines.length ? page : { ...page, lines };
 }
 
 export interface ParagraphBlock {

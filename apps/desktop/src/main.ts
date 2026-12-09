@@ -14,6 +14,7 @@ import {
   type RunningServer,
 } from '../../../packages/inference/src/server.ts';
 import { RuntimeService, appRoot } from './runtime-service.ts';
+import { noticePayload } from './ipc-contract.ts';
 import type { ComponentId, RuntimeStatus } from '../../../packages/runtime/src/index.ts';
 import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../../../packages/exporters/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
@@ -92,14 +93,27 @@ function isConnectionLoss(msg: string): boolean {
 }
 
 /**
- * 单页识别 + 崩溃自愈：sidecar 挂了就拉起来重跑这一页（只重试一次）。
- * 端口固定，所以 baseUrl 不用改。
+ * 单页请求超时（消息来自 packages/inference/src/server.ts 的 `请求超时 Nms`）。
+ *
+ * 与连接断开不是一回事：sidecar 还活着，只是这一页（大图、密集公式、首次着色器编译）
+ * 在时限内没跑完。原来超时不在自愈判据里，于是跑得最久的那一页反而被直接记成失败，
+ * 而同一页若是 sidecar 挂了却会自动重跑（capability-gaps G10）。
+ */
+function isTimeout(msg: string): boolean {
+  return /请求超时|超时|timeout|timed out|ETIMEDOUT|AbortError/i.test(msg);
+}
+
+/**
+ * 单页识别 + 自愈（每类只重试一次）。
+ *
+ * 两条分支的代价不一样：连接断开要重启 sidecar 再跑，超时只需放宽时限重跑。
  */
 async function runPageResilient(req: PageRequest): Promise<PageResult> {
   try {
     return await runPage(req);
   } catch (e) {
     const msg = (e as Error).message ?? '';
+    if (isTimeout(msg)) return retryAfterTimeout(req, msg);
     if (!isConnectionLoss(msg)) throw e;
     const preset = activePreset ?? 'standard';
     const par = Math.max(1, activeParallel);
@@ -110,8 +124,32 @@ async function runPageResilient(req: PageRequest): Promise<PageResult> {
       activeParallel = 0;
     }
     await ensureServer(preset, par);
-    send('notice', { kind: 'warn', text: '推理服务中断，已重启并重试该页' });
+    send('notice', noticePayload('warn', '推理服务中断，已重启并重试该页'));
     return await runPage(req);
+  }
+}
+
+/**
+ * 超时自愈：时限放宽一倍，重跑这一次。
+ *
+ * 不重启 sidecar —— 超时说明它还在算，重启只会把已经算掉的那十几分钟一起丢掉；
+ * 放宽后仍失败就把错误抛出去，由调用方记成这一页失败（不再无限重试）。
+ * 放宽的倍数与原因写进 warnings，结果区能看到这一页是怎么跑出来的。
+ */
+async function retryAfterTimeout(req: PageRequest, cause: string): Promise<PageResult> {
+  const base = req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : 900_000;
+  const budget = Math.min(base * 2, 3_600_000);
+  send('notice', noticePayload('warn', `有一页识别超时（${cause}），已把时限放宽到 ${Math.round(budget / 1000)} 秒重试`));
+  try {
+    const res = await runPage({ ...req, timeoutMs: budget });
+    return {
+      ...res,
+      warnings: [...res.warnings, `首次在 ${Math.round(base / 1000)} 秒内没跑完，放宽时限后重试成功`],
+    };
+  } catch (e) {
+    // 第二次仍失败：把「已经重试过」写进错误里，否则用户只看到一条超时，
+    // 会以为管线直接放弃了这一页
+    throw new Error(`${(e as Error).message}（已放宽到 ${Math.round(budget / 1000)} 秒重试一次，仍未完成）`);
   }
 }
 
@@ -576,7 +614,7 @@ ipcMain.handle('claim-argv', () => {
 ipcMain.handle('cache-stats', () => resultCache().stats());
 ipcMain.handle('cache-clear', () => {
   const n = resultCache().clear();
-  send('notice', { kind: 'info', text: `已清空 ${n} 条识别缓存` });
+  send('notice', noticePayload('info', `已清空 ${n} 条识别缓存`));
   return { cleared: n };
 });
 
@@ -612,7 +650,14 @@ async function warmServer(): Promise<void> {
   try {
     await ensureServer(activePreset ?? 'standard', activeParallel || 1);
   } catch (e) {
-    send('notice', { level: 'warn', message: `推理服务预热失败：${(e as Error).message}` });
+    // 这一刻起每一步识别都会失败，必须说清楚「怎么补救」而不是只报错
+    send(
+      'notice',
+      noticePayload(
+        'error',
+        `推理服务预热失败：${(e as Error).message}。请打开「运行时」重新下载或导入权重，再重试识别。`
+      )
+    );
   }
 }
 
@@ -711,7 +756,7 @@ ipcMain.handle('menu-action', async (_e, action: string) => {
       break;
     case 'clear-cache': {
       const n = resultCache().clear();
-      send('notice', { kind: 'info', text: `已清空 ${n} 条识别缓存` });
+      send('notice', noticePayload('info', `已清空 ${n} 条识别缓存`));
       break;
     }
     case 'quit':
@@ -784,7 +829,7 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     // 全局热键：主窗不在前台也要能截
     if (!globalShortcut.register(CAPTURE_HOTKEY, () => void runCapture())) {
-      send('notice', { text: `热键 ${CAPTURE_HOTKEY} 注册失败（可能被别的程序占用）` });
+      send('notice', noticePayload('warn', `热键 ${CAPTURE_HOTKEY} 注册失败（可能被别的程序占用）`));
     }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

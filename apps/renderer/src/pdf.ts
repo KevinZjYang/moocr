@@ -20,6 +20,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   detectRegions,
   extractPageText,
+  stripMarginal,
   type PageText,
   type Rect,
   type RegionKind,
@@ -83,6 +84,21 @@ export interface RenderPdfOptions {
   textLayer?: boolean;
   /** 是否抽内嵌图片，默认 true */
   structure?: boolean;
+  /**
+   * 文档总页数与实际上限的对照，拿到 document 后立刻回调一次。
+   * 200 页是防御性上限，但截断不能是静默的：调用方要据此告诉用户
+   * 「共 N 页，只载入了前 M 页」（capability-gaps G2）。
+   */
+  onDocumentInfo?: (info: PdfDocumentInfo) => void;
+}
+
+export interface PdfDocumentInfo {
+  /** 文档真实总页数 */
+  totalPages: number;
+  /** 本次实际渲染的页数 */
+  renderedPages: number;
+  /** 是否因为 maxPages 截断 */
+  truncated: boolean;
 }
 
 /** pdfjs 的 ImageKind：2=RGB 24bpp，3=RGBA 32bpp */
@@ -155,6 +171,7 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
     maxPages = 200,
     textLayer = true,
     structure = true,
+    onDocumentInfo,
   } = opts;
   const imageOpts = {
     imageXObjectCode: pdfjs.OPS.paintImageXObject,
@@ -166,6 +183,7 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
   // isEvalSupported:false —— 渲染进程 CSP 禁止 eval，pdfjs 会退回解释器
   const doc = await pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: true }).promise;
   const total = Math.min(doc.numPages, maxPages);
+  onDocumentInfo?.({ totalPages: doc.numPages, renderedPages: total, truncated: doc.numPages > total });
   const out: PdfPageImage[] = [];
 
   for (let n = 1; n <= total; n++) {
@@ -198,24 +216,29 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
         }))
       : { hasTextLayer: false, pageWidth: base.width, pageHeight: base.height, lines: [], rules: [] };
 
+    // 页眉页脚在这里一次清掉，再做区域检测与结构构造：
+    // 正文（fill）、标题推断（headings）、图注配对（figures）必须共享同一份干净的行，
+    // 否则页脚会进大纲、页眉会顶掉图注（capability-gaps G4）。
+    const cleanText = stripMarginal(pageText);
+
     const crops: PdfCrop[] = [];
-    if (textLayer && pageText.hasTextLayer) {
-      for (const region of detectRegions(pageText)) {
+    if (textLayer && cleanText.hasTextLayer) {
+      for (const region of detectRegions(cleanText)) {
         const cropped = cropRegion(canvas, viewport, region.rect);
         if (cropped) crops.push({ kind: region.kind, rect: region.rect, dataUrl: cropped });
       }
     }
 
     // 内嵌图片抽不出来不该让这一页失败：extractImages 内部已兜底成空数组
-    const images = structure ? await extractImages(page, pageText, imageOpts) : [];
+    const images = structure ? await extractImages(page, cleanText, imageOpts) : [];
 
     const rendered: PdfPageImage = {
       pageNo: n,
       dataUrl: canvas.toDataURL('image/jpeg', quality),
       width: canvas.width,
       height: canvas.height,
-      structure: withImages(pageText, images),
-      textLayer: pageText,
+      structure: withImages(cleanText, images),
+      textLayer: cleanText,
       crops,
     };
     out.push(rendered);

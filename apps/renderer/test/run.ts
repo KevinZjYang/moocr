@@ -5,6 +5,7 @@
 import {
   exportName,
   exportPages,
+  exportRangeNote,
   flattenAll,
   flattenVisible,
   groupSelection,
@@ -239,6 +240,26 @@ console.log('export');
   eq('多文件选中按页数命名', exportName(groups, twoGroups), 'moocr-2pages');
   eq('多文件全部按页数命名', exportName(groups, all), 'moocr-3pages');
   eq('只导出选中里的已完成页', exportPages(groups, 'selection', new Set(['C:\\a.pdf#1', 'C:\\b.pdf#1'])).length, 1);
+}
+
+// ── 导出范围提示（G2） ─────────────────────────────────────────
+console.log('exportRangeNote');
+{
+  const truncated = group('C:\\big.pdf', [donePage('C:\\big.pdf', 1), donePage('C:\\big.pdf', 2)], {
+    totalPages: 300,
+    truncated: true,
+  });
+  const whole = group('C:\\small.pdf', [donePage('C:\\small.pdf', 1), donePage('C:\\small.pdf', 2)], { totalPages: 2 });
+  const groups = [truncated, whole];
+
+  const partial = exportPages([truncated], 'all', new Set<string>());
+  eq('截断时带上「共 N 页中的 M 页」', exportRangeNote([truncated], partial), '（共 300 页中的 2 页）');
+  const full = exportPages([whole], 'all', new Set<string>());
+  eq('导全了就不加范围说明', exportRangeNote([whole], full), '');
+  const imageOnly = group('C:\\a.png', [donePage('C:\\a.png', undefined)]);
+  eq('图片没有总页数，不加说明', exportRangeNote([imageOnly], exportPages([imageOnly], 'all', new Set<string>())), '');
+  const mixed = exportPages(groups, 'selection', new Set(['C:\\big.pdf#1', 'C:\\small.pdf#1']));
+  eq('跨文件导出不加说明', exportRangeNote(groups, mixed), '');
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

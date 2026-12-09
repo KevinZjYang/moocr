@@ -2,7 +2,7 @@
  * textlayer 单测：不联网、不碰真实 pdfjs，全部用纯数据与假页面对象。
  *   node packages/textlayer/test/run.ts
  */
-import { groupLines, orderLines, dropMarginalLines, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
+import { groupLines, orderLines, dropMarginalLines, isMarginalLine, stripMarginal, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
 import { checkTextLayer, isBadLine } from '../src/gate.ts';
 import { detectTables, detectFormulas, detectRegions, looksLikeFormula, linesInRect, dedupeRegions } from '../src/regions.ts';
 import { assemblePage, paragraphText } from '../src/fill.ts';
@@ -134,6 +134,26 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('页眉书名保留', kept.includes('页眉书名'));
 }
 
+{
+  // G4：原来漏掉的页脚形态
+  const footers = ['7 / 10', 'Page 7', 'Page 7 of 10', '第 7 页 共 10 页', '- vii -', 'VII', 'Copyright © 2024 某某出版社 版权所有'];
+  for (const f of footers) check(`页脚「${f}」被丢掉`, isMarginalLine(f));
+  const keep = ['2024', '页眉书名', '第七章　总则', 'civil'];
+  for (const k of keep) check(`「${k}」不当作页脚`, !isMarginalLine(k));
+
+  const page = pageOf([
+    line('7 / 10', 300, 20, 9, 30),
+    line('正文第一行', 100, 400, 10, 60),
+    line('正文第二行', 100, 386, 10, 60),
+  ]);
+  const stripped = stripMarginal(page);
+  check('stripMarginal 去掉页脚', !stripped.lines.some((l) => l.text === '7 / 10'), stripped.lines.map((l) => l.text));
+  eq('stripMarginal 保留正文行数', stripped.lines.length, 2);
+  eq('stripMarginal 不改页面尺寸', stripped.pageHeight, page.pageHeight);
+  const noLayer = { hasTextLayer: false, pageWidth: 0, pageHeight: 0, lines: [], rules: [] };
+  check('无文本层页不被改写成新对象', stripMarginal(noLayer) === noLayer);
+}
+
 // ---------------------------------------------------------------- 切段
 {
   const lines = [
@@ -237,6 +257,9 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('多符号判为公式', looksLikeFormula(line('∑ ∫ x dx', 100, 700)));
   check('普通正文不是公式', !looksLikeFormula(line('这是一段普通的中文正文内容。', 100, 700, 10, 200)));
   check('带汉字的短行不是公式', !looksLikeFormula(line('价格 ≥ 5 元', 100, 700, 10, 60)));
+  // G1：符号再多，只要这行是正文，就不能整行当公式
+  check('带不等式的正文句不是公式', !looksLikeFormula(line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200)));
+  check('数学字体也挡不住正文（汉字优先）', !looksLikeFormula({ ...line('当 x ≤ 5 时取大值', 100, 700, 10, 120), fontKey: 'ABCDEF+CambriaMath' }));
 
   const formulas = detectFormulas(
     pageOf([line('E = mc²', 100, 700, 10, 60), line('∫₀^∞ e^{-x²} dx = √π/2', 100, 688, 10, 180), line('正文', 100, 650, 10, 30)])
@@ -244,6 +267,14 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('相邻公式行合成 1 个区域', formulas.length, 1);
   const r = formulas[0];
   check('区域上下沿覆盖两行的 baseline', r.y <= 688 && r.y + r.height >= 700, r);
+
+  // G1 验收：正文里夹着不等式的整行，不得被当成公式区域裁走
+  const bodyWithFormula = pageOf([
+    line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200),
+    line('多符号正文行也不该进公式区域', 100, 686, 10, 200),
+  ]);
+  eq('正文行不产生公式区域', detectFormulas(bodyWithFormula).length, 0);
+  eq('detectRegions 不裁正文行', detectRegions(bodyWithFormula).length, 0);
 }
 
 // ---------------------------------------------------------------- 行归属
@@ -299,7 +330,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
     line('表后的正文。', 100, 640, 10, 120),
   ]);
   const dup = assemblePage(mixed, [
-    { kind: 'table', rect: { x: 110, y: 670, width: 200, height: 40 }, replacement: '<table><tr><td>x</td></tr></table>', ok: true },
+    { kind: 'table', rect: { x: 110, y: 670, width: 200, height: 40 }, replacement: '<table><tr><td>甲</td></tr></table>', ok: true },
   ]);
   eq('框内三行全部被认领', dup.applied.tables, 1);
   check('替换后不再出现表格内的原始文字', !dup.markdown.includes('单元格一') && !dup.markdown.includes('中等长度'), dup.markdown);
@@ -309,6 +340,23 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
     { kind: 'formula', rect: { x: 96, y: 694, width: 76, height: 20 }, replacement: 'E = mc^{2}', ok: true },
   ]);
   check('公式包进 $$', formula.markdown.includes('$$') && formula.markdown.includes('E = mc^{2}'), formula.markdown);
+
+  // G1 验收：区域盖到了正文行，而回填是纯 LaTeX —— 必须放弃替换，不能把汉字吞掉
+  const bodyLine = pageOf([line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200)]);
+  const swallowed = assemblePage(bodyLine, [
+    { kind: 'formula', rect: { x: 96, y: 690, width: 210, height: 20 }, replacement: 'x \\le 5 \\land y \\ge 3', ok: true },
+  ]);
+  check('会吞掉正文的替换被拒，整句汉字保留', swallowed.markdown.includes('当 x ≤ 5 且 y ≥ 3 时取大值'), swallowed.markdown);
+  eq('被拒的替换不计入公式数', swallowed.applied.formulas, 0);
+  eq('被拒的替换计入失败', swallowed.applied.failed, 1);
+  check('被拒时给出 warning', swallowed.warnings.some((w) => w.includes('含正文')), swallowed.warnings);
+  check('被拒时不出现 $$ 包裹', !swallowed.markdown.includes('$$'), swallowed.markdown);
+
+  // 反过来：无汉字的纯公式区域照旧替换，保护不能误伤正常路径
+  const pure = assemblePage(pageOf([line('x ≤ 5', 100, 700, 10, 50)]), [
+    { kind: 'formula', rect: { x: 96, y: 694, width: 60, height: 20 }, replacement: 'x \\le 5', ok: true },
+  ]);
+  eq('无汉字的区域照旧被替换', pure.applied.formulas, 1);
 }
 
 // ---------------------------------------------------------------- 区域汇总
