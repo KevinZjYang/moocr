@@ -25,6 +25,10 @@ export interface UpdateInfo {
 
 const DEFAULT_REPO = 'KevinZjYang/moocr';
 
+/** 开源项目的两个固定地址：界面上要给用户看得见、点得到（不接收渲染层传入的任意 URL） */
+export const PROJECT_URL = `https://github.com/${DEFAULT_REPO}`;
+export const RELEASES_URL = `https://github.com/${DEFAULT_REPO}/releases/latest`;
+
 /** 下载完的安装包：`sha256` 是本地实算值，用来和 Release 上的 digest 对账 */
 export interface DownloadedUpdate {
   path: string;

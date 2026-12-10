@@ -50,7 +50,7 @@ import './runtime-panel.css';
 type ServerState = { state: string; preset?: string; message?: string; imageMaxTokens?: number };
 /** 提示分级：主进程统一发 { kind, text }，渲染层按 kind 走不同底色（capability-gaps G3） */
 type NoticeKind = 'info' | 'warn' | 'error';
-type Notice = { kind?: NoticeKind; text: string; path?: string };
+type Notice = { kind?: NoticeKind; text: string; path?: string; action?: 'open-project' | 'open-releases' };
 
 const TASK_LABELS: Record<string, string> = {
   document: '整页文档',
@@ -1180,12 +1180,12 @@ export default function App(): JSX.Element {
   // 主进程的提示一律走 { kind, text }；缺 text 的载荷在这里挡掉，
   // 否则界面上只会闪一条空白的黄条（G3 的原始形态）
   useEffect(() => {
-    const off = api.onNotice((n: { kind?: NoticeKind; text?: string }) => {
+    const off = api.onNotice((n: { kind?: NoticeKind; text?: string; action?: 'open-project' | 'open-releases' }) => {
       if (!n || !n.text) {
         console.warn('notice 载荷缺少 text', n);
         return;
       }
-      setNotice({ kind: n.kind ?? 'warn', text: n.text });
+      setNotice({ kind: n.kind ?? 'warn', text: n.text, action: n.action });
     });
     return off;
   }, []);
@@ -1789,6 +1789,11 @@ export default function App(): JSX.Element {
           {notice.path && (
             <button className="inline-action" onClick={() => void api.reveal(notice.path)}>
               打开所在文件夹
+            </button>
+          )}
+          {notice.action && (
+            <button className="inline-action" onClick={() => void api.menuAction(notice.action!)}>
+              {notice.action === 'open-releases' ? '打开发布页' : '打开项目主页'}
             </button>
           )}
           <button className="inline-action" onClick={() => setNotice(null)}>

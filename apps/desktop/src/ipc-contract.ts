@@ -70,10 +70,16 @@ export const PUSH_CHANNELS = [
 export const NOTICE_KINDS = ['info', 'warn', 'error'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
+/** 提示里可以带的动作：只允许打开这两个固定页面，不接受渲染层传入任意 URL */
+export const NOTICE_ACTIONS = ['open-project', 'open-releases'] as const;
+export type NoticeAction = (typeof NOTICE_ACTIONS)[number];
+
 /** 提示载荷：只有一个形状，收发两侧都认它 */
 export interface NoticePayload {
   kind: NoticeKind;
   text: string;
+  /** 可选的「去看一眼」按钮：开源项目主页 / 发布页 */
+  action?: NoticeAction;
 }
 
 /**
@@ -82,8 +88,12 @@ export interface NoticePayload {
  * 原来五处通知各发各的形状（`{kind,text}` / `{text}` / `{level,message}`），
  * 渲染层只读 `text`，于是最该被看见的那条（预热失败）渲染成空字符串。
  */
-export function noticePayload(kind: NoticeKind, text: string): NoticePayload {
-  return { kind, text };
+export function noticePayload(
+  kind: NoticeKind,
+  text: string,
+  extra?: { action?: NoticeAction }
+): NoticePayload {
+  return extra?.action ? { kind, text, action: extra.action } : { kind, text };
 }
 
 /** 载荷是否合规：渲染层用它兜底，测试用它断言「非法形状必须被拒」 */
@@ -91,5 +101,6 @@ export function isNoticePayload(payload: unknown): payload is NoticePayload {
   if (!payload || typeof payload !== 'object') return false;
   const p = payload as Partial<NoticePayload>;
   if (typeof p.text !== 'string' || p.text.trim() === '') return false;
+  if (p.action !== undefined && !(NOTICE_ACTIONS as readonly string[]).includes(p.action)) return false;
   return typeof p.kind === 'string' && (NOTICE_KINDS as readonly string[]).includes(p.kind);
 }

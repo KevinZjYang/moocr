@@ -81,6 +81,10 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
     items: [
       { label: '运行时与模型…', action: 'runtime' },
       { kind: 'sep' },
+      // 开源项目的地址直接露在菜单里：检查更新失败时用户至少能自己去看
+      { label: '项目主页（GitHub）', action: 'open-project' },
+      { label: '发布页（下载与更新）', action: 'open-releases' },
+      { kind: 'sep' },
       { label: '关于墨客', action: 'about' },
     ],
   },

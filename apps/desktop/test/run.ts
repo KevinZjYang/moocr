@@ -16,6 +16,7 @@ import {
   RECEIVE_CHANNELS,
   PUSH_CHANNELS,
   NOTICE_KINDS,
+  NOTICE_ACTIONS,
   isNoticePayload,
   noticePayload,
 } from '../src/ipc-contract.ts';
@@ -112,6 +113,20 @@ console.log('notice 载荷');
   check('缺 kind 的 { text } 被拒', !isNoticePayload({ text: '只有文本' }));
   check('空 text 被拒', !isNoticePayload({ kind: 'warn', text: '   ' }));
   check('非对象被拒', !isNoticePayload(null) && !isNoticePayload('notice'));
+
+  // 「去看一眼」按钮只允许这两个固定页面：渲染层不能借它打开任意 URL
+  for (const action of NOTICE_ACTIONS) {
+    check(`action「${action}」可用`, isNoticePayload(noticePayload('info', 'x', { action })));
+  }
+  check(
+    '未知 action 被拒',
+    !isNoticePayload({ kind: 'info', text: 'x', action: 'open-anything' }),
+    '否则渲染层能顺带打开任意地址'
+  );
+  check(
+    '不带 action 时载荷不多出键',
+    JSON.stringify(Object.keys(noticePayload('info', 'x')).sort()) === '["kind","text"]'
+  );
 
   for (const kind of NOTICE_KINDS) check(`kind「${kind}」可用`, isNoticePayload(noticePayload(kind, 'x')));
 

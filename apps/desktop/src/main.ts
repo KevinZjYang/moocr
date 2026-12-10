@@ -47,7 +47,15 @@ import {
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import { clearSession, readSession, writeSession, type SessionSnapshot } from './session-store.ts';
 import { limitCaptures, limitPastes, pruneCacheDir } from './housekeeping.ts';
-import { checkForUpdate, downloadUpdate, verifyDigest, type DigestVerdict, type UpdateInfo } from './updater.ts';
+import {
+  checkForUpdate,
+  downloadUpdate,
+  verifyDigest,
+  PROJECT_URL,
+  RELEASES_URL,
+  type DigestVerdict,
+  type UpdateInfo,
+} from './updater.ts';
 
 const PRESETS: Record<string, number> = {
   fast: 1024,
@@ -701,13 +709,23 @@ async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateI
   refreshTray();
 
   // 查不成必须与「已是最新」分开说：早先两者都显示「已是最新版本」，
-  // 用户以为检查过了，其实一次都没连上 GitHub
+  // 用户以为检查过了，其实一次都没连上 GitHub。地址要给出来，让人能自己去看。
   if (res.kind === 'failed') {
-    send('notice', noticePayload('error', `检查更新失败：${res.reason}`));
+    send(
+      'notice',
+      noticePayload('error', `检查更新失败：${res.reason}。可直接去发布页看：${RELEASES_URL}`, {
+        action: 'open-releases',
+      })
+    );
     return { ok: false, error: res.reason };
   }
   if (res.kind === 'no-releases') {
-    send('notice', noticePayload('info', `这个仓库还没有发布版本（当前 ${current}）`));
+    send(
+      'notice',
+      noticePayload('info', `这个仓库还没有发布版本（当前 ${current}）。项目主页：${PROJECT_URL}`, {
+        action: 'open-project',
+      })
+    );
     return { ok: true, update: null };
   }
   if (res.kind === 'current') {
@@ -1585,8 +1603,15 @@ ipcMain.handle('menu-action', async (_e, action: string) => {
       quitting = true;
       app.quit();
       break;
+    // 开源项目的固定地址：参数不接受，渲染层只能触发、不能指定 URL
+    case 'open-project':
+      await shell.openExternal(PROJECT_URL);
+      break;
+    case 'open-releases':
+      await shell.openExternal(RELEASES_URL);
+      break;
     case 'about': {
-      await dialog.showMessageBox(w, {
+      const r = await dialog.showMessageBox(w, {
         type: 'info',
         title: '关于墨客',
         message: '墨客 moocr',
@@ -1595,10 +1620,18 @@ ipcMain.handle('menu-action', async (_e, action: string) => {
           '模型 Xiaomi-OCR-0（0.87B，Apache-2.0）',
           '推理 llama.cpp Vulkan 后端，全程本地运行',
           '',
+          `项目主页：${PROJECT_URL}`,
+          `发布页：${RELEASES_URL}`,
+          '',
           `Electron ${process.versions.electron} · Node ${process.versions.node}`,
         ].join('\n'),
-        buttons: ['好'],
+        buttons: ['项目主页', '发布页', '好'],
+        defaultId: 2,
+        cancelId: 2,
+        noLink: true,
       });
+      if (r.response === 0) await shell.openExternal(PROJECT_URL);
+      if (r.response === 1) await shell.openExternal(RELEASES_URL);
       break;
     }
     default:
