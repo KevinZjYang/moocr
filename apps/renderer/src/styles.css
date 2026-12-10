@@ -232,6 +232,32 @@ select {
   white-space: nowrap;
 }
 
+/* GitHub 图标：标题栏左侧是可拖拽区，按钮必须自己退出拖拽，否则点不动 */
+.tb-gh {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: 0.12s;
+}
+.tb-gh:hover {
+  color: var(--text);
+  background: var(--panel-3);
+}
+.tb-gh:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* ── toolbar ─────────────────────────────────────────────── */
 .toolbar {
   display: flex;
