@@ -61,11 +61,11 @@ const TASK_LABELS: Record<string, string> = {
 };
 
 const PRESET_HINTS: Record<string, string> = {
-  auto: '自动 · 每页按自身特征挑档（G13）',
-  fast: '1024 token · 印刷体轻页',
-  standard: '2560 token · 默认',
-  accurate: '6144 token · 手写/小字',
-  extreme: '12288 token · 极密排',
+  auto: '按页自动',
+  fast: '轻页 1024',
+  standard: '默认 2560',
+  accurate: '手写/小字 6144',
+  extreme: '密排 12288',
 };
 
 const api = (window as unknown as { moocr: Record<string, any> }).moocr;
@@ -1607,10 +1607,10 @@ export default function App(): JSX.Element {
               title="实测：短页并发无收益（固定开销主导），长输出/大页才有 1.6 倍左右；自动 = 主进程按页复杂度分桶"
             >
               {/* 0 是主进程约定的「自动」：槽位按上限开，实际并发由分桶决定（G16） */}
-              <option value={0}>自动 — 按页复杂度分档</option>
+              <option value={0}>自动</option>
               <option value={1}>1 — 默认</option>
-              <option value={2}>2 — 大页/长表格</option>
-              <option value={4}>4 — 大批量大页，约 8G 显存</option>
+              <option value={2}>2 — 大页</option>
+              <option value={4}>4 — 批量大页</option>
             </select>
           </label>
 
@@ -1715,15 +1715,15 @@ export default function App(): JSX.Element {
               </div>
             )}
           </div>
-        </div>
 
-        <div className="server-group">
-          {batch && (
-            <span className="batch">
-              识别中 {batch.done.size}/{batch.keys.length}
-              {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
-            </span>
-          )}
+          {/* 右侧聚合：和左边同处一个可换行容器，空间够就排一行，不够才整体换行 */}
+          <div className="server-group">
+            {batch && (
+              <span className="batch">
+                识别中 {batch.done.size}/{batch.keys.length}
+                {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
+              </span>
+            )}
           {/* 搜索与跳页（G21）：几百页里找「附件 A」不必狂按方向键 */}
           <span className="find">
             <input
@@ -1775,6 +1775,7 @@ export default function App(): JSX.Element {
             {server.state === 'starting' && (server.message ?? '加载模型…')}
             {server.state === 'restarting' && '切换预设，重启服务…'}
             {server.state === 'ready' && `服务就绪 · ${server.preset}`}
+          </div>
           </div>
         </div>
       </header>

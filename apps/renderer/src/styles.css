@@ -237,9 +237,11 @@ select {
   display: flex;
   align-items: center;
   gap: 16px;
-  height: 54px;
-  flex: 0 0 54px;
-  padding: 0 14px;
+  /* 控件会随功能增加（搜索、跳页、缓存、服务状态…），高度必须能长：
+     固定 54px 时它们会被压成竖排文字，是这一版实际踩到的坑 */
+  min-height: 54px;
+  flex: 0 0 auto;
+  padding: 6px 14px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
@@ -271,7 +273,16 @@ select {
 .controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  row-gap: 8px;
   gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 任何控件都不许被压窄：宁可换行，也不要让「任务」「预设」竖着排 */
+.controls > * {
+  flex: 0 0 auto;
 }
 
 .controls label {
@@ -280,6 +291,7 @@ select {
   gap: 6px;
   color: var(--muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .controls select {
@@ -303,6 +315,8 @@ select {
   padding: 6px 13px;
   cursor: pointer;
   transition: 0.12s;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .controls button:hover:not(:disabled) {
@@ -1322,6 +1336,7 @@ pre.json {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex: 0 0 auto;
 }
 .find input {
   background: var(--panel-2);
@@ -1334,10 +1349,11 @@ pre.json {
   outline: none;
 }
 .find input[type='search'] {
-  width: 168px;
+  /* 1440 宽时工具栏刚好容纳一行，再宽就会把右侧聚合块挤到第二行 */
+  width: 138px;
 }
 .find input.jump {
-  width: 74px;
+  width: 62px;
 }
 .find input:focus {
   border-color: var(--accent);
