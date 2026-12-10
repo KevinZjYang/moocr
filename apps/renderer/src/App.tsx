@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // React 19 把 JSX 命名空间挪进了 react 模块，全局 JSX 不再存在（G25）
 import type { JSX } from 'react';
+import type { PerfSample } from '../../desktop/src/perf.ts';
 import { FileTree } from './FileTree';
 import { MenuBar, type ThemeMode } from './MenuBar';
 import { PreviewStack, ResultStack } from './PageStack';
@@ -76,6 +77,16 @@ function mb(bytes: number | undefined): string {
   const m = (bytes ?? 0) / 1024 / 1024;
   if (m <= 0) return '0 MB';
   return m >= 10 ? `${Math.round(m)} MB` : `${m.toFixed(1)} MB`;
+}
+
+/** 字节 → GB（内存占用；MB 在这个量级上没有可读性） */
+function gb(bytes: number | undefined): string {
+  return `${((bytes ?? 0) / 1024 / 1024 / 1024).toFixed(1)} GB`;
+}
+
+/** 占用接近顶格才提醒：OCR 期间 CPU/GPU 打满本来就是正常的，不该天天见黄 */
+function perfTone(pct: number | null): string {
+  return pct !== null && pct >= 90 ? 'hot' : '';
 }
 
 /**
@@ -179,6 +190,8 @@ export default function App(): JSX.Element {
   } | null>(null);
   /** 框选识别模式（G14）：值为要识别的类型，null = 关 */
   const [regionTask, setRegionTask] = useState<'table' | 'formula' | null>(null);
+  /** 整机占用（状态栏）：主进程约 2 秒推一次；读不到 GPU 时 gpu 为 null */
+  const [perf, setPerf] = useState<PerfSample | null>(null);
   /** 会话里有结果因为体积超限被丢掉（G20）：提示用户需要重跑 */
   const [sessionNote, setSessionNote] = useState<string | null>(null);
 
@@ -804,6 +817,7 @@ export default function App(): JSX.Element {
         text: `正在下载更新 ${mb(p.received)} MB${p.total ? ` / ${mb(p.total)} MB` : ''}…`,
       });
     });
+    const offG = api.onPerf((s: PerfSample) => setPerf(s));
     return () => {
       offA();
       offB();
@@ -811,6 +825,7 @@ export default function App(): JSX.Element {
       offD();
       offE();
       offF();
+      offG();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1987,6 +2002,30 @@ export default function App(): JSX.Element {
           </span>
         )}
         <span className="statusbar-spacer" />
+        {/* 占用情况：OCR 是重活，用户需要一眼看出卡在 CPU、GPU 还是内存上 */}
+        {perf && (
+          <span className="perf" title="整机占用，约 2 秒刷新一次">
+            <span className={perfTone(perf.cpu)} title="整机 CPU 占用">
+              CPU {perf.cpu === null ? '—' : `${perf.cpu}%`}
+            </span>
+            <span
+              className={perfTone(perf.gpu)}
+              title={
+                perf.gpu === null
+                  ? '读不到 GPU 占用（需要 Windows 的 GPU 引擎计数器，且窗口可见时才采样）'
+                  : 'GPU 引擎占用（取最忙的 3D / 计算队列）'
+              }
+            >
+              GPU {perf.gpu === null ? '—' : `${perf.gpu}%`}
+            </span>
+            <span
+              className={perfTone(Math.round((perf.memUsed / Math.max(1, perf.memTotal)) * 100))}
+              title={`已用 ${gb(perf.memUsed)} / 共 ${gb(perf.memTotal)}`}
+            >
+              内存 {gb(perf.memUsed)} / {gb(perf.memTotal)}
+            </span>
+          </span>
+        )}
         {cacheInfo && (
           <span
             className="cache-use"

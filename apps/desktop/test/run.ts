@@ -26,6 +26,15 @@ import { resolveCallPreset } from '../src/call-preset.ts';
 import { safeAssetName, verifyDigest, isHttpsUrl, parseRelease } from '../src/updater.ts';
 import { planEvictions, pathKey } from '../src/housekeeping.ts';
 import { imageMegapixels } from '../src/image-size.ts';
+import {
+  cpuTick,
+  cpuUsage,
+  gpuUtilization,
+  memUsage,
+  parseTypeperfHeader,
+  parseTypeperfRow,
+  startPerfSampler,
+} from '../src/perf.ts';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.join(root, '..', '..');
@@ -46,6 +55,10 @@ function check(name: string, cond: boolean, detail?: unknown): void {
     fail++;
     console.log(`  FAIL ${name}`, detail === undefined ? '' : detail);
   }
+}
+
+function eq<T>(name: string, actual: T, expected: T): void {
+  check(name, Object.is(actual, expected), `实际 ${String(actual)} 期望 ${String(expected)}`);
 }
 
 function eqList(name: string, actual: string[], expected: string[]): void {
@@ -381,6 +394,57 @@ console.log('接线核对');
       src.includes("from './_save-path.mjs'") && src.includes('allowSavePath()') && src.includes('explainSavePathGate')
     );
   }
+}
+
+// ── 状态栏占用采样（CPU / GPU / 内存） ────────────────────────
+console.log('占用采样');
+{
+  eq('没有上一次快照时不给占有率', cpuUsage(null, { idle: 10, total: 20 }), null);
+  // 一个周期里 total 走了 1000、idle 走了 250 → 忙 75%
+  eq('按两次快照的差值算占有率', cpuUsage({ idle: 0, total: 0 }, { idle: 250, total: 1000 }), 75);
+  eq('全忙是 100', cpuUsage({ idle: 0, total: 0 }, { idle: 0, total: 1000 }), 100);
+  eq('两次差值归零时不给占有率', cpuUsage({ idle: 5, total: 10 }, { idle: 5, total: 10 }), null);
+  const tick = cpuTick();
+  check('快照有累计时间', tick.total > 0 && tick.idle >= 0, tick);
+
+  eq('内存已用 = 总 - 可用', JSON.stringify(memUsage(1000, 250)), JSON.stringify({ used: 750, total: 1000 }));
+  eq('可用大于总时不出现负数', memUsage(1000, 1200).used, 0);
+
+  // 真实表头的形状：每列一个「进程 × 引擎」实例
+  const header =
+    '"(PDH-CSV 4.0)","\\\\PC\\\\GPU Engine(pid_4_luid_0x00000000_0x000140F8_phys_0_eng_0_engtype_3D)\\\\Utilization Percentage",' +
+    '"\\\\PC\\\\GPU Engine(pid_4_luid_0x00000000_0x000140F8_phys_0_eng_9_engtype_)\\\\Utilization Percentage",' +
+    '"\\\\PC\\\\GPU Engine(pid_8_luid_0x00000000_0x000140F8_phys_0_eng_1_engtype_3D)\\\\Utilization Percentage",' +
+    '"\\\\PC\\\\GPU Engine(pid_8_luid_0x00000000_0x000140F8_phys_0_eng_5_engtype_Compute)\\\\Utilization Percentage"';
+  const engines = parseTypeperfHeader(header);
+  eq('表头解析出每列的引擎类型', JSON.stringify(engines), JSON.stringify(['3D', '', '3D', 'Compute']));
+
+  const row = parseTypeperfRow('"12/10/2026 17:53:03.197","20.000000","0.000000","30.000000","45.000000"');
+  check('数据行解析出数值', !!row && row.length === 4 && row[0] === 20, row);
+  eq('时间戳缺失的行被拒', parseTypeperfRow('"oops"'), null);
+  eq('非数值的行被拒', parseTypeperfRow('"12/10/2026","abc"'), null);
+
+  // 同一引擎的多个实例相加，再取最忙的那一类
+  eq(
+    '同引擎实例相加、跨引擎取最忙',
+    gpuUtilization(engines, [20, 0, 30, 45]),
+    50
+  );
+  eq('计算队列更忙时报计算队列', gpuUtilization(engines, [10, 0, 10, 90]), 90);
+  eq('超过 100 钳到 100', gpuUtilization(['3D', '3D'], [80, 70]), 100);
+  eq('计数器给 -1 时按 0 处理', gpuUtilization(engines, [-1, 0, 10, -1]), 10);
+  eq('没有关心的引擎时不给数字', gpuUtilization(['', 'Copy'], [50, 60]), null);
+  check('采样器能停（不残留定时器）', typeof startPerfSampler === 'function' && mainSrc.includes('perf?.stop()'));
+
+  // 常驻订阅看不到后来才出现的进程：实例列表只在建立订阅时枚举一次。
+  // 实测：推理把 Compute 打到 89%，同款的常驻订阅还停在 5%（实例表是 sidecar 启动前抓的）。
+  // 所以订阅必须带 -sc 定期结束并重开。
+  const perfSrc = read('src/perf.ts');
+  check(
+    'GPU 订阅限次并重开（新进程的引擎实例才会被枚举到）',
+    perfSrc.includes("'-sc'") && perfSrc.includes('setTimeout(subscribe'),
+    '缺 -sc 或不再重开，推理跑满 GPU 时状态栏只会显示个位数'
+  );
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

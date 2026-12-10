@@ -1539,6 +1539,25 @@ pre.json {
   cursor: default;
 }
 
+/* 整机占用（S2.4）：数字会一直跳动，等宽数字字形才不会左右抖 */
+.perf {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.perf > span {
+  cursor: default;
+}
+/* 打满才提醒：OCR 期间 CPU/GPU 跑满属于正常，天天见黄就等于没有提示 */
+.perf > .hot {
+  color: var(--warn);
+  font-weight: 600;
+}
+
 /* 处于开启态的开关按钮（框选识别）：不给反馈就看不出它是不是开着 */
 .controls button.on {
   border-color: var(--accent);

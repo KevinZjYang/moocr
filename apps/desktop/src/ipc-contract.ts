@@ -65,6 +65,7 @@ export const PUSH_CHANNELS = [
   'runtime-progress',
   'runtime-state',
   'update-progress',
+  'perf',
 ] as const;
 
 export const NOTICE_KINDS = ['info', 'warn', 'error'] as const;

@@ -21,6 +21,7 @@ import { bucketByWeight, concurrencyFor, pageWeight } from '../../../packages/co
 import type { PageFeature } from '../../../packages/core/src/preset.ts';
 import { captureRegion, cancelCapture, isCapturing, overlayConfig, overlayFinish } from './capture.ts';
 import { ResultCache } from './result-cache.ts';
+import { startPerfSampler, type PerfSampler } from './perf.ts';
 import { imageMegapixels } from './image-size.ts';
 import { resolveCallPreset } from './call-preset.ts';
 import { StartGate } from './start-gate.ts';
@@ -114,6 +115,8 @@ const recoveryGate = new StartGate(() => Date.now(), RESTART_MIN_INTERVAL_MS);
 let pendingArgv: string[] = [];
 let capturing = false;
 let cache: ResultCache | null = null;
+/** 状态栏占用采样：只在窗口可见时跑，收进托盘就停 */
+let perf: PerfSampler | null = null;
 let runtimeService: RuntimeService | null = null;
 /** 当前这批识别是否已被用户取消（只影响「还要不要派下一页」） */
 let identifyCanceled = false;
@@ -585,7 +588,23 @@ function createWindow(): void {
     }
   });
 
+  // 占用采样跟着窗口的可见性走：收进托盘后没人看状态栏，没必要继续读 GPU 计数器
+  const startPerf = () => {
+    if (perf) return;
+    perf = startPerfSampler({ onSample: (s) => send('perf', s) });
+  };
+  const stopPerf = () => {
+    perf?.stop();
+    perf = null;
+  };
+  win.on('show', startPerf);
+  win.on('hide', stopPerf);
+  win.on('minimize', stopPerf);
+  win.on('restore', startPerf);
+  if (win.isVisible()) startPerf();
+
   win.on('closed', () => {
+    stopPerf();
     win = null;
   });
 }
@@ -1756,6 +1775,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     quitting = true;
+    perf?.stop();
+    perf = null;
     globalShortcut.unregisterAll();
     tray?.destroy();
     tray = null;
