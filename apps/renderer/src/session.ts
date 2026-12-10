@@ -171,8 +171,8 @@ export function isPending(p: PageItem, task: string, preset: string): boolean {
  * 无法自动识别（详见 docs/compose/spec/textlayer-first.md S2.11），只能由用户显式开启。
  * 单页的 `pageMode` 优先于全局开关。
  */
-export function usesTextLayer(p: PageItem, quickMode: boolean): boolean {
-  return p.pageMode ? p.pageMode === 'text' : quickMode;
+export function usesTextLayer(p: PageItem, textLayerMode: boolean): boolean {
+  return p.pageMode ? p.pageMode === 'text' : textLayerMode;
 }
 
 /**

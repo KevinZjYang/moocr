@@ -175,7 +175,8 @@ console.log('textlayer mode');
   check('单页指定文本层时压过全局开关', usesTextLayer(forcedText, false));
 }
 
-// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────console.log('unstable');
+// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────
+console.log('unstable');
 {
   const withAgree = (agree: number | undefined, task = 'document', preset = 'standard') => {
     const r = pageResult();

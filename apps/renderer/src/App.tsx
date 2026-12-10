@@ -590,26 +590,41 @@ export default function App(): JSX.Element {
     [askPassword]
   );
 
+  const textDocsPending = useRef<Map<string, Promise<OpenedPdf | null>>>(new Map());
   /**
    * 按需抽一页的文本层（含表格/公式裁片）。
    *
    * 只在「用户要用文本层、但打开文件时没抽」时走到。抽到就写回这一页，
    * 之后再切「文」/重跑都不用再抽。抽不到返回 null，调用方按没有文本层处理（走 OCR）。
+   *
+   * 这里不需要整页 JPEG：裁片是直接从 canvas 上裁的，`keepBitmap:false` 只是不把
+   * 位图留在内存里。连点两页「文」也只会开一份文档（pending 表合并并发）。
    */
   const ensureTextLayerData = useCallback(
     async (group: FileGroup, pageNo: number): Promise<{ pageText: PageText; crops: PdfCrop[] } | null> => {
       let doc = textDocs.current.get(group.id);
       if (!doc) {
-        const r = await api.readPdf(group.path);
-        if (!r.ok) return null;
-        doc = await openPdf(r.data, {
-          maxEdge: 1600,
-          keepBitmap: () => true,
-          textLayer: true,
-          structure: false,
-          getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
-        });
-        textDocs.current.set(group.id, doc);
+        let pending = textDocsPending.current.get(group.id);
+        if (!pending) {
+          pending = (async () => {
+            const r = await api.readPdf(group.path);
+            if (!r.ok) return null;
+            const opened = await openPdf(r.data, {
+              maxEdge: 1600,
+              keepBitmap: () => false,
+              textLayer: true,
+              structure: false,
+              getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
+            });
+            textDocs.current.set(group.id, opened);
+            return opened;
+          })()
+            .catch(() => null)
+            .finally(() => textDocsPending.current.delete(group.id));
+          textDocsPending.current.set(group.id, pending);
+        }
+        doc = (await pending) ?? undefined;
+        if (!doc) return null;
       }
       const pg = await doc.renderPage(pageNo);
       if (!pg?.textLayer) return null;
@@ -790,7 +805,7 @@ export default function App(): JSX.Element {
       }
       sessionReady.current = true;
     })();
-  }, [askPassword, patchGroup, patchPage, textLayerMode]);
+  }, [askPassword, patchGroup, patchPage]);
 
   // 改动后 800ms 落盘：连续点选/翻页不会每一下都写一次盘
   useEffect(() => {
@@ -1069,11 +1084,14 @@ export default function App(): JSX.Element {
             let pageText = t.textLayer;
             let crops = t.crops;
             if (!pageText || !crops) {
-              // 打开文件时开关是关的 → 这里补抽一次，抽不到就当没有文本层
+              // 打开文件时开关是关的 → 这里补抽一次；抽不到就退回 OCR，
+              // 并且要留下原因：静默换路的话用户不知道这页为什么没用上文本层
               const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === t.key));
-              if (!group || !t.pageNo) continue;
-              const got = await ensureTextLayerData(group, t.pageNo);
-              if (!got) continue;
+              const got = group && t.pageNo ? await ensureTextLayerData(group, t.pageNo) : null;
+              if (!got) {
+                fallbackReasons.set(t.key, '这页没有可用的 PDF 文本层（扫描件，或文字是图片）');
+                continue;
+              }
               pageText = got.pageText;
               crops = got.crops;
               patchPage(t.key, { textLayer: pageText, crops });
@@ -1302,8 +1320,24 @@ export default function App(): JSX.Element {
         );
       }
     },
-    // secondSample 必须在这里：漏了的话勾上开关后点识别，用的还是上一次的闭包值
-    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone, secondSample, ensureBitmap]
+    // secondSample / textLayerMode 必须在这里：漏了的话勾上开关后点识别，
+    // 用的还是上一次的闭包值 —— 表现为「开关点了没反应」
+    [
+      busy,
+      groups,
+      selected,
+      task,
+      preset,
+      parallel,
+      schemaText,
+      runtime,
+      patchPage,
+      markBatchDone,
+      secondSample,
+      textLayerMode,
+      ensureBitmap,
+      ensureTextLayerData,
+    ]
   );
 
   const cancel = useCallback(() => {
