@@ -2,7 +2,7 @@
 feature: textlayer-first
 status: delivered
 updated: 2026-12-10
-source: feat/capability-gaps
+source: https://github.com/KevinZjYang/moocr/pull/5
 ---
 
 # PDF 文本层优先
