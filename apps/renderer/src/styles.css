@@ -621,6 +621,12 @@ main > * {
   opacity: 1;
 }
 
+/* 组头只有一个文件，按钮常显：整组移除只能靠悬停才出现的话，等于没有这个功能。
+   页行仍保持悬停才显示 —— 一百多行每行挂两个按钮会把列表淹掉。 */
+.group-head .acts {
+  opacity: 1;
+}
+
 .group-head .acts button,
 .file .acts button {
   width: 19px;

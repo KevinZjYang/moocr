@@ -35,6 +35,8 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
       { label: '导出表格 Excel', action: 'export-xlsx', needsResult: true },
       { label: '导出表格 CSV', action: 'export-csv', needsResult: true },
       { kind: 'sep' },
+      // 组头那个 × 只有悬停才出现，藏得太深：整个文件移出列表需要一个能找得到的入口
+      { label: '移除当前文件', action: 'remove-group', needsItems: true },
       { label: '清空列表', action: 'clear-list', needsItems: true },
       { label: '清空识别缓存', action: 'clear-cache' },
       { kind: 'sep' },

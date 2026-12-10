@@ -1568,6 +1568,18 @@ export default function App(): JSX.Element {
         case 'export-csv':
           void doExport('csv');
           break;
+        case 'remove-group': {
+          // 按当前页所属的组来删：组 id 与页 key 的拼法不统一（图片页没有 #页号），
+          // 从页反查组比拆 key 可靠
+          const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === activeKey));
+          if (!group) {
+            setNotice({ kind: 'info', text: '先选一页，才知道要移除哪个文件' });
+            break;
+          }
+          removeGroup(group.id);
+          setNotice({ kind: 'info', text: `已把「${group.name}」移出列表（文件本身没动）` });
+          break;
+        }
         case 'clear-list':
           if (groups.length > 0) setConfirmClear(true);
           break;
@@ -1587,7 +1599,7 @@ export default function App(): JSX.Element {
           void api.menuAction(action);
       }
     },
-    [pickFiles, doExport, groups.length, refreshCacheInfo]
+    [pickFiles, doExport, groups.length, refreshCacheInfo, removeGroup, activeKey]
   );
 
   // ── 派生值 ──────────────────────────────────────────────────
