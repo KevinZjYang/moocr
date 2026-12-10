@@ -124,7 +124,6 @@ function cleanCellText(s: string): string {
 /** 解析并推导合并结构 */
 export function buildOtslTable(input: string): OtslTable {
   const { rows: raw, trailing } = parseOtsl(input);
-  const warnings: string[] = [];
   const rowsCount = raw.length;
   const cols = raw.reduce((mx, r) => Math.max(mx, r.length), 0);
 
@@ -132,12 +131,34 @@ export function buildOtslTable(input: string): OtslTable {
     Array.from({ length: cols }, () => null)
   );
   const cells: OtslCell[] = [];
+  /**
+   * 合并标记对不上时的计数。
+   *
+   * 模型（Xiaomi-OCR-0）在合并单元格上会吐出「并没有被任何格覆盖」的 `<xcel>`：
+   * 它想说的是「这一格已经并进左边/上边的格了」，但规范里 `<xcel>` 只用于
+   * 「左右上下都并」的位置。一页十来处这种标记，逐格报 warning 的结果是用户看到
+   * 十几条 `row 3 col 12: 孤立的 <xcel>`，像是软件坏了 —— 这里按种类计数，
+   * 最后合成一条人话提示。
+   */
+  const issues = new Map<string, number>();
+  const note = (tag: string) => issues.set(tag, (issues.get(tag) ?? 0) + 1);
+
+  /** 这个格位是否已经被某个格的 span 覆盖（rowspan 只写进 owner 的那一格，不够用） */
+  const covered = (r: number, c: number): boolean =>
+    cells.some((x) => r >= x.row && r < x.row + x.rowspan && c >= x.col && c < x.col + x.colspan);
+
+  const emptyAt = (r: number, c: number): OtslCell => {
+    const cell: OtslCell = { kind: 'ecel', text: '', row: r, col: c, colspan: 1, rowspan: 1 };
+    cells.push(cell);
+    owner[r][c] = cell;
+    return cell;
+  };
 
   for (let r = 0; r < rowsCount; r++) {
     const row = raw[r];
     for (let c = 0; c < row.length; c++) {
       const { kind, text } = row[c];
-      if (owner[r][c]) continue; // 已由上方 rowspan 覆盖
+      if (owner[r][c] || covered(r, c)) continue; // 已被上方/左方的 span 覆盖
 
       if (kind === 'lcel') {
         const left = c > 0 ? owner[r][c - 1] : null;
@@ -145,10 +166,15 @@ export function buildOtslTable(input: string): OtslTable {
           left.colspan += 1;
           owner[r][c] = left;
         } else {
-          warnings.push(`row ${r} col ${c}: <lcel> 找不到左邻格，降级为空格`);
-          const cell: OtslCell = { kind: 'ecel', text: '', row: r, col: c, colspan: 1, rowspan: 1 };
-          cells.push(cell);
-          owner[r][c] = cell;
+          note('<lcel>');
+          // 行首不可能向左合并：模型多半是想说「并进上面那一格」
+          const up = r > 0 ? owner[r - 1][c] : null;
+          if (up) {
+            up.rowspan += 1;
+            owner[r][c] = up;
+          } else {
+            emptyAt(r, c);
+          }
         }
         continue;
       }
@@ -159,16 +185,35 @@ export function buildOtslTable(input: string): OtslTable {
           up.rowspan += 1;
           owner[r][c] = up;
         } else {
-          warnings.push(`row ${r} col ${c}: <ucel> 找不到上邻格，降级为空格`);
-          const cell: OtslCell = { kind: 'ecel', text: '', row: r, col: c, colspan: 1, rowspan: 1 };
-          cells.push(cell);
-          owner[r][c] = cell;
+          note('<ucel>');
+          // 首行没有上邻：多半是想说「并进左边那一格」
+          const left = c > 0 ? owner[r][c - 1] : null;
+          if (left && left.row === r) {
+            left.colspan += 1;
+            owner[r][c] = left;
+          } else {
+            emptyAt(r, c);
+          }
         }
         continue;
       }
 
       if (kind === 'xcel') {
-        warnings.push(`row ${r} col ${c}: 孤立的 <xcel>`);
+        note('<xcel>');
+        // `<xcel>` 的本义是「已被左+上合并覆盖」，走到这里说明并没有格覆盖它。
+        // 直接丢掉会让这一行少一格、后面的列整体左移（实测页面上表头和数据列对不齐），
+        // 所以按「先左后上，都没有就补空格」重建，至少保持列位。
+        const left = c > 0 ? owner[r][c - 1] : null;
+        const up = r > 0 ? owner[r - 1][c] : null;
+        if (left && left.row === r) {
+          left.colspan += 1;
+          owner[r][c] = left;
+        } else if (up) {
+          up.rowspan += 1;
+          owner[r][c] = up;
+        } else {
+          emptyAt(r, c);
+        }
         continue;
       }
 
@@ -185,6 +230,16 @@ export function buildOtslTable(input: string): OtslTable {
       const o = owner[r][c];
       grid[r][c] = o ? o.text : '';
     }
+  }
+
+  // 合并标记对不上：合成一条人话提示，而不是逐格刷屏（实测一页能刷出 14 条）
+  const warnings: string[] = [];
+  if (issues.size > 0) {
+    const total = [...issues.values()].reduce((n, v) => n + v, 0);
+    const detail = [...issues.entries()].map(([tag, n]) => `${tag} ${n} 处`).join('、');
+    warnings.push(
+      `表格有 ${total} 处合并标记与内容对不上（${detail}），已按相邻格补位；个别单元格位置建议核对`
+    );
   }
 
   return { grid, cells, rows: rowsCount, cols, trailing, warnings };
