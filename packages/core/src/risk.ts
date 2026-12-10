@@ -70,6 +70,16 @@ export function hanCoverage(pageHan: string | null | undefined, markdown: string
 export const RISK_HIGH = 0.5;
 export const RISK_WATCH = 0.25;
 
+/**
+ * 二次采样「两次结果差异大」的门槛（G12）。
+ *
+ * 同一页用低预算再跑一次，两次都该说出同样的字；相似度掉到 0.7 以下，
+ * 说明模型对这页的读法在摇摆，这一页的人工核对优先级最高。
+ * 校准与 UI 必须共用这一个值：界面按自己的数字标黄、管线按另一个数字告警，
+ * 会出现「列表里没标、结果里却说一致性偏低」。
+ */
+export const SAMPLE_AGREE_MIN = 0.7;
+
 export function assessRisk(input: RiskInput): RiskSignal {
   const chars = input.markdown.replace(/\s/g, '').length;
   let score = 0;

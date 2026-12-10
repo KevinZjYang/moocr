@@ -761,6 +761,33 @@ main > * {
   color: var(--err);
 }
 
+/* 页行的状态行里带小标时要能「标在左、文字让位」：
+   直接给整行 text-overflow: ellipsis 的话，窄栏下小标自己会被截掉 */
+.file .status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.file .status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 二次采样两次结果差异大的页：左栏常显一个黄标。
+   它比「风险高」更值得先看（模型对这页的读法在摇摆），所以不藏在悬停里 */
+.file .unstable-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--warn-line);
+  border-radius: 4px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 10px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── 连续视图（中栏预览 / 右栏结果） ──────────────────────── */
 .stack {
   display: flex;

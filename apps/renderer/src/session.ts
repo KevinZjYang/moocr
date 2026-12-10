@@ -8,6 +8,7 @@
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import type { PageText } from '../../../packages/textlayer/src/index.ts';
 import { revise, revert } from '../../../packages/core/src/revisions.ts';
+import { SAMPLE_AGREE_MIN } from '../../../packages/core/src/risk.ts';
 
 export interface PageTimings {
   wallMs: number;
@@ -54,6 +55,8 @@ export interface PageResult {
   preset?: string;
   /** 页级风险信号（G8） */
   risk?: { score: number; level: 'ok' | 'watch' | 'high'; reasons: string[] };
+  /** 二次采样两次结果的相似度（0–1）；没开、不支持或第二次失败时没有这个字段 */
+  sampleAgreement?: number;
   /** 手工修订（G22）：base 是首次编辑前的原文 */
   revisions?: { at: number; del: number; ins: string }[];
   base?: string;
@@ -153,6 +156,20 @@ export function isPending(p: PageItem, task: string, preset: string): boolean {
   return p.status === 'idle' || p.status === 'error' || isStale(p, task, preset);
 }
 
+/**
+ * 二次采样两次结果差异大的相似度（0–1）；不是这种页就返回 null。
+ *
+ * 阈值与管线共用 `SAMPLE_AGREE_MIN`：左栏按一个数标、结果区按另一个数告警，
+ * 用户会看到「列表里没标，结果里却说这页不稳」。
+ * 需重跑的页不标：它反正要重做，再叠一个「不稳」只会让人分不清先看哪个。
+ */
+export function sampleUnstable(p: PageItem, task: string, preset: string): number | null {
+  const agree = p.result?.sampleAgreement;
+  if (agree === undefined || agree >= SAMPLE_AGREE_MIN) return null;
+  if (isStale(p, task, preset)) return null;
+  return agree;
+}
+
 /** 折叠的组不参与可见顺序：键盘导航与 Shift 范围选中都以它为准 */
 export function flattenVisible(groups: FileGroup[]): PageItem[] {
   const out: PageItem[] = [];
@@ -192,16 +209,27 @@ export interface GroupStats {
   failed: number;
   running: number;
   stale: number;
+  /** 二次采样差异大的页数：组头据此说「这个文件里有几页要核对」 */
+  unstable: number;
 }
 
 export function groupStats(group: FileGroup, task: string, preset: string): GroupStats {
-  const s: GroupStats = { total: group.pages.length, done: 0, pending: 0, failed: 0, running: 0, stale: 0 };
+  const s: GroupStats = {
+    total: group.pages.length,
+    done: 0,
+    pending: 0,
+    failed: 0,
+    running: 0,
+    stale: 0,
+    unstable: 0,
+  };
   for (const p of group.pages) {
     if (p.status === 'running' || p.status === 'loading') s.running++;
     else if (p.status === 'error') s.failed++;
     else if (p.status === 'done' && p.result) {
       s.done++;
       if (isStale(p, task, preset)) s.stale++;
+      if (sampleUnstable(p, task, preset) !== null) s.unstable++;
     }
     if (isPending(p, task, preset)) s.pending++;
   }

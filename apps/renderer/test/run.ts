@@ -29,6 +29,7 @@ import {
   revertPage,
   restoredStatus,
   revisePage,
+  sampleUnstable,
   selectGroup,
   selectRange,
   toggleSelection,
@@ -157,6 +158,30 @@ console.log('stats');
   eq('失败数', s.failed, 1);
   eq('进行中', s.running, 1);
   eq('待识别（含过期）', s.pending, 3);
+  eq('没有不稳页时计数为 0', s.unstable, 0);
+}
+
+// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────
+console.log('unstable');
+{
+  const withAgree = (agree: number | undefined, task = 'document', preset = 'standard') => {
+    const r = pageResult();
+    if (agree !== undefined) r.sampleAgreement = agree;
+    return page('C:\\a.pdf', 1, { status: 'done', result: r, resultTask: task, resultPreset: preset });
+  };
+  eq('低于阈值返回相似度', sampleUnstable(withAgree(0.66), 'document', 'standard'), 0.66);
+  eq('等于阈值不算不稳', sampleUnstable(withAgree(0.7), 'document', 'standard'), null);
+  eq('高于阈值不算不稳', sampleUnstable(withAgree(0.95), 'document', 'standard'), null);
+  eq('没做二次采样不算不稳', sampleUnstable(withAgree(undefined), 'document', 'standard'), null);
+  eq('没有结果的页不算不稳', sampleUnstable(page('C:\\a.pdf', 2), 'document', 'standard'), null);
+  eq('需重跑的页不叠加不稳', sampleUnstable(withAgree(0.5, 'document', 'fast'), 'document', 'standard'), null);
+
+  const g = group('C:\\a.pdf', [
+    withAgree(0.4),
+    page('C:\\a.pdf', 2, { status: 'done', result: { ...pageResult(), sampleAgreement: 0.9 }, resultTask: 'document', resultPreset: 'standard' }),
+    withAgree(0.6),
+  ]);
+  eq('组头统计不稳页数', groupStats(g, 'document', 'standard').unstable, 2);
 }
 
 // ── 选中 ───────────────────────────────────────────────────────

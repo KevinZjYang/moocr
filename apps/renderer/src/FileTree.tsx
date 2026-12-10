@@ -5,7 +5,15 @@
  * 这样多个文件同时在列表里时，边界一眼可见 —— 原来是每行都重复文件名还被截断。
  */
 import { useEffect, useRef } from 'react';
-import { groupSelection, groupStats, isStale, type FileGroup, type GroupStats, type PageItem } from './session';
+import {
+  groupSelection,
+  groupStats,
+  isStale,
+  sampleUnstable,
+  type FileGroup,
+  type GroupStats,
+  type PageItem,
+} from './session';
 
 /** 三态 checkbox：`indeterminate` 只能通过 DOM 设置 */
 function TriCheckbox({
@@ -91,7 +99,7 @@ function groupStatus(g: FileGroup, stats: GroupStats, running: string | null): s
   const loaded = g.truncated && g.totalPages ? `共 ${g.totalPages} 页，只载入前 ${g.pages.length} 页 · ` : '';
   return `${loaded}${stats.done}/${stats.total} 页${stats.failed ? ` · 失败 ${stats.failed}` : ''}${
     stats.stale && !stats.failed ? ` · 需重跑 ${stats.stale}` : ''
-  }`;
+  }${stats.unstable ? ` · 不稳 ${stats.unstable}` : ''}`;
 }
 
 export function FileTree(props: FileTreeProps) {
@@ -183,13 +191,22 @@ export function FileTree(props: FileTreeProps) {
                 g.pages.map((p) => {
                   const stale = isStale(p, task, preset);
                   const hit = props.hits?.has(p.key) ?? false;
+                  // 二次采样两次结果差得多：这一页最该人工核对，必须在列表里就看得见，
+                  // 而不是滚到右栏才发现
+                  const unstable = sampleUnstable(p, task, preset);
                   return (
                     <div
                       key={p.key}
                       data-key={p.key}
-                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}${hit ? ' hit' : ''}`}
+                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}${hit ? ' hit' : ''}${
+                        unstable === null ? '' : ' unstable'
+                      }`}
                       onClick={() => props.onActivate(p.key)}
-                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}${hit ? '（命中搜索）' : ''}`}
+                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}${hit ? '（命中搜索）' : ''}${
+                        unstable === null
+                          ? ''
+                          : `（二次采样一致性 ${Math.round(unstable * 100)}%，同一页两次结果差异较大，建议核对）`
+                      }`}
                     >
                       <TriCheckbox
                         checked={selected.has(p.key)}
@@ -203,8 +220,15 @@ export function FileTree(props: FileTreeProps) {
                       <span className="info">
                         <span className="name">{p.pageNo ? `第 ${p.pageNo} 页` : p.name}</span>
                         <span className={`status${stale ? ' stale' : ''}`}>
-                          {hit ? '命中 · ' : ''}
-                          {statusLabel(p, task, preset)}
+                          {unstable !== null && (
+                            <span className="unstable-tag" aria-label="二次采样差异大">
+                              不稳 {Math.round(unstable * 100)}%
+                            </span>
+                          )}
+                          <span className="status-text">
+                            {hit ? '命中 · ' : ''}
+                            {statusLabel(p, task, preset)}
+                          </span>
                         </span>
                       </span>
                       <span className="acts">
