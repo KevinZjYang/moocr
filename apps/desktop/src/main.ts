@@ -675,14 +675,46 @@ function setAutoUpdateCheck(on: boolean): void {
  * 不让用户下完再去菜单里找第二步；每一步都可能被拒绝：没有资产、下载失败、
  * 摘要对不上、用户在确认框里点取消，都停在原地，不静默继续。
  */
+/**
+ * 应用版本。
+ *
+ * 开发态 `start-desktop.mjs` 把 `main.cjs` 直接当入口交给 electron，没有应用级
+ * package.json，`app.getVersion()` 于是回落到 **Electron 自己的版本**（如 34.5.8）。
+ * 拿它去和 GitHub 上的 0.3.0 比，结果是「永远已是最新」，还会把 34.5.8 显示给用户。
+ */
+function appVersion(): string {
+  const v = app.getVersion();
+  if (v && v !== process.versions.electron) return v;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(appRoot(), 'package.json'), 'utf8')) as { version?: string };
+    if (pkg.version) return pkg.version;
+  } catch {
+    /* 读不到就退回 Electron 的版本，至少不崩 */
+  }
+  return v;
+}
+
 async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateInfo | null; error?: string }> {
-  const info = await checkForUpdate(app.getVersion());
-  pendingUpdate = info;
+  const current = appVersion();
+  const res = await checkForUpdate(current);
+  pendingUpdate = res.kind === 'newer' ? res.info : null;
   refreshTray();
-  if (!info) {
-    send('notice', noticePayload('info', `已是最新版本（${app.getVersion()}）`));
+
+  // 查不成必须与「已是最新」分开说：早先两者都显示「已是最新版本」，
+  // 用户以为检查过了，其实一次都没连上 GitHub
+  if (res.kind === 'failed') {
+    send('notice', noticePayload('error', `检查更新失败：${res.reason}`));
+    return { ok: false, error: res.reason };
+  }
+  if (res.kind === 'no-releases') {
+    send('notice', noticePayload('info', `这个仓库还没有发布版本（当前 ${current}）`));
     return { ok: true, update: null };
   }
+  if (res.kind === 'current') {
+    send('notice', noticePayload('info', `已是最新版本（${current}）`));
+    return { ok: true, update: null };
+  }
+  const info = res.info;
   if (tray) tray.displayBalloon?.({ title: '墨客有新版本', content: `${info.version} 可以更新了` });
   if (!info.assetUrl) {
     send(
@@ -698,7 +730,7 @@ async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateI
   const ask: Electron.MessageBoxOptions = {
     type: 'info',
     title: '发现新版本',
-    message: `发现新版本 ${info.version}（当前 ${app.getVersion()}）`,
+    message: `发现新版本 ${info.version}（当前 ${current}）`,
     detail: [
       `安装包：${info.assetName ?? '（未知文件名）'}`,
       `来源：${info.assetUrl}`,
@@ -1297,10 +1329,10 @@ ipcMain.handle('cache-put', (_e, payload: { fingerprint: string; result: PageRes
 // ---------------------------------------------------------------- 更新
 
 ipcMain.handle('update-check', async () => {
-  const info = await checkForUpdate(app.getVersion());
-  pendingUpdate = info;
+  const res = await checkForUpdate(appVersion());
+  pendingUpdate = res.kind === 'newer' ? res.info : null;
   writePrefs({ lastUpdateCheck: new Date().toISOString() });
-  return { ok: true, current: app.getVersion(), update: info };
+  return { ...res, current: appVersion() };
 });
 
 /**
@@ -1559,7 +1591,7 @@ ipcMain.handle('menu-action', async (_e, action: string) => {
         title: '关于墨客',
         message: '墨客 moocr',
         detail: [
-          `版本 ${app.getVersion()}`,
+          `版本 ${appVersion()}`,
           '模型 Xiaomi-OCR-0（0.87B，Apache-2.0）',
           '推理 llama.cpp Vulkan 后端，全程本地运行',
           '',
@@ -1651,14 +1683,18 @@ if (!app.requestSingleInstanceLock()) {
       const last = readPrefs().lastUpdateCheck;
       const recent = last ? Date.now() - Date.parse(last) < 24 * 3600_000 : false;
       if (!recent) {
-        const info = await checkForUpdate(app.getVersion()).catch(() => null);
+        const res = await checkForUpdate(appVersion());
         writePrefs({ lastUpdateCheck: new Date().toISOString() });
-        pendingUpdate = info;
+        // 启动时的自动检查失败不打扰用户：人工点「检查更新」时才会报原因
+        pendingUpdate = res.kind === 'newer' ? res.info : null;
         refreshTray();
-        if (info) {
+        if (res.kind === 'newer') {
           send(
             'notice',
-            noticePayload('info', `发现新版本 ${info.version}（当前 ${app.getVersion()}），可在托盘菜单或「帮助 → 检查更新」里更新。`)
+            noticePayload(
+              'info',
+              `发现新版本 ${res.info.version}（当前 ${appVersion()}），可在托盘菜单或「帮助 → 检查更新」里更新。`
+            )
           );
         }
       }

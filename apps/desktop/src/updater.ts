@@ -104,34 +104,64 @@ export function verifyDigest(expected: string | null | undefined, actualSha256: 
   return m[1].toLowerCase() === String(actualSha256).trim().toLowerCase() ? 'ok' : 'mismatch';
 }
 
-/** 查最新 Release。失败返回 null（含离线、限流、404）。 */
-export async function checkForUpdate(current: string, repo = DEFAULT_REPO): Promise<UpdateInfo | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-      headers: { accept: 'application/vnd.github+json', 'user-agent': 'moocr-updater' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as ReleaseJson;
-    const version = (json.tag_name ?? '').replace(/^v/i, '');
-    if (!version || !isNewer(version, current)) return null;
+/** 检查更新的结果：必须把「没有新版本」「连不上/被限流」「这个仓库还没有发布」分开 */
+export type UpdateCheck =
+  | { kind: 'newer'; info: UpdateInfo }
+  | { kind: 'current' }
+  | { kind: 'no-releases' }
+  | { kind: 'failed'; reason: string };
 
-    const assets = json.assets ?? [];
-    const setup =
-      assets.find((a) => /moocr-.*-setup-.*\.exe$/i.test(a.name ?? '')) ??
-      assets.find((a) => /\.exe$/i.test(a.name ?? '')) ??
-      null;
+/** 解析 releases/latest 的响应体。抽成纯函数是因为它含全部判定逻辑，且不依赖网络。 */
+export function parseRelease(json: ReleaseJson, current: string): UpdateCheck {
+  const version = (json.tag_name ?? '').replace(/^v/i, '');
+  if (!version) return { kind: 'failed', reason: '发布信息里没有版本号' };
+  if (!isNewer(version, current)) return { kind: 'current' };
 
-    return {
+  const assets = json.assets ?? [];
+  const setup =
+    assets.find((a) => /moocr-.*-setup-.*\.exe$/i.test(a.name ?? '')) ??
+    assets.find((a) => /\.exe$/i.test(a.name ?? '')) ??
+    null;
+
+  return {
+    kind: 'newer',
+    info: {
       version,
       assetUrl: setup?.browser_download_url ?? null,
       assetName: setup?.name ?? null,
       digest: setup?.digest ?? null,
       notes: (json.body ?? '').slice(0, 2000),
-      pageUrl: json.html_url ?? `https://github.com/${repo}/releases`,
-    };
+      pageUrl: json.html_url ?? `https://github.com/${DEFAULT_REPO}/releases`,
+    },
+  };
+}
+
+/**
+ * 查最新 Release。
+ *
+ * 早先所有失败都返回 null，于是「连不上 GitHub / 被限流 / 仓库还没发布」在界面上
+ * 和「已是最新版本」长得一模一样 —— 用户以为检查过了，其实一次都没查成。
+ * 现在把失败原因带回去，调用方必须分别说人话。
+ */
+export async function checkForUpdate(current: string, repo = DEFAULT_REPO): Promise<UpdateCheck> {
+  let res: Response;
+  try {
+    res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'moocr-updater' },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (e) {
+    return { kind: 'failed', reason: `连不上 GitHub（${(e as Error).message || '网络不可用'}）` };
+  }
+  if (res.status === 404) return { kind: 'no-releases' };
+  if (!res.ok) {
+    const hint = res.status === 403 || res.status === 429 ? '（可能被限流，稍后再试）' : '';
+    return { kind: 'failed', reason: `GitHub 返回 ${res.status}${hint}` };
+  }
+  try {
+    return parseRelease((await res.json()) as ReleaseJson, current);
   } catch {
-    return null;
+    return { kind: 'failed', reason: '发布信息解析失败' };
   }
 }
 

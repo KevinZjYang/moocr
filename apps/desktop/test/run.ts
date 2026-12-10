@@ -22,7 +22,7 @@ import {
 import { ResultCache } from '../src/result-cache.ts';
 import { StartGate } from '../src/start-gate.ts';
 import { resolveCallPreset } from '../src/call-preset.ts';
-import { safeAssetName, verifyDigest, isHttpsUrl } from '../src/updater.ts';
+import { safeAssetName, verifyDigest, isHttpsUrl, parseRelease } from '../src/updater.ts';
 import { planEvictions, pathKey } from '../src/housekeeping.ts';
 import { imageMegapixels } from '../src/image-size.ts';
 
@@ -251,6 +251,44 @@ console.log('更新包校验');
   check('没有 digest 是 absent（不等于通过）', verifyDigest(null, hex) === 'absent' && verifyDigest('', hex) === 'absent');
   check('非 sha256 摘要当 absent', verifyDigest('md5:abcd', hex) === 'absent');
   check('只接受 https 直链', isHttpsUrl('https://example.com/a.exe') && !isHttpsUrl('http://example.com/a.exe'));
+
+  // ── 检查更新的四种结果必须分得开 ──────────────────────────
+  // 早先所有失败都返回 null，界面把「连不上 GitHub」显示成「已是最新版本」，
+  // 用户以为检查过了，其实一次都没查成。
+  const rel = (tag: string, assets: { name: string; browser_download_url: string; digest?: string | null }[] = []) => ({
+    tag_name: tag,
+    html_url: `https://github.com/KevinZjYang/moocr/releases/tag/${tag}`,
+    body: 'notes',
+    assets,
+  });
+  const kindOf = (json: Parameters<typeof parseRelease>[0], current: string) => parseRelease(json, current).kind;
+  check(
+    '有新版本时给出 info',
+    kindOf(rel('v9.9.9', [{ name: 'moocr-9.9.9-setup-x64.exe', browser_download_url: 'https://x/a.exe' }]), '0.3.0') ===
+      'newer'
+  );
+  check('同版本算已是最新', kindOf(rel('v0.3.0'), '0.3.0') === 'current');
+  check('旧版本也算已是最新', kindOf(rel('v0.2.0'), '0.3.0') === 'current');
+  check('没有 tag 是失败而不是已是最新', kindOf(rel(''), '0.3.0') === 'failed');
+  const newer = parseRelease(
+    rel('v1.2.3', [
+      { name: 'notes.txt', browser_download_url: 'https://x/n.txt' },
+      { name: 'moocr-1.2.3-setup-x64.exe', browser_download_url: 'https://x/a.exe', digest: 'sha256:aa' },
+    ]),
+    '0.3.0'
+  );
+  check(
+    '新版本只挑 setup exe',
+    newer.kind === 'newer' && newer.info.assetName === 'moocr-1.2.3-setup-x64.exe',
+    newer.kind === 'newer' ? newer.info.assetName : newer.kind
+  );
+  check('新版本带回 digest', newer.kind === 'newer' && newer.info.digest === 'sha256:aa');
+  const noAsset = parseRelease(rel('v1.2.3'), '0.3.0');
+  check(
+    '没有安装包时仍算有新版本（只是 assetUrl 为 null）',
+    noAsset.kind === 'newer' && noAsset.info.assetUrl === null,
+    noAsset.kind === 'newer' ? noAsset.info.assetUrl : noAsset.kind
+  );
 }
 
 // ── 目录清理：跳过会话引用的文件 ──────────────────────────────

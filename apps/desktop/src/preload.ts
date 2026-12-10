@@ -6,7 +6,7 @@ import type {
 } from '../../../packages/runtime/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import type { NoticePayload } from './ipc-contract.ts';
-import type { UpdateInfo } from './updater.ts';
+import type { UpdateCheck, UpdateInfo } from './updater.ts';
 
 export interface IdentifyTarget {
   label: string;
@@ -117,7 +117,8 @@ export interface Api {
   sessionLoad(): Promise<unknown | null>;
   sessionSave(snapshot: unknown): Promise<{ ok: boolean; bytes?: number; error?: string }>;
   sessionClear(): Promise<{ ok: boolean }>;
-  updateCheck(): Promise<{ ok: boolean; current: string; update: UpdateInfo | null }>;
+  /** 检查更新的结果分四种：有新版本 / 已是最新 / 仓库还没发布 / 查失败（带原因） */
+  updateCheck(): Promise<UpdateCheck & { current: string }>;
   updateDownload(): Promise<{ ok: boolean; path?: string; error?: string }>;
   updateApply(file: string): Promise<{ ok: boolean; error?: string }>;
   capture(): Promise<{ ok: boolean; path?: string; error?: string }>;
