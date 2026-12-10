@@ -1,6 +1,6 @@
 {
   "name": "moocr",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "本地运行的 OCR 桌面工具：图像 / PDF → Markdown，表格转 HTML、公式转 Word 公式，基于 Xiaomi-OCR-0 与 llama.cpp Vulkan 后端。",
