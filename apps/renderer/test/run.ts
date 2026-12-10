@@ -34,6 +34,7 @@ import {
   selectRange,
   toggleSelection,
   touchResident,
+  usesTextLayer,
   visibleHits,
   type FileGroup,
   type PageItem,
@@ -161,8 +162,20 @@ console.log('stats');
   eq('没有不稳页时计数为 0', s.unstable, 0);
 }
 
-// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────
-console.log('unstable');
+// ── 文本层：默认不走，单页覆盖优先 ─────────────────────────────
+console.log('textlayer mode');
+{
+  const plain = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(), resultTask: 'document', resultPreset: 'standard' });
+  check('全局开关关着时默认走 OCR', !usesTextLayer(plain, false));
+  check('全局开关打开后走文本层', usesTextLayer(plain, true));
+
+  const forcedOcr = { ...plain, pageMode: 'ocr' as const };
+  check('单页指定 OCR 时压过全局开关', !usesTextLayer(forcedOcr, true));
+  const forcedText = { ...plain, pageMode: 'text' as const };
+  check('单页指定文本层时压过全局开关', usesTextLayer(forcedText, false));
+}
+
+// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────console.log('unstable');
 {
   const withAgree = (agree: number | undefined, task = 'document', preset = 'standard') => {
     const r = pageResult();

@@ -10,6 +10,7 @@ import {
   groupStats,
   isStale,
   sampleUnstable,
+  usesTextLayer,
   type FileGroup,
   type GroupStats,
   type PageItem,
@@ -63,7 +64,10 @@ export interface FileTreeProps {
   onToggleCollapse: (groupId: string) => void;
   onRunGroup: (group: FileGroup) => void;
   onRunPage: (page: PageItem) => void;
-  onToggleForceOcr: (page: PageItem) => void;
+  /** 切换这一页的来源：用 PDF 文本层 / 整页走模型 */
+  onTogglePageMode: (page: PageItem) => void;
+  /** 全局「文本层」开关：决定没有单独指定来源的页走哪条路 */
+  textLayerMode: boolean;
   onRemovePage: (page: PageItem) => void;
   onRemoveGroup: (group: FileGroup) => void;
 }
@@ -225,6 +229,11 @@ export function FileTree(props: FileTreeProps) {
                               不稳 {Math.round(unstable * 100)}%
                             </span>
                           )}
+                          {p.textLayerFallback && (
+                            <span className="fallback-tag" title={`文本层不可用，已改整页识别：${p.textLayerFallback}`}>
+                              转 OCR
+                            </span>
+                          )}
                           <span className="status-text">
                             {hit ? '命中 · ' : ''}
                             {statusLabel(p, task, preset)}
@@ -232,20 +241,23 @@ export function FileTree(props: FileTreeProps) {
                         </span>
                       </span>
                       <span className="acts">
-                        {p.textLayer && (
+                        {/* PDF 页才有「用文本层/走模型」这个选择。默认模式关着时这些页还没有
+                            文本层数据，但按钮要照常出现：点它就是「这一页改用文本层」，
+                            数据在做这个决定时按需抽取（抽不到会明确告诉用户） */}
+                        {(p.pageNo !== undefined || p.textLayer) && (
                           <button
                             title={
-                              p.forceOcr
-                                ? '这一页当前强制走 OCR，点击改回优先用文本层并重跑'
-                                : '这一页当前优先用文本层，点击强制走 OCR 并重跑'
+                              usesTextLayer(p, props.textLayerMode)
+                                ? '这一页当前用 PDF 文本层拼正文，点击改成整页模型识别并重跑'
+                                : '这一页当前走整页模型识别，点击改成用 PDF 文本层并重跑'
                             }
-                            className={p.forceOcr ? 'on' : undefined}
+                            className={usesTextLayer(p, props.textLayerMode) ? 'on' : undefined}
                             onClick={(e) => {
                               e.stopPropagation();
-                              props.onToggleForceOcr(p);
+                              props.onTogglePageMode(p);
                             }}
                           >
-                            {p.forceOcr ? '模' : '文'}
+                            {usesTextLayer(p, props.textLayerMode) ? '文' : '模'}
                           </button>
                         )}
                         <button

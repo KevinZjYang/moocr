@@ -425,7 +425,16 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   const failed = assemblePage(page, [{ kind: 'table', rect: tableRect, replacement: '', ok: false }]);
   check('失败时保留原文', failed.markdown.includes('项目 数量'), failed.markdown);
   eq('失败计数', failed.applied.failed, 1);
+  eq('表格失败单独记账', failed.applied.failedTables, 1);
+  eq('表格失败不计进公式失败', failed.applied.failedFormulas, 0);
   check('失败给 warning', failed.warnings.length > 0);
+
+  // 公式失败与表格失败要能分开：表格没还原就得整页回退 OCR，公式没还原保留原文即可
+  const formulaFailed = assemblePage(page, [
+    { kind: 'formula', rect: { x: 100, y: 600, width: 200, height: 20 }, replacement: '', ok: false },
+  ]);
+  eq('公式失败单独记账', formulaFailed.applied.failedFormulas, 1);
+  eq('公式失败不计进表格失败', formulaFailed.applied.failedTables, 0);
 
   // 框内行宽度不一（模拟单元格文字长短不同）：都必须被认领，不能有漏网的行重复输出
   const mixed = pageOf([
@@ -615,9 +624,39 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
     crops: [crop],
     preset: 'standard',
     parallel: 1,
-    identify: async () => ({ ok: true, results: [wrapped('p1 table#0', '<table><tr><td>a</td></tr></table>')] }),
+    identify: async () => ({
+      ok: true,
+      // 真实的表格回填会把单元格文字带回来（正文保护按「保住一半汉字」判）
+      results: [wrapped('p1 table#0', '<table><tr><td>第二段正文，又讲一件事。</td></tr></table>')],
+    }),
   });
   check('成功时返回结果并标记来源', 'result' in happy && happy.result.source === 'textlayer', happy);
+
+  // 表格没还原 → 整页回退。表格页的文本层是「一格里几个字串在一起」的错行，
+  // 保留原文等于把错的东西交给用户（实测一份规范 PDF 整张续表全是乱序字）。
+  const tableLost = await runTextLayerPage({
+    label: 'p1',
+    pageText: page,
+    crops: [crop],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: true, results: [wrapped('p1 table#0', '<table><tr><td>a</td></tr></table>')] }),
+  });
+  check(
+    '表格被正文保护拒掉时整页回退',
+    'fallback' in tableLost && tableLost.fallback.includes('表格没能还原'),
+    tableLost
+  );
+
+  const emptyTable = await runTextLayerPage({
+    label: 'p1',
+    pageText: page,
+    crops: [crop],
+    preset: 'standard',
+    parallel: 1,
+    identify: async () => ({ ok: true, results: [wrapped('p1 table#0', '  ')] }),
+  });
+  check('表格回填为空时整页回退', 'fallback' in emptyTable && emptyTable.fallback.includes('表格没能还原'), emptyTable);
 
   const notLatex = await runTextLayerPage({
     label: 'p1',

@@ -146,6 +146,14 @@ export async function runTextLayerPage(input: TextLayerInput): Promise<TextLayer
   }
 
   const assembled = assemblePage(input.pageText, patches);
+  // 表格没还原就不能交这份结果：表格页的文本层是「一格里几个字串在一起」的错行，
+  // 保留原文等于把错的东西交给用户（实测一份国产规范 PDF 整张续表全是乱序字）。
+  // 公式失败没有这个性质，保留原文反而是对的（漏一条公式看得见，句子没被吞）。
+  if (assembled.applied.failedTables > 0) {
+    return {
+      fallback: `这一页有 ${assembled.applied.failedTables} 处表格没能还原，文本层原文是错行的，已改用整页识别`,
+    };
+  }
   // 与 OCR 路径同一套规范化（去代码围栏、OTSL→HTML 之类），否则两条路的产出不等价
   const normalized = normalizeMarkdown(assembled.markdown);
   if (!normalized.markdown.trim()) return { fallback: '文本层组装结果为空' };

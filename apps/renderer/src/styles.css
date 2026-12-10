@@ -788,6 +788,17 @@ main > * {
   font-variant-numeric: tabular-nums;
 }
 
+/* 文本层不可用、已改整页识别的页：中性色，不是「有问题」而是「换了条路」 */
+.file .fallback-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 14px;
+}
+
 /* ── 连续视图（中栏预览 / 右栏结果） ──────────────────────── */
 .stack {
   display: flex;

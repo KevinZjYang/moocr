@@ -85,8 +85,16 @@ export interface PageItem {
   textLayer?: PageText;
   /** 文本层页里需要局部 OCR 的区域，图已裁好 */
   crops?: { kind: 'table' | 'formula'; rect: { x: number; y: number; width: number; height: number }; dataUrl: string }[];
-  /** 用户对某页强制走 OCR，忽略文本层 */
-  forceOcr?: boolean;
+  /**
+   * 这一页用哪条路：`text` = 用 PDF 文本层拼正文，`ocr` = 整页送给模型。
+   * 不填就跟随工具栏的全局开关（见 `usesTextLayer`）。
+   */
+  pageMode?: 'text' | 'ocr';
+  /**
+   * 上一次跑文本层时被判定不可用、已改走 OCR 的原因。
+   * 左栏据此标「转 OCR」——用户得知道这页为什么没走文本层。
+   */
+  textLayerFallback?: string;
   /**
    * 位图不在内存里，滚到跟前再向已打开的 PDF 要（G24）。
    * 200 页 PDF 全留位图要几百 MB，而用户一次只看一两页。
@@ -154,6 +162,17 @@ export function isStale(p: PageItem, task: string, preset: string): boolean {
 /** 待识别：没跑过、失败过、或结果过期 */
 export function isPending(p: PageItem, task: string, preset: string): boolean {
   return p.status === 'idle' || p.status === 'error' || isStale(p, task, preset);
+}
+
+/**
+ * 这一页该不该用 PDF 文本层。
+ *
+ * 默认**不用**（工具栏「文本层」开关默认关）：文本层看似正常、字却全错的情况
+ * 无法自动识别（详见 docs/compose/spec/textlayer-first.md S2.11），只能由用户显式开启。
+ * 单页的 `pageMode` 优先于全局开关。
+ */
+export function usesTextLayer(p: PageItem, quickMode: boolean): boolean {
+  return p.pageMode ? p.pageMode === 'text' : quickMode;
 }
 
 /**

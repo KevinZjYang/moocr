@@ -49,7 +49,15 @@ export interface PatchInput {
 export interface AssembleResult {
   markdown: string;
   warnings: string[];
-  applied: { tables: number; formulas: number; failed: number };
+  applied: {
+    tables: number;
+    formulas: number;
+    /** 两块失败数之和，界面一直用它 */
+    failed: number;
+    /** 表格区域没能还原的个数：表格页没有别的退路，编排层据此整页回退 OCR */
+    failedTables: number;
+    failedFormulas: number;
+  };
 }
 
 function normalizeReplacement(patch: PatchInput): string {
@@ -80,25 +88,32 @@ export function assemblePage(page: PageText, patches: PatchInput[]): AssembleRes
   let tables = 0;
   let formulas = 0;
   let failed = 0;
+  let failedTables = 0;
+  let failedFormulas = 0;
+  /** 失败要分种类记账：表格没还原这页就该整页回退 OCR，公式没有这个必要 */
+  const reject = (kind: RegionKind, reason: string) => {
+    failed++;
+    if (kind === 'table') failedTables++;
+    else failedFormulas++;
+    warnings.push(reason);
+  };
 
   patches.forEach((patch, pi) => {
     if (!patch.ok) {
-      failed++;
-      warnings.push(
+      reject(
+        patch.kind,
         patch.kind === 'table' ? '有表格区域的局部 OCR 失败，已保留文本层原文' : '有公式区域的局部 OCR 失败，已保留文本层原文'
       );
       return;
     }
     const replacement = normalizeReplacement(patch);
     if (!replacement) {
-      failed++;
-      warnings.push('局部 OCR 返回空内容，已保留文本层原文');
+      reject(patch.kind, '局部 OCR 返回空内容，已保留文本层原文');
       return;
     }
     const idxs = linesInRect(lines, patch.rect);
     if (!idxs.length) {
-      failed++;
-      warnings.push('局部 OCR 的区域在文本层里找不到对应行，已忽略该结果');
+      reject(patch.kind, '局部 OCR 的区域在文本层里找不到对应行，已忽略该结果');
       return;
     }
     // 正文保护：区域里认领到的行带汉字，回填内容却把这些汉字丢了大半
@@ -111,8 +126,8 @@ export function assemblePage(page: PageText, patches: PatchInput[]): AssembleRes
     const sourceHan = hanCount(idxs.map((i) => lines[i].text).join(''));
     const keptHan = hanCount(replacement);
     if (sourceHan > 0 && keptHan * 2 < sourceHan) {
-      failed++;
-      warnings.push(
+      reject(
+        patch.kind,
         `${
           patch.kind === 'table' ? '表格' : '公式'
         }区域的原文含 ${sourceHan} 个汉字，回填只剩 ${keptHan} 个，已保留文本层原文`
@@ -155,6 +170,6 @@ export function assemblePage(page: PageText, patches: PatchInput[]): AssembleRes
   return {
     markdown: parts.join('\n\n').trim() + (parts.length ? '\n' : ''),
     warnings,
-    applied: { tables, formulas, failed },
+    applied: { tables, formulas, failed, failedTables, failedFormulas },
   };
 }
