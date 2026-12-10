@@ -25,6 +25,14 @@ export interface StackProps {
   /** 手工修订（G22） */
   onRevise?: (page: PageItem, markdown: string) => void;
   onRevert?: (page: PageItem) => void;
+  /** 结果栏搜索与跳页（S2.3）：只在右栏头部渲染 */
+  search?: string;
+  hitCount?: number;
+  jumpNo?: string;
+  onSearch?: (v: string) => void;
+  onSubmitSearch?: () => void;
+  onJumpNo?: (v: string) => void;
+  onSubmitJump?: () => void;
 }
 
 function fmtMs(ms: number): string {
@@ -406,6 +414,45 @@ export function ResultStack(props: StackProps) {
 
   return (
     <section className="stack result-stack">
+      {/* 搜索与跳页属于结果栏（S2.3）：它们只作用于结果内容，
+          放在文档级工具栏里既占位置又容易和窗口宽度打架 */}
+      {props.search !== undefined && (
+        <div className="col-head">
+          <span className="col-head-title">识别结果</span>
+          <span className="find">
+            <input
+              type="search"
+              value={props.search}
+              placeholder="搜结果…（回车跳下一处）"
+              onChange={(e) => props.onSearch?.(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                props.onSubmitSearch?.();
+              }}
+            />
+            {props.search.trim() !== '' && (
+              <span className="find-count" title="命中的可见页数（折叠起来的组不算）">
+                {props.hitCount ?? 0}
+              </span>
+            )}
+            <input
+              className="jump"
+              type="text"
+              inputMode="numeric"
+              value={props.jumpNo ?? ''}
+              placeholder="跳到页"
+              title="输入页号后回车：先在本文件里找物理页号，找不到再按可见顺序数"
+              onChange={(e) => props.onJumpNo?.(e.target.value.replace(/[^\d]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                props.onSubmitJump?.();
+              }}
+            />
+          </span>
+        </div>
+      )}
       <div className="stack-scroll" ref={props.registerScroll}>
         {blocks.length === 0 && <div className="empty">识别结果会显示在这里</div>}
         {blocks.map(({ group, page }) => (

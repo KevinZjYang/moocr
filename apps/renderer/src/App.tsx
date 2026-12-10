@@ -1624,6 +1624,10 @@ export default function App(): JSX.Element {
               {showSchema ? '收起 schema' : '字段 schema'}
             </button>
           )}
+        </div>
+
+        {/* 第二组：动作。换行只发生在组与组之间，组内永不拆开（S2.2） */}
+        <div className="controls toolbar-actions">
 
           <button
             className={busy ? 'danger' : 'primary'}
@@ -1714,68 +1718,6 @@ export default function App(): JSX.Element {
                 </label>
               </div>
             )}
-          </div>
-
-          {/* 右侧聚合：和左边同处一个可换行容器，空间够就排一行，不够才整体换行 */}
-          <div className="server-group">
-            {batch && (
-              <span className="batch">
-                识别中 {batch.done.size}/{batch.keys.length}
-                {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
-              </span>
-            )}
-          {/* 搜索与跳页（G21）：几百页里找「附件 A」不必狂按方向键 */}
-          <span className="find">
-            <input
-              type="search"
-              value={search}
-              placeholder="搜结果…（回车跳下一处）"
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key !== 'Enter') return;
-                e.preventDefault();
-                // 回车不等去抖：先让关键词立即生效，再按它跳
-                setSearchQuery(search);
-                jumpToMatch(search);
-              }}
-            />
-            {search.trim() !== '' && (
-              <span className="find-count" title="命中的可见页数（折叠起来的组不算）">
-                {hitPages.length}
-              </span>
-            )}
-            <input
-              className="jump"
-              type="text"
-              inputMode="numeric"
-              value={jumpNo}
-              placeholder="跳到页"
-              title="输入页号后回车：先在本文件里找物理页号，找不到再按可见顺序数"
-              onChange={(e) => setJumpNo(e.target.value.replace(/[^\d]/g, ''))}
-              onKeyDown={(e) => {
-                if (e.key !== 'Enter') return;
-                e.preventDefault();
-                jumpToPage();
-              }}
-            />
-          </span>
-          {/* 缓存占用（G29）：不给数字的话「清缓存」永远是一件凭感觉的事 */}
-          {cacheInfo && (
-            <span
-              className="cache-use"
-              title={`识别结果缓存 ${cacheInfo.entries} 条，命中 ${cacheInfo.hits} 次 / 未命中 ${cacheInfo.misses} 次；截图 ${mb(
-                cacheInfo.capturesBytes
-              )}，粘贴 ${mb(cacheInfo.pastesBytes)}`}
-            >
-              缓存 {mb(cacheInfo.bytes)} / {mb(cacheInfo.limitBytes)}
-            </span>
-          )}
-          <div className={`server ${server.state}`}>
-            {server.state === 'idle' && '服务未启动'}
-            {server.state === 'starting' && (server.message ?? '加载模型…')}
-            {server.state === 'restarting' && '切换预设，重启服务…'}
-            {server.state === 'ready' && `服务就绪 · ${server.preset}`}
-          </div>
           </div>
         </div>
       </header>
@@ -1914,8 +1856,46 @@ export default function App(): JSX.Element {
           onRerun={(p) => runOrWarn([p])}
           onRevise={revise}
           onRevert={revertEdit}
+          search={search}
+          hitCount={hitPages.length}
+          jumpNo={jumpNo}
+          onSearch={setSearch}
+          onSubmitSearch={() => {
+            // 回车不等去抖：先让关键词立即生效，再按它跳
+            setSearchQuery(search);
+            jumpToMatch(search);
+          }}
+          onJumpNo={setJumpNo}
+          onSubmitJump={jumpToPage}
         />
       </main>
+
+      {/* 全局状态栏（S2.4）：只读状态不进操作栏 */}
+      <footer className="statusbar">
+        <div className={`server ${server.state}`}>
+          {server.state === 'idle' && '服务未启动'}
+          {server.state === 'starting' && (server.message ?? '加载模型…')}
+          {server.state === 'restarting' && '切换预设，重启服务…'}
+          {server.state === 'ready' && `服务就绪 · ${server.preset}`}
+        </div>
+        {batch && (
+          <span className="batch">
+            识别中 {batch.done.size}/{batch.keys.length}
+            {batch.keys.length > batch.done.size ? ` · 剩 ${batch.keys.length - batch.done.size}` : ''}
+          </span>
+        )}
+        <span className="statusbar-spacer" />
+        {cacheInfo && (
+          <span
+            className="cache-use"
+            title={`识别结果缓存 ${cacheInfo.entries} 条，命中 ${cacheInfo.hits} 次 / 未命中 ${cacheInfo.misses} 次；截图 ${mb(
+              cacheInfo.capturesBytes
+            )}，粘贴 ${mb(cacheInfo.pastesBytes)}`}
+          >
+            缓存 {mb(cacheInfo.bytes)} / {mb(cacheInfo.limitBytes)}
+          </span>
+        )}
+      </footer>
 
       {runtimeOpen && (
         <RuntimePanel

@@ -236,9 +236,12 @@ select {
 .toolbar {
   display: flex;
   align-items: center;
+  /* 换行只发生在组与组之间；组内由 .controls 的 nowrap 兜住，
+     所以窗口再窄也不会把「任务」「预设」这些标签压成竖排 */
+  flex-wrap: wrap;
+  /* gap 是简写，必须写在 row-gap 前面，否则会把行距一起重置 */
   gap: 16px;
-  /* 控件会随功能增加（搜索、跳页、缓存、服务状态…），高度必须能长：
-     固定 54px 时它们会被压成竖排文字，是这一版实际踩到的坑 */
+  row-gap: 6px;
   min-height: 54px;
   flex: 0 0 auto;
   padding: 6px 14px;
@@ -273,11 +276,10 @@ select {
 .controls {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  row-gap: 8px;
+  /* 组内永不换行：换行只发生在组与组之间（S2.2） */
+  flex-wrap: nowrap;
   gap: 10px;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 0 0 auto;
 }
 
 /* 任何控件都不许被压窄：宁可换行，也不要让「任务」「预设」竖着排 */
@@ -913,14 +915,7 @@ main > * {
   border-bottom: 1px solid var(--border);
 }
 
-/* 识别中：工具栏右上角的批次计数器 */
-.server-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
+/* 识别中：底部状态栏里的批次计数器（S2.4 起不再挂在工具栏上） */
 .batch {
   padding: 4px 10px;
   border: 1px solid var(--warn-line);
@@ -1348,10 +1343,6 @@ pre.json {
   font-size: 12px;
   outline: none;
 }
-.find input[type='search'] {
-  /* 1440 宽时工具栏刚好容纳一行，再宽就会把右侧聚合块挤到第二行 */
-  width: 138px;
-}
 .find input.jump {
   width: 62px;
 }
@@ -1367,6 +1358,72 @@ pre.json {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
+
+/* 结果栏头部（S2.3）：搜索与跳页按归属放在这里，不随结果滚动 */
+.col-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  /* gap 简写在前，行距才生效（见 .toolbar 同一处坑） */
+  gap: 10px;
+  row-gap: 6px;
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.col-head-title {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 头部的搜索框吃掉剩余宽度；窄到装不下时整条头部换行，而不是把输入框藏起来 */
+.col-head .find {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.col-head .find input[type='search'] {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 120px;
+}
+.col-head .find input.jump {
+  flex: 0 0 auto;
+}
+
+/* 全局状态栏（S2.4）：只读状态，放按钮会让它变成第二根工具栏 */
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+}
+.statusbar-spacer {
+  flex: 1 1 auto;
+}
+.statusbar .server {
+  padding: 0;
+  border: 0;
+  /* 加载期的 message 是推理服务器的原始日志行，不封顶会把右侧的缓存数字挤出可视区 */
+  max-width: min(40vw, 420px);
+  overflow: hidden;
+}
+.statusbar .batch {
+  /* 状态栏只有 24px 高，沿用工具栏那套 4px 内边距会把圆角压扁 */
+  padding: 0 8px;
+  border-radius: 9px;
+  line-height: 20px;
+}
+
 
 /* 缓存占用（G29）：给数字才谈得上「该不该清」 */
 .cache-use {
