@@ -232,14 +232,45 @@ select {
   white-space: nowrap;
 }
 
+/* GitHub 图标：标题栏左侧是可拖拽区，按钮必须自己退出拖拽，否则点不动 */
+.tb-gh {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: 0.12s;
+}
+.tb-gh:hover {
+  color: var(--text);
+  background: var(--panel-3);
+}
+.tb-gh:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* ── toolbar ─────────────────────────────────────────────── */
 .toolbar {
   display: flex;
   align-items: center;
+  /* 换行只发生在组与组之间；组内由 .controls 的 nowrap 兜住，
+     所以窗口再窄也不会把「任务」「预设」这些标签压成竖排 */
+  flex-wrap: wrap;
+  /* gap 是简写，必须写在 row-gap 前面，否则会把行距一起重置 */
   gap: 16px;
-  height: 54px;
-  flex: 0 0 54px;
-  padding: 0 14px;
+  row-gap: 6px;
+  min-height: 54px;
+  flex: 0 0 auto;
+  padding: 6px 14px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
@@ -271,7 +302,15 @@ select {
 .controls {
   display: flex;
   align-items: center;
+  /* 组内永不换行：换行只发生在组与组之间（S2.2） */
+  flex-wrap: nowrap;
   gap: 10px;
+  flex: 0 0 auto;
+}
+
+/* 任何控件都不许被压窄：宁可换行，也不要让「任务」「预设」竖着排 */
+.controls > * {
+  flex: 0 0 auto;
 }
 
 .controls label {
@@ -280,6 +319,7 @@ select {
   gap: 6px;
   color: var(--muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .controls select {
@@ -303,6 +343,8 @@ select {
   padding: 6px 13px;
   cursor: pointer;
   transition: 0.12s;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .controls button:hover:not(:disabled) {
@@ -899,14 +941,7 @@ main > * {
   border-bottom: 1px solid var(--border);
 }
 
-/* 识别中：工具栏右上角的批次计数器 */
-.server-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
+/* 识别中：底部状态栏里的批次计数器（S2.4 起不再挂在工具栏上） */
 .batch {
   padding: 4px 10px;
   border: 1px solid var(--warn-line);
@@ -1225,4 +1260,208 @@ pre.json {
   color: var(--json-fg);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ── 搜索命中（G21）───────────────────────────────────────────── */
+/* 命中页在文件列表里左侧加一道竖线：只改文字颜色的话，滚到跟前才看得见 */
+.file.hit {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.result-block.hit > .page-head {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.result-block.hit.active > .page-head {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* ── 框选识别（G14）──────────────────────────────────────────── */
+/* 拉框必须相对图片容器定位：框是屏幕坐标画的，原图坐标要按缩放比换算 */
+.page-canvas {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+.preview-block.region-mode .page-canvas {
+  cursor: crosshair;
+}
+/* 拉框时别让浏览器把拖拽当图片拖动 / 选中文本 */
+.preview-block.region-mode .page-canvas img {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.region-box {
+  position: absolute;
+  border: 1.5px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none;
+}
+.region-note {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  pointer-events: none;
+}
+.region-hint {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  padding: 6px 12px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--warn-line);
+}
+
+/* ── 结果编辑（G22）──────────────────────────────────────────── */
+.editor {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--sunken);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font: 12.5px/1.65 var(--mono);
+  outline: none;
+}
+.editor:focus {
+  border-color: var(--accent);
+}
+
+/* ── 密码询问（G19）──────────────────────────────────────────── */
+.password-bar input {
+  margin-left: 8px;
+  padding: 3px 8px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font: inherit;
+  outline: none;
+}
+.password-bar input:focus {
+  border-color: var(--accent);
+}
+
+/* ── 搜索与跳页（G21）────────────────────────────────────────── */
+.find {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.find input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.find input.jump {
+  width: 62px;
+}
+.find input:focus {
+  border-color: var(--accent);
+}
+.find-count {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-fg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 结果栏头部（S2.3）：搜索与跳页按归属放在这里，不随结果滚动 */
+.col-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  /* gap 简写在前，行距才生效（见 .toolbar 同一处坑） */
+  gap: 10px;
+  row-gap: 6px;
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.col-head-title {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 头部的搜索框吃掉剩余宽度；窄到装不下时整条头部换行，而不是把输入框藏起来 */
+.col-head .find {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.col-head .find input[type='search'] {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 120px;
+}
+.col-head .find input.jump {
+  flex: 0 0 auto;
+}
+
+/* 全局状态栏（S2.4）：只读状态，放按钮会让它变成第二根工具栏 */
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+}
+.statusbar-spacer {
+  flex: 1 1 auto;
+}
+.statusbar .server {
+  padding: 0;
+  border: 0;
+  /* 加载期的 message 是推理服务器的原始日志行，不封顶会把右侧的缓存数字挤出可视区 */
+  max-width: min(40vw, 420px);
+  overflow: hidden;
+}
+.statusbar .batch {
+  /* 状态栏只有 24px 高，沿用工具栏那套 4px 内边距会把圆角压扁 */
+  padding: 0 8px;
+  border-radius: 9px;
+  line-height: 20px;
+}
+
+
+/* 缓存占用（G29）：给数字才谈得上「该不该清」 */
+.cache-use {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* 处于开启态的开关按钮（框选识别）：不给反馈就看不出它是不是开着 */
+.controls button.on {
+  border-color: var(--accent);
+  color: var(--accent);
 }

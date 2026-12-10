@@ -24,7 +24,8 @@ interface TextItemLike {
 export interface PdfPageLike {
   getViewport(params: { scale: number }): { width: number; height: number };
   getTextContent(): Promise<{ items: unknown[] }>;
-  getOperatorList(): Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
+  /** pdf.js 的 argsArray 允许 null 元素（不传参数的算子），别收窄成 unknown[][] */
+  getOperatorList(): Promise<{ fnArray: number[]; argsArray: (unknown[] | null)[] }>;
 }
 
 /** pdfjs 的路径指令编号：各构建一致，但由调用方传进来，不在本包写死 */
@@ -85,7 +86,7 @@ function toRawItems(items: unknown[]): RawTextItem[] {
  *
  * 只有被**描边**过的路径才算框线：填充的矩形通常是单元格底色，不是表格边。
  */
-function collectRules(fnArray: number[], argsArray: unknown[][], opts: Required<ExtractOptions>): Rule[] {
+function collectRules(fnArray: number[], argsArray: (unknown[] | null)[], opts: Required<ExtractOptions>): Rule[] {
   const o = opts.ops;
   const rules: Rule[] = [];
   let pending: Rule[] = [];
@@ -175,7 +176,8 @@ function collectRules(fnArray: number[], argsArray: unknown[][], opts: Required<
 
   for (let i = 0; i < fnArray.length; i++) {
     const fn = fnArray[i];
-    const args = Array.isArray(argsArray[i]) ? (argsArray[i] as unknown[]) : [];
+    const raw = argsArray[i];
+    const args = Array.isArray(raw) ? raw : [];
 
     if (fn === o.constructPath) {
       // [ops, 立即参数, 变换后的点]
@@ -216,7 +218,7 @@ export async function extractPageText(page: PdfPageLike, opts: ExtractOptions): 
   const rawItems = toRawItems(content.items);
 
   // 只兜 getOperatorList 本身：collectRules 里的编程错误要被暴露出来，不能被当成「这页没有框线」
-  let opList: { fnArray: number[]; argsArray: unknown[][] } | null = null;
+  let opList: Awaited<ReturnType<PdfPageLike['getOperatorList']>> | null = null;
   try {
     opList = await page.getOperatorList();
   } catch {

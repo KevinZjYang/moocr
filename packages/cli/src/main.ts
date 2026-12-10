@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { runBatch, PROMPTS, DEFAULT_MAX_TOKENS, type TaskKind } from '../../core/src/pipeline.ts';
+import { runBatch, PROMPTS, DEFAULT_MAX_TOKENS, type PageResult, type TaskKind } from '../../core/src/pipeline.ts';
 import { startServer, stopServer, resolvePaths, isHealthy } from '../../inference/src/server.ts';
 
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff']);
@@ -247,9 +247,11 @@ async function main(): Promise<void> {
     }
   }
 
-  const ok = results.filter((r) => !('error' in r));
+  // runBatch 的元素可能是 undefined（worker 被 shouldStop 提前掐掉），
+  // 所以先收窄成「有结果且没报错」的那一类，再取时间统计
+  const ok = results.filter((r): r is PageResult => !!r && !('error' in r));
   const failed = results.length - ok.length;
-  const sumWall = ok.reduce((s, r) => s + (r as Exclude<typeof r, { error: string }>).timings.wallMs, 0);
+  const sumWall = ok.reduce((s, r) => s + r.timings.wallMs, 0);
   log(
     `完成 ${ok.length}/${results.length} 页，总耗时 ${fmtMs(totalMs)}，` +
       `单页均值 ${fmtMs(ok.length ? sumWall / ok.length : 0)}` +

@@ -57,6 +57,36 @@ export function looksLikeLatex(text: string): boolean {
   return depth === 0;
 }
 
+/**
+ * 文本层整页结果的缓存指纹（capability-gaps G15）。
+ *
+ * 文本层页的正文在渲染进程里组装，主进程插不上手，所以由这里算出指纹、
+ * 交给主进程按指纹落盘。指纹取「页文本层 + 裁片位置与内容 + 档位 + 版本」：
+ * 任何一样变了组装结果就可能变，缓存必须失效。
+ *
+ * 版本常量改一次 = 旧缓存全部作废。改 normalize/assemble 的行为时要加一，
+ * 否则用户会拿到上一版逻辑拼出来的结果（与主进程 PIPELINE_VERSION 同理）。
+ */
+export const TEXTLAYER_CACHE_VERSION = 3;
+
+/** FNV-1a 32 位：够短（8 位十六进制）且不需要额外依赖 */
+function fnv1a(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export function textLayerFingerprint(input: { pageText: PageText; crops: PdfCrop[]; preset: string }): string {
+  const text = input.pageText.lines.map((l) => l.text).join('\u0001');
+  const crops = input.crops
+    .map((c) => `${c.kind}:${Math.round(c.rect.x)},${Math.round(c.rect.y)},${Math.round(c.rect.width)},${Math.round(c.rect.height)}:${c.dataUrl.length}`)
+    .join('\u0002');
+  return `tl${TEXTLAYER_CACHE_VERSION}-${fnv1a(`${input.preset}\u0003${text}\u0003${crops}`)}`;
+}
+
 export async function runTextLayerPage(input: TextLayerInput): Promise<TextLayerOutcome> {
   const gate = checkTextLayer(input.pageText);
   if (!gate.usable) return { fallback: gate.reasons.join('；') };

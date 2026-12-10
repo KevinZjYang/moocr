@@ -99,3 +99,7 @@ void window.overlay.config().then((cfg) => {
   }
   shot.src = cfg.imageDataUrl;
 });
+
+// 本文件是 ES 模块（overlay.html 用 type="module" 引入）：没有这行时
+// `declare global` 会被当成「在非模块里做全局增强」而报错。
+export {};

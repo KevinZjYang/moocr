@@ -5,7 +5,18 @@
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
-import { toMarkdown, toHtmlDocument, toDocxBuffer, splitMarkdownAssets } from '../src/index.ts';
+import {
+  toMarkdown,
+  toHtmlDocument,
+  toDocxBuffer,
+  splitMarkdownAssets,
+  extractTables,
+  gridToCsv,
+  tablesToCsvFiles,
+  tablesToXlsx,
+  toXlsxBuffer,
+  unzipStore,
+} from '../src/index.ts';
 import { escapeOmmlText, normalizeMathGlyphs } from '../src/math-omml.ts';
 import { parseTableHtml } from '../../postprocess/src/html.ts';
 
@@ -255,6 +266,19 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   // 图注在但没有图（扫描件/早期结果）：留可见标记，不能崩
   const noImage = await toDocxBuffer([{ label: 'p2', markdown: '![正文里的图]()' }]);
   ok('docx 无图时不崩', noImage.subarray(0, 2).toString('hex') === '504b');
+
+  // G7：非 PNG 图片按魔数认类型，不能退化成 `[图]`
+  // 最小 JPEG：SOI + JFIF 段 + SOF0（200×100） + EOI
+  const jpeg = Buffer.from(
+    'ffd8ffe000104a46494600010100000100010000ffc0001108006400c803011100021101031101ffd9',
+    'hex'
+  );
+  const jpegMd = `![图 2 照片](data:image/jpeg;base64,${jpeg.toString('base64')})`;
+  const jpegDocx = await toDocxBuffer([{ label: 'p3', markdown: jpegMd }]);
+  const jpegXml = readZipEntry(jpegDocx, 'word/document.xml') ?? '';
+  ok('docx 收 JPEG（有 drawing 对象）', /<w:drawing/.test(jpegXml) && /a:blip/.test(jpegXml), jpegXml.slice(0, 200));
+  ok('docx 的 JPEG 不渲染成 [图]', !jpegXml.includes('[图]'));
+  ok('docx 打包了 .jpeg 媒体文件', jpegDocx.includes(Buffer.from('word/media/', 'utf8')) && /\.jpe?g/.test(jpegDocx.toString('latin1', 0, jpegDocx.length)));
 }
 
 // ---- 页标签：页码只出现一次 ----
@@ -299,6 +323,113 @@ function eq(name: string, actual: unknown, expected: unknown): void {
   );
   ok('第一页之前没有 ---', !md.trimStart().startsWith('---'), md.slice(0, 40));
   ok('页之间有 ---', /<!-- page 2[\s\S]{0,40}-->\n\n---/.test(md), md);
+}
+
+// ---- G23：表格导 CSV / XLSX ----
+{
+  const tbl = (head: string, rows: string) => `<table><tr>${head}</tr>${rows}</table>`;
+  const md = [
+    '表 1 参数',
+    '',
+    tbl('<th>名称</th><th colspan="2">取值</th>', '<tr><td>甲</td><td rowspan="2">一</td><td>1</td></tr><tr><td>乙</td><td>2</td></tr>'),
+    '',
+    '正文。',
+    '',
+    '表 2 结果',
+    '',
+    tbl('<th>项</th><th>值</th>', '<tr><td>准确率</td><td>97%</td></tr>'),
+    '',
+    '表 3 清单',
+    '',
+    tbl('<th>序号</th>', '<tr><td>1</td></tr>'),
+  ].join('\n');
+
+  const tables = extractTables(md);
+  eq('抠出 3 张表', tables.length, 3);
+  eq('表题进了 caption', tables[0].caption, '表 1 参数');
+  eq('colspan 展开成 3 列', tables[0].colCount, 3);
+
+  const csv = gridToCsv(tables[0]);
+  ok('CSV 带 BOM（Excel 才不乱码）', csv.startsWith('\ufeff'), csv.slice(0, 3));
+  ok('CSV 用 CRLF 换行', csv.includes('\r\n'));
+  ok('CSV 表头把跨列格铺平', csv.replace(/^\ufeff/, '').split('\r\n')[0] === '名称,取值,', csv.split('\r\n')[0]);
+
+  const files = tablesToCsvFiles(tables, 'sample');
+  eq('多表拆成多份 CSV', files.map((f) => f.path), ['sample-表1.csv', 'sample-表2.csv', 'sample-表3.csv']);
+  eq('单表不拆', tablesToCsvFiles([tables[0]], 'one').map((f) => f.path), ['one.csv']);
+
+  const xlsx = tablesToXlsx(tables, 'demo');
+  ok('xlsx 是 zip', xlsx.subarray(0, 2).toString('hex') === '504b');
+  const wb = unzipStore(xlsx, 'xl/workbook.xml')?.toString('utf8') ?? '';
+  eq('xlsx 有 3 个工作表', (wb.match(/<sheet /g) ?? []).length, 3);
+  ok('工作表名用表题', wb.includes('表 1 参数'), wb.slice(0, 200));
+  const sheet1 = unzipStore(xlsx, 'xl/worksheets/sheet1.xml')?.toString('utf8') ?? '';
+  ok('sheet1 有横向合并 B1:C1', sheet1.includes('ref="B1:C1"'), sheet1.slice(0, 300));
+  ok('sheet1 有纵向合并 B2:B3', sheet1.includes('ref="B2:B3"'), sheet1);
+  ok('纯数字写成数值单元格（Excel 能算）', /<c r="C2"><v>1<\/v><\/c>/.test(sheet1), sheet1);
+  const types = unzipStore(xlsx, '[Content_Types].xml')?.toString('utf8') ?? '';
+  eq('每个工作表都登记了 content type', (types.match(/spreadsheetml\.worksheet\+xml/g) ?? []).length, 3);
+
+  const fromPages = toXlsxBuffer([{ label: 'p1', markdown: md }]);
+  ok('从逐页结果也能导 xlsx', fromPages.subarray(0, 2).toString('hex') === '504b');
+}
+
+// ---------------------------------------------------------------- XLSX 良构
+{
+  // 一条非法控制字符就能让 Excel 报「文件已损坏」，而且坏的不是那一格 ——
+  // 整个工作簿打不开。所以这里不检查"我们写出来的字符串长什么样"，
+  // 而是把产物当黑盒：解出每个 part，做 Excel 会做的两件事——非法字符检查
+  // 和标签配平检查。
+  function balancedTags(xml: string): boolean {
+    const stack: string[] = [];
+    const re = /<(\/?)([A-Za-z_][\w.:-]*)([^>]*?)(\/?)>/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(xml))) {
+      const [, closing, name, , selfClose] = m;
+      if (selfClose) continue;
+      if (closing) {
+        if (stack.pop() !== name) return false;
+      } else {
+        stack.push(name);
+      }
+    }
+    return stack.length === 0;
+  }
+
+  const mkTable = (head: string, rows: string) => `<table><tr>${head}</tr>${rows}</table>`;
+  const nasty = [
+    mkTable('<th>编号</th>', '<tr><td>007</td></tr><tr><td>-5</td></tr><tr><td>a\u000Bb\u000Cc</td></tr>'),
+    mkTable('<th>公式</th>', '<tr><td>=1+1</td></tr>'),
+  ].join('\n');
+  const tables = extractTables(nasty);
+  eq('两张表都抽出来', tables.length, 2);
+
+  const csv0 = gridToCsv(tables[0]);
+  // CSV 没有「文本格式」这回事，Excel 双击仍会把 007 转成 7 —— 这是格式的锅，
+  // 这里只保证不改写原文；要保住编号请导 XLSX。
+  ok('CSV 原样输出编号文本', csv0.includes('007'), csv0);
+  ok('CSV 剔掉控制字符', !/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(csv0), csv0);
+  ok('CSV 负数是数据，不加引号', csv0.includes('-5') && !csv0.includes("'-5"), csv0);
+  const csv1 = gridToCsv(tables[1]);
+  ok('CSV 给公式前缀加引号挡注入', csv1.includes("'=1+1"), csv1);
+
+  const xlsx = tablesToXlsx(tables, 'nasty');
+  for (const part of [
+    'xl/workbook.xml',
+    'xl/worksheets/sheet1.xml',
+    'xl/worksheets/sheet2.xml',
+    'xl/styles.xml',
+    '[Content_Types].xml',
+  ]) {
+    const xml = unzipStore(xlsx, part)?.toString('utf8');
+    ok(`${part} 解得出`, !!xml);
+    if (!xml) continue;
+    ok(`${part} 无 XML 非法控制字符`, !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(xml), xml.slice(0, 160));
+    ok(`${part} 标签配平`, balancedTags(xml), xml.slice(0, 240));
+  }
+  const sheet1 = unzipStore(xlsx, 'xl/worksheets/sheet1.xml')?.toString('utf8') ?? '';
+  ok('前导零按文本写并套文本格式（不能变成 7）', /<c r="A2"[^>]*t="inlineStr"[^>]*s="1"/.test(sheet1), sheet1);
+  ok('正文里的 0x0B 被剔掉、同格其余字符保留', sheet1.includes('abc'), sheet1);
 }
 
 console.log(`${passed} passed, ${fails.length} failed`);

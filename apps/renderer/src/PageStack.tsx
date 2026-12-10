@@ -4,9 +4,9 @@
  * 两栏的 section 一一对应 —— 右栏对没有结果的页也渲染占位块，
  * 否则「滚到第几页」在两栏里会指向不同的东西，滚动联动就无从对齐。
  */
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView';
-import { isStale, visibleBlocks, type FileGroup, type PageItem, type PageResult } from './session';
+import { isStale, pageRevised, visibleBlocks, type FileGroup, type PageItem, type PageResult } from './session';
 
 export interface StackProps {
   groups: FileGroup[];
@@ -14,9 +14,25 @@ export interface StackProps {
   task: string;
   preset: string;
   busy: boolean;
+  /** 结果区搜索命中的页（G21）：中栏与右栏都要标出来 */
+  hits?: Set<string>;
   registerScroll: (el: HTMLElement | null) => void;
   onActivate: (key: string) => void;
   onRerun: (page: PageItem) => void;
+  /** 框选识别（G14）：非 null 时中栏可以拉框，值为要识别的类型 */
+  regionTask?: 'table' | 'formula' | null;
+  onRegion?: (page: PageItem, rect: { x: number; y: number; width: number; height: number }) => void;
+  /** 手工修订（G22） */
+  onRevise?: (page: PageItem, markdown: string) => void;
+  onRevert?: (page: PageItem) => void;
+  /** 结果栏搜索与跳页（S2.3）：只在右栏头部渲染 */
+  search?: string;
+  hitCount?: number;
+  jumpNo?: string;
+  onSearch?: (v: string) => void;
+  onSubmitSearch?: () => void;
+  onJumpNo?: (v: string) => void;
+  onSubmitJump?: () => void;
 }
 
 function fmtMs(ms: number): string {
@@ -38,6 +54,8 @@ function pageMeta(result: PageResult): string[] {
     `${result.summary.chars} 字`,
     result.summary.tables ? `${result.summary.tables} 表` : null,
     result.attempts.length > 1 ? `重试 ${result.attempts.length - 1} 次` : null,
+    // 自动选档 / 升档后这一页实际用的档位（G13/G9）：不写出来用户没法判断该不该信这一页
+    result.preset ? `档位 ${result.preset}` : null,
   ].filter(Boolean) as string[];
 }
 
@@ -53,6 +71,10 @@ function stateChips(page: PageItem, task: string, preset: string): string[] {
     if (isStale(page, task, preset)) chips.push('需重跑');
     if (page.result.source === 'textlayer') chips.push('文本层');
     if (page.result.cached) chips.push('缓存');
+    // 页级风险（G8）：高风险的页值得人看一眼，不标出来用户只能靠运气
+    if (page.result.risk?.level === 'high') chips.push('风险高');
+    else if (page.result.risk?.level === 'watch') chips.push('留意');
+    if (pageRevised(page)) chips.push('已修订');
   } else chips.push('待识别');
   return chips;
 }
@@ -71,13 +93,140 @@ function PageHead({ group, page, task, preset, children }: {
         {blockTitle(group, page)}
       </span>
       {stateChips(page, task, preset).map((c) => (
-        <span key={c} className={`chip${c === '需重跑' ? ' warn' : ''}`}>
+        <span key={c} className={`chip${c === '需重跑' || c === '风险高' ? ' warn' : ''}`}>
           {c}
         </span>
       ))}
       {page.status === 'running' && <span className="page-pulse" title="这一页正在识别" />}
       {children}
     </header>
+  );
+}
+
+type Box = { x: number; y: number; w: number; h: number };
+
+/**
+ * 一页预览块。
+ *
+ * 拉框（G14）必须在本块内部算坐标：框是相对**显示尺寸**画的，
+ * 而模型要的是**原图像素**坐标，两者差一个缩放比。放在块里才能直接拿
+ * 图片容器的 boundingRect 换算，不用把 DOM 尺寸往上层传。
+ */
+function PreviewBlock({
+  group,
+  page,
+  active,
+  task,
+  preset,
+  regionTask,
+  onActivate,
+  onRegion,
+}: {
+  group: FileGroup;
+  page: PageItem;
+  active: boolean;
+  task: string;
+  preset: string;
+  regionTask?: 'table' | 'formula' | null;
+  onActivate: () => void;
+  onRegion?: StackProps['onRegion'];
+}) {
+  const box = useRef<HTMLDivElement | null>(null);
+  const anchor = useRef<{ x: number; y: number } | null>(null);
+  const live = useRef<Box | null>(null);
+  const [drag, setDrag] = useState<Box | null>(null);
+
+  const at = (e: React.MouseEvent): { x: number; y: number; rect: DOMRect } | null => {
+    const el = box.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top, rect };
+  };
+
+  const down = (e: React.MouseEvent) => {
+    if (!regionTask || e.button !== 0) return;
+    const p = at(e);
+    if (!p) return;
+    e.preventDefault();
+    e.stopPropagation();
+    anchor.current = { x: p.x, y: p.y };
+    live.current = { x: p.x, y: p.y, w: 0, h: 0 };
+    setDrag(live.current);
+  };
+
+  const move = (e: React.MouseEvent) => {
+    const a = anchor.current;
+    if (!a) return;
+    const p = at(e);
+    if (!p) return;
+    live.current = {
+      x: Math.min(a.x, p.x),
+      y: Math.min(a.y, p.y),
+      w: Math.abs(p.x - a.x),
+      h: Math.abs(p.y - a.y),
+    };
+    setDrag(live.current);
+  };
+
+  const up = () => {
+    const a = anchor.current;
+    const d = live.current;
+    anchor.current = null;
+    live.current = null;
+    setDrag(null);
+    if (!a || !d || !box.current) return;
+    // 太小的框多半是误点：裁出来只有几个像素，送给模型也只会得到噪声
+    if (d.w < 12 || d.h < 12) return;
+    const shown = box.current.getBoundingClientRect();
+    const naturalW = page.width || shown.width;
+    const naturalH = page.height || shown.height;
+    const sx = naturalW / shown.width;
+    const sy = naturalH / shown.height;
+    onRegion?.(page, {
+      x: Math.round(d.x * sx),
+      y: Math.round(d.y * sy),
+      width: Math.round(d.w * sx),
+      height: Math.round(d.h * sy),
+    });
+  };
+
+  return (
+    <section
+      data-key={page.key}
+      className={`page-block preview-block${active ? ' active' : ''}${regionTask ? ' region-mode' : ''}`}
+      onClick={onActivate}
+    >
+      <PageHead group={group} page={page} task={task} preset={preset} />
+      <div
+        className="page-canvas"
+        ref={box}
+        onMouseDown={down}
+        onMouseMove={move}
+        onMouseUp={up}
+        onMouseLeave={up}
+      >
+        {page.dataUrl ? (
+          <img src={page.dataUrl} alt={blockTitle(group, page)} loading="lazy" decoding="async" draggable={false} />
+        ) : (
+          <div className="page-empty">
+            {page.needsBitmap
+              ? '这一页的位图按需渲染：选中它就会渲出来（G24）'
+              : group.loading
+                ? '这一页还在渲染'
+                : '没有位图可预览'}
+          </div>
+        )}
+        {drag && drag.w > 0 && (
+          <div className="region-box" style={{ left: drag.x, top: drag.y, width: drag.w, height: drag.h }} />
+        )}
+        {page.regionResult && (
+          <div className="region-note">
+            已框选{page.regionResult.task === 'table' ? '表格' : '公式'}：输入{' '}
+            {page.regionResult.promptTokens ?? '?'} tok（整页进模型通常要几千）
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -88,20 +237,23 @@ export function PreviewStack(props: StackProps) {
     <section className="stack">
       <div className="stack-scroll" ref={props.registerScroll}>
         {blocks.length === 0 && <div className="empty">没有可预览的页</div>}
+        {props.regionTask && blocks.length > 0 && (
+          <div className="region-hint">
+            拉框选中要识别的{props.regionTask === 'table' ? '表格' : '公式'}区域：只把框里那块送给模型，token 远低于整页
+          </div>
+        )}
         {blocks.map(({ group, page }) => (
-          <section
+          <PreviewBlock
             key={page.key}
-            data-key={page.key}
-            className={`page-block preview-block${page.key === props.activeKey ? ' active' : ''}`}
-            onClick={() => props.onActivate(page.key)}
-          >
-            <PageHead group={group} page={page} task={props.task} preset={props.preset} />
-            {page.dataUrl ? (
-              <img src={page.dataUrl} alt={blockTitle(group, page)} loading="lazy" decoding="async" />
-            ) : (
-              <div className="page-empty">{group.loading ? '这一页还在渲染' : '没有位图可预览'}</div>
-            )}
-          </section>
+            group={group}
+            page={page}
+            active={page.key === props.activeKey}
+            task={props.task}
+            preset={props.preset}
+            regionTask={props.regionTask}
+            onActivate={() => props.onActivate(page.key)}
+            onRegion={props.onRegion}
+          />
         ))}
       </div>
     </section>
@@ -115,6 +267,8 @@ function ResultBlock({
   preset,
   busy,
   onRerun,
+  onRevise,
+  onRevert,
 }: {
   group: FileGroup;
   page: PageItem;
@@ -122,10 +276,19 @@ function ResultBlock({
   preset: string;
   busy: boolean;
   onRerun: (page: PageItem) => void;
+  onRevise?: StackProps['onRevise'];
+  onRevert?: StackProps['onRevert'];
 }) {
   const [showRaw, setShowRaw] = useState(false);
+  /** 编辑态的草稿（G22）：只在本地累积，失焦或点「保存」才落成修订 */
+  const [draft, setDraft] = useState<string | null>(null);
   const result = page.result;
   const stale = isStale(page, task, preset);
+
+  const commit = () => {
+    if (draft !== null && result && draft !== result.markdown) onRevise?.(page, draft);
+    setDraft(null);
+  };
 
   return (
     <>
@@ -134,6 +297,32 @@ function ResultBlock({
           {result && result.json !== undefined && (
             <button className="ghost" onClick={() => setShowRaw((v) => !v)}>
               {showRaw ? '显示正文' : '显示 JSON'}
+            </button>
+          )}
+          {result && draft === null && (
+            <button
+              className="ghost"
+              title="直接改这一页的文字，导出会用改过的版本（不改模型输出）"
+              onClick={() => setDraft(result.markdown)}
+            >
+              编辑
+            </button>
+          )}
+          {draft !== null && (
+            <button className="ghost" title="保存这一页的改动" onClick={commit}>
+              保存
+            </button>
+          )}
+          {pageRevised(page) && (
+            <button
+              className="ghost"
+              title="丢弃这一页的全部手工改动，回到模型原文"
+              onClick={() => {
+                setDraft(null);
+                onRevert?.(page);
+              }}
+            >
+              还原
             </button>
           )}
           {result && (
@@ -177,6 +366,11 @@ function ResultBlock({
               这份结果用的是 {page.resultPreset} / {page.resultTask}，与当前设置（{preset} / {task}）不同；点 ↻ 按当前设置重跑。
             </div>
           )}
+          {result.risk && result.risk.level !== 'ok' && (
+            <div className={`page-note${result.risk.level === 'high' ? '' : ' info'}`}>
+              {result.risk.level === 'high' ? '这一页可能不可靠' : '这一页值得看一眼'}：{result.risk.reasons.join('；')}
+            </div>
+          )}
           {result.source === 'textlayer' && (
             <div className="page-note info">
               本页正文来自 PDF 文本层，没有经过模型认字
@@ -194,7 +388,16 @@ function ResultBlock({
             </ul>
           )}
           <div className="page-body">
-            {result.json !== undefined && !showRaw ? (
+            {draft !== null ? (
+              <textarea
+                className="editor"
+                value={draft}
+                spellCheck={false}
+                rows={Math.min(30, Math.max(8, draft.split('\n').length + 1))}
+                onChange={(e) => setDraft(e.target.value)}
+                onBlur={commit}
+              />
+            ) : result.json !== undefined && !showRaw ? (
               <pre className="json">{JSON.stringify(result.json, null, 2)}</pre>
             ) : (
               <MarkdownView markdown={result.markdown} />
@@ -211,13 +414,54 @@ export function ResultStack(props: StackProps) {
 
   return (
     <section className="stack result-stack">
+      {/* 搜索与跳页属于结果栏（S2.3）：它们只作用于结果内容，
+          放在文档级工具栏里既占位置又容易和窗口宽度打架 */}
+      {props.search !== undefined && (
+        <div className="col-head">
+          <span className="col-head-title">识别结果</span>
+          <span className="find">
+            <input
+              type="search"
+              value={props.search}
+              placeholder="搜结果…（回车跳下一处）"
+              onChange={(e) => props.onSearch?.(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                props.onSubmitSearch?.();
+              }}
+            />
+            {props.search.trim() !== '' && (
+              <span className="find-count" title="命中的可见页数（折叠起来的组不算）">
+                {props.hitCount ?? 0}
+              </span>
+            )}
+            <input
+              className="jump"
+              type="text"
+              inputMode="numeric"
+              value={props.jumpNo ?? ''}
+              placeholder="跳到页"
+              title="输入页号后回车：先在本文件里找物理页号，找不到再按可见顺序数"
+              onChange={(e) => props.onJumpNo?.(e.target.value.replace(/[^\d]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                props.onSubmitJump?.();
+              }}
+            />
+          </span>
+        </div>
+      )}
       <div className="stack-scroll" ref={props.registerScroll}>
         {blocks.length === 0 && <div className="empty">识别结果会显示在这里</div>}
         {blocks.map(({ group, page }) => (
           <section
             key={page.key}
             data-key={page.key}
-            className={`page-block result-block${page.key === props.activeKey ? ' active' : ''}`}
+            className={`page-block result-block${page.key === props.activeKey ? ' active' : ''}${
+              props.hits?.has(page.key) ? ' hit' : ''
+            }`}
             onClick={() => props.onActivate(page.key)}
           >
             <ResultBlock
@@ -227,6 +471,8 @@ export function ResultStack(props: StackProps) {
               preset={props.preset}
               busy={props.busy}
               onRerun={props.onRerun}
+              onRevise={props.onRevise}
+              onRevert={props.onRevert}
             />
           </section>
         ))}

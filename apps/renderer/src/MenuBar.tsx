@@ -32,9 +32,14 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
       { label: '导出 Markdown', action: 'export-md', needsResult: true },
       { label: '导出 HTML', action: 'export-html', needsResult: true },
       { label: '导出 Word', action: 'export-docx', needsResult: true },
+      { label: '导出表格 Excel', action: 'export-xlsx', needsResult: true },
+      { label: '导出表格 CSV', action: 'export-csv', needsResult: true },
       { kind: 'sep' },
       { label: '清空列表', action: 'clear-list', needsItems: true },
       { label: '清空识别缓存', action: 'clear-cache' },
+      { kind: 'sep' },
+      { label: '检查更新…', action: 'check-update' },
+      { label: '开机自启（开/关）', action: 'toggle-autostart' },
       { kind: 'sep' },
       { label: '退出', accel: 'Alt+F4', action: 'quit' },
     ],
@@ -76,6 +81,10 @@ const menuFor = (theme: ThemeMode): MenuGroup[] => [
     items: [
       { label: '运行时与模型…', action: 'runtime' },
       { kind: 'sep' },
+      // 开源项目的地址直接露在菜单里：检查更新失败时用户至少能自己去看
+      { label: '项目主页（GitHub）', action: 'open-project' },
+      { label: '发布页（下载与更新）', action: 'open-releases' },
+      { kind: 'sep' },
       { label: '关于墨客', action: 'about' },
     ],
   },
@@ -112,7 +121,8 @@ export function MenuBar({
     };
   }, [open]);
 
-  const blocked = (entry: MenuEntry): boolean => (entry.needsResult && !hasResult) || (entry.needsItems && !hasItems);
+  const blocked = (entry: MenuEntry): boolean =>
+    (!!entry.needsResult && !hasResult) || (!!entry.needsItems && !hasItems);
 
   const fire = (entry: MenuEntry) => {
     setOpen(null);
@@ -146,7 +156,7 @@ export function MenuBar({
                       key={i}
                       className={`menu-item${it.checked ? ' checked' : ''}`}
                       role="menuitemradio"
-                      aria-checked={it.checked}
+                      aria-checked={!!it.checked}
                       disabled={blocked(it)}
                       onClick={() => fire(it)}
                     >
@@ -166,6 +176,20 @@ export function MenuBar({
 
       <div className="tb-drag" />
       <span className="tb-hint">Xiaomi-OCR-0 · 本地推理</span>
+      {/* 开源项目入口放成图标：它比藏在帮助菜单里好找，且不占工具栏宽度 */}
+      <button
+        className="tb-gh"
+        title="项目主页（GitHub）"
+        aria-label="打开项目主页"
+        onClick={() => onAction('open-project')}
+      >
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <path
+            fill="currentColor"
+            d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"
+          />
+        </svg>
+      </button>
     </div>
   );
 }

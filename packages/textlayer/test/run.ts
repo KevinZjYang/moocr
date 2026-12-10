@@ -2,12 +2,21 @@
  * textlayer 单测：不联网、不碰真实 pdfjs，全部用纯数据与假页面对象。
  *   node packages/textlayer/test/run.ts
  */
-import { groupLines, orderLines, dropMarginalLines, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
+import { groupLines, orderLines, dropMarginalLines, isMarginalLine, stripMarginal, segmentParagraphs, type RawTextItem } from '../src/lines.ts';
 import { checkTextLayer, isBadLine } from '../src/gate.ts';
-import { detectTables, detectFormulas, detectRegions, looksLikeFormula, linesInRect, dedupeRegions } from '../src/regions.ts';
+import {
+  detectTables,
+  detectRulerTables,
+  detectFormulas,
+  detectRegions,
+  looksLikeFormula,
+  linesInRect,
+  dedupeRegions,
+} from '../src/regions.ts';
 import { assemblePage, paragraphText } from '../src/fill.ts';
 import { extractPageText } from '../src/extract.ts';
-import { looksLikeLatex, runTextLayerPage, type PageText as _PageText } from '../../../apps/renderer/src/textlayer-run.ts';
+import { looksLikeLatex, runTextLayerPage } from '../../../apps/renderer/src/textlayer-run.ts';
+import type { PageResult } from '../../../packages/core/src/pipeline.ts';
 import type { PageText, Region, Rule, TextLine } from '../src/types.ts';
 
 let pass = 0;
@@ -134,6 +143,26 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   check('页眉书名保留', kept.includes('页眉书名'));
 }
 
+{
+  // G4：原来漏掉的页脚形态
+  const footers = ['7 / 10', 'Page 7', 'Page 7 of 10', '第 7 页 共 10 页', '- vii -', 'VII', 'Copyright © 2024 某某出版社 版权所有'];
+  for (const f of footers) check(`页脚「${f}」被丢掉`, isMarginalLine(f));
+  const keep = ['2024', '页眉书名', '第七章　总则', 'civil'];
+  for (const k of keep) check(`「${k}」不当作页脚`, !isMarginalLine(k));
+
+  const page = pageOf([
+    line('7 / 10', 300, 20, 9, 30),
+    line('正文第一行', 100, 400, 10, 60),
+    line('正文第二行', 100, 386, 10, 60),
+  ]);
+  const stripped = stripMarginal(page);
+  check('stripMarginal 去掉页脚', !stripped.lines.some((l) => l.text === '7 / 10'), stripped.lines.map((l) => l.text));
+  eq('stripMarginal 保留正文行数', stripped.lines.length, 2);
+  eq('stripMarginal 不改页面尺寸', stripped.pageHeight, page.pageHeight);
+  const noLayer = { hasTextLayer: false, pageWidth: 0, pageHeight: 0, lines: [], rules: [] };
+  check('无文本层页不被改写成新对象', stripMarginal(noLayer) === noLayer);
+}
+
 // ---------------------------------------------------------------- 切段
 {
   const lines = [
@@ -231,12 +260,112 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('无框线不误判', detectTables(textOnly).length, 0);
 }
 
+// ---------------------------------------------------------------- 三线表（仅横线，G5）
+{
+  // 4 行 3 列三线表：只有 4 条横线、没有任何竖线
+  const rules: Rule[] = [740, 712, 690, 660].map((y) => ({ x1: 90, y1: y, x2: 480, y2: y }));
+  const lines = [
+    line('项目', 100, 722, 10, 40),
+    line('数量', 250, 722, 10, 40),
+    line('单价', 380, 722, 10, 40),
+    line('硬件', 100, 700, 10, 40),
+    line('2', 250, 700, 10, 10),
+    line('3000', 380, 700, 10, 40),
+    line('软件', 100, 678, 10, 40),
+    line('5', 250, 678, 10, 10),
+    line('800', 380, 678, 10, 30),
+    line('合计', 100, 666, 10, 40),
+    line('3000', 380, 666, 10, 40),
+  ];
+  const page = pageOf(lines, rules);
+  const ruler = detectRulerTables(page);
+  eq('三线表被检出', ruler.length, 1);
+  check('三线表的框覆盖 4 条横线', ruler[0] && Math.round(ruler[0].rect.height) === 80, ruler[0]?.rect);
+  eq('三线表列数 3', ruler[0]?.cols, 3);
+  const regions = detectRegions(page);
+  eq('三线表产出 1 个表格区域', regions.filter((r) => r.kind === 'table').length, 1);
+  check('区域覆盖表内所有行', (regions[0]?.lineIndexes.length ?? 0) === lines.length, regions[0]?.lineIndexes.length);
+
+  // 只有两条线夹一行字：标题下划线，不是表
+  const underline = pageOf([line('2.1 基本要求', 100, 700, 12, 120)], [
+    { x1: 90, y1: 714, x2: 480, y2: 714 },
+    { x1: 90, y1: 694, x2: 480, y2: 694 },
+  ]);
+  eq('标题上下横线不判为表', detectRulerTables(underline).length, 0);
+
+  // 页面上下边框（通栏、间距接近页高）不判为表
+  const frame = pageOf([line('正文', 100, 400, 10, 40)], [
+    { x1: 50, y1: 810, x2: 545, y2: 810 },
+    { x1: 50, y1: 40, x2: 545, y2: 40 },
+  ]);
+  eq('页面上下边框不判为表', detectRulerTables(frame).length, 0);
+
+  // 已有完整框线的表不该被两条路径各出一份
+  const framed: Rule[] = [];
+  for (const y of [700, 680, 660]) framed.push({ x1: 100, y1: y, x2: 400, y2: y });
+  for (const x of [100, 200, 300, 400]) framed.push({ x1: x, y1: 660, x2: x, y2: 700 });
+  const framedPage = pageOf([line('表头', 110, 690, 10, 30), line('数据', 110, 670, 10, 30)], framed);
+  eq('框线表不重复计入三线表路径', detectRulerTables(framedPage).length, 0);
+  eq('框线表仍只产出 1 个区域', detectRegions(framedPage).length, 1);
+
+  // 同页既有框线表、又有三线表：整页否决会让三线表彻底消失（旧行为），
+  // 现在改成逐块比对 IoU，两条路径各管各的。
+  const twoPathRules: Rule[] = [
+    { x1: 100, y1: 740, x2: 400, y2: 740 },
+    { x1: 100, y1: 720, x2: 400, y2: 720 },
+    { x1: 100, y1: 700, x2: 400, y2: 700 },
+    { x1: 100, y1: 700, x2: 100, y2: 740 },
+    { x1: 200, y1: 700, x2: 200, y2: 740 },
+    { x1: 300, y1: 700, x2: 300, y2: 740 },
+    { x1: 400, y1: 700, x2: 400, y2: 740 },
+    { x1: 100, y1: 500, x2: 400, y2: 500 },
+    { x1: 100, y1: 470, x2: 400, y2: 470 },
+    { x1: 100, y1: 440, x2: 400, y2: 440 },
+  ];
+  const twoPathPage = pageOf(
+    [
+      line('表头', 110, 732, 10, 30),
+      line('数据', 110, 712, 10, 30),
+      line('甲', 110, 480, 10, 20),
+      line('乙', 110, 460, 10, 20),
+    ],
+    twoPathRules
+  );
+  eq('同页有框线表时三线表仍检出', detectRulerTables(twoPathPage).length, 1);
+  eq('同页两条路径各出一个区域', detectRegions(twoPathPage).length, 2);
+
+  // 上下相邻、左右对齐的两张两线表：横线间距分不开它们（旧行为会把两张
+  // 并成一块、矩形跨过中间的正文，正文随后被当表格裁走），靠文字行间距切开。
+  const adjacentRules: Rule[] = [740, 700, 640, 600].map((y) => ({ x1: 100, y1: y, x2: 400, y2: y }));
+  const adjacentPage = pageOf(
+    [
+      line('甲', 110, 722, 10, 20),
+      line('乙', 110, 706, 10, 20),
+      line('丙', 110, 622, 10, 20),
+      line('丁', 110, 606, 10, 20),
+    ],
+    adjacentRules
+  );
+  const adjacent = detectRulerTables(adjacentPage);
+  eq('上下相邻的两张三线表各出一块', adjacent.length, 2);
+  check(
+    '两块不重叠且各自只含 2 行',
+    adjacent.length === 2 &&
+      adjacent.every((t) => t.rows === 2) &&
+      Math.min(...adjacent.map((t) => t.rect.y + t.rect.height)) <= Math.max(...adjacent.map((t) => t.rect.y)),
+    adjacent.map((t) => `${t.rows}行@${Math.round(t.rect.y)}`)
+  );
+}
+
 // ---------------------------------------------------------------- 公式区域
 {
   check('数学字体判为公式', looksLikeFormula({ ...line('E = mc', 100, 700, 10, 60), fontKey: 'ABCDEF+CambriaMath' }));
   check('多符号判为公式', looksLikeFormula(line('∑ ∫ x dx', 100, 700)));
   check('普通正文不是公式', !looksLikeFormula(line('这是一段普通的中文正文内容。', 100, 700, 10, 200)));
   check('带汉字的短行不是公式', !looksLikeFormula(line('价格 ≥ 5 元', 100, 700, 10, 60)));
+  // G1：符号再多，只要这行是正文，就不能整行当公式
+  check('带不等式的正文句不是公式', !looksLikeFormula(line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200)));
+  check('数学字体也挡不住正文（汉字优先）', !looksLikeFormula({ ...line('当 x ≤ 5 时取大值', 100, 700, 10, 120), fontKey: 'ABCDEF+CambriaMath' }));
 
   const formulas = detectFormulas(
     pageOf([line('E = mc²', 100, 700, 10, 60), line('∫₀^∞ e^{-x²} dx = √π/2', 100, 688, 10, 180), line('正文', 100, 650, 10, 30)])
@@ -244,6 +373,14 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   eq('相邻公式行合成 1 个区域', formulas.length, 1);
   const r = formulas[0];
   check('区域上下沿覆盖两行的 baseline', r.y <= 688 && r.y + r.height >= 700, r);
+
+  // G1 验收：正文里夹着不等式的整行，不得被当成公式区域裁走
+  const bodyWithFormula = pageOf([
+    line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200),
+    line('多符号正文行也不该进公式区域', 100, 686, 10, 200),
+  ]);
+  eq('正文行不产生公式区域', detectFormulas(bodyWithFormula).length, 0);
+  eq('detectRegions 不裁正文行', detectRegions(bodyWithFormula).length, 0);
 }
 
 // ---------------------------------------------------------------- 行归属
@@ -299,16 +436,50 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
     line('表后的正文。', 100, 640, 10, 120),
   ]);
   const dup = assemblePage(mixed, [
-    { kind: 'table', rect: { x: 110, y: 670, width: 200, height: 40 }, replacement: '<table><tr><td>x</td></tr></table>', ok: true },
+    {
+      kind: 'table',
+      rect: { x: 110, y: 670, width: 200, height: 40 },
+      replacement:
+        '<table><tr><td>单元格一比较长的一行文字</td><td>短</td><td>中等长度的单元格文字</td></tr></table>',
+      ok: true,
+    },
   ]);
   eq('框内三行全部被认领', dup.applied.tables, 1);
-  check('替换后不再出现表格内的原始文字', !dup.markdown.includes('单元格一') && !dup.markdown.includes('中等长度'), dup.markdown);
+  // 表格替换后，原来的行不能再作为正文重复输出一次（各行只应出现在表格里）
+  const occurrences = (hay: string, needle: string) => hay.split(needle).length - 1;
+  check(
+    '替换后表格内的原始文字不再单独成行',
+    occurrences(dup.markdown, '单元格一') === 1 && occurrences(dup.markdown, '中等长度') === 1,
+    dup.markdown
+  );
   check('表格前后的正文都保留', dup.markdown.includes('表前的正文') && dup.markdown.includes('表后的正文'), dup.markdown);
 
   const formula = assemblePage(pageOf([line('E = mc²', 100, 700, 10, 60)]), [
     { kind: 'formula', rect: { x: 96, y: 694, width: 76, height: 20 }, replacement: 'E = mc^{2}', ok: true },
   ]);
   check('公式包进 $$', formula.markdown.includes('$$') && formula.markdown.includes('E = mc^{2}'), formula.markdown);
+
+  // 汉字门要覆盖假名/谚文：只认汉字时，日/韩正文行带着两个符号就会被裁成公式
+  check('日文正文行不当公式', !looksLikeFormula(line('この値は x ≥ 2 のとき成り立つ', 100, 700, 10, 200)));
+  check('韩文正文行不当公式', !looksLikeFormula(line('이 값은 x ≥ 2 이다', 100, 700, 10, 160)));
+  check('纯公式行仍是公式', looksLikeFormula(line('E = mc²', 100, 700, 10, 60)));
+
+  // G1 验收：区域盖到了正文行，而回填是纯 LaTeX —— 必须放弃替换，不能把汉字吞掉
+  const bodyLine = pageOf([line('当 x ≤ 5 且 y ≥ 3 时取大值', 100, 700, 10, 200)]);
+  const swallowed = assemblePage(bodyLine, [
+    { kind: 'formula', rect: { x: 96, y: 690, width: 210, height: 20 }, replacement: 'x \\le 5 \\land y \\ge 3', ok: true },
+  ]);
+  check('会吞掉正文的替换被拒，整句汉字保留', swallowed.markdown.includes('当 x ≤ 5 且 y ≥ 3 时取大值'), swallowed.markdown);
+  eq('被拒的替换不计入公式数', swallowed.applied.formulas, 0);
+  eq('被拒的替换计入失败', swallowed.applied.failed, 1);
+  check('被拒时给出 warning', swallowed.warnings.some((w) => w.includes('回填只剩')), swallowed.warnings);
+  check('被拒时不出现 $$ 包裹', !swallowed.markdown.includes('$$'), swallowed.markdown);
+
+  // 反过来：无汉字的纯公式区域照旧替换，保护不能误伤正常路径
+  const pure = assemblePage(pageOf([line('x ≤ 5', 100, 700, 10, 50)]), [
+    { kind: 'formula', rect: { x: 96, y: 694, width: 60, height: 20 }, replacement: 'x \\le 5', ok: true },
+  ]);
+  eq('无汉字的区域照旧被替换', pure.applied.formulas, 1);
 }
 
 // ---------------------------------------------------------------- 区域汇总
@@ -425,7 +596,7 @@ const pageOf = (lines: TextLine[], rules: Rule[] = [], w = 595, h = 842): PageTe
   });
   check('质量门不过时回退', 'fallback' in badGate, badGate);
 
-  const wrapped = (file: string, markdown: string) => ({
+  const wrapped = (file: string, markdown: string): PageResult => ({
     file,
     task: 'document',
     markdown,

@@ -5,6 +5,8 @@
  * 重新下载、导入离线文件或清理磁盘。
  */
 import { useMemo } from 'react';
+// React 19 把 JSX 命名空间挪进了 react 模块（G25）
+import type { JSX } from 'react';
 
 export interface RuntimeComponentView {
   id: 'llama' | 'model' | 'mmproj';

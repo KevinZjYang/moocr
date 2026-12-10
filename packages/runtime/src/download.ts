@@ -20,6 +20,8 @@ export type DownloadPhase =
   | 'connecting'
   | 'downloading'
   | 'verifying'
+  // 解压阶段也发进度：下载完到能用之间还有一次解压，界面不显示会像卡死
+  | 'extracting'
   | 'done'
   | 'paused'
   | 'error';
@@ -47,6 +49,12 @@ export interface DownloadRequest {
   /** 本次任务开始前已完成的字节数，用于算总进度 */
   overallBase?: number;
   overallTotal?: number;
+  /**
+   * 空闲超时（毫秒）。写在请求上等价于 `deps.idleTimeoutMs` ——
+   * 调用方（安装器与测试）都习惯写在请求里，之前只有 deps 认这个字段，
+   * 写在这里时会被静默忽略、退回 30 秒默认值。
+   */
+  idleTimeoutMs?: number;
 }
 
 export interface DownloadDeps {
@@ -89,7 +97,7 @@ export async function downloadFile(req: DownloadRequest, deps: DownloadDeps = {}
   const part = `${req.dest}.part`;
   const overallBase = req.overallBase ?? 0;
   const overallTotal = req.overallTotal ?? req.bytes;
-  const idleTimeoutMs = deps.idleTimeoutMs ?? 30_000;
+  const idleTimeoutMs = deps.idleTimeoutMs ?? req.idleTimeoutMs ?? 30_000;
   const fileName = path.basename(req.dest);
 
   if (deps.signal?.aborted) {

@@ -20,6 +20,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   detectRegions,
   extractPageText,
+  stripMarginal,
   type PageText,
   type Rect,
   type RegionKind,
@@ -51,8 +52,50 @@ export interface PdfCrop {
   dataUrl: string;
 }
 
+export interface RenderPdfOptions {
+  /** 长边像素上限，默认 1600 */
+  maxEdge?: number;
+  /** 质量，默认 0.9（JPEG） */
+  quality?: number;
+  /** 逐页回调，便于 UI 显示进度 */
+  onPage?: (pageNo: number, total: number) => void;
+  /**
+   * 每渲完一页就回调一次，让列表逐页入列 —— 整本渲完才显示的话，
+   * 打开一本 200 页的文档要空等很久（见 docs/compose/spec/usability.md S2.8）。
+   */
+  onRenderedPage?: (page: PdfPageImage) => void;
+  /** 最多渲染多少页（防御超大文档），默认 200 */
+  maxPages?: number;
+  /** 是否抽文本层与裁剪区域，默认 true */
+  textLayer?: boolean;
+  /** 是否抽内嵌图片，默认 true */
+  structure?: boolean;
+  /**
+   * 文档总页数与实际上限的对照，拿到 document 后立刻回调一次。
+   * 200 页是防御性上限，但截断不能是静默的：调用方要据此告诉用户
+   * 「共 N 页，只载入了前 M 页」（capability-gaps G2）。
+   */
+  onDocumentInfo?: (info: PdfDocumentInfo) => void;
+  /**
+   * 是否把这一页的位图留在结果里（G24）。
+   *
+   * 默认全留 —— 那是原来的行为。桌面端只给「首屏附近的页」留位图，
+   * 其余页打开时只抽文本层/结构，滚动到跟前再去 openPdf().renderPage 要位图，
+   * 这样 200 页 PDF 的常驻内存不再随页数线性增长。
+   */
+  keepBitmap?: (pageNo: number) => boolean;
+  /** 取消点：返回 true 就停止渲染，已渲好的页照常回传（G24） */
+  shouldCancel?: () => boolean;
+  /**
+   * 加密 PDF 的密码（G19）。opened 时被调用；输错会带 `wrong=true` 再问一次。
+   * 返回 null 表示用户放弃 —— 打开流程以 canceled 结束，而不是报「渲染失败」。
+   */
+  getPassword?: (attempt: number, wrong: boolean) => Promise<string | null>;
+}
+
 export interface PdfPageImage {
   pageNo: number;
+  /** 整页 JPEG dataURI；keepBitmap 返回 false 的页这里是空串，需要时再按需渲染 */
   dataUrl: string;
   width: number;
   height: number;
@@ -64,25 +107,13 @@ export interface PdfPageImage {
   crops: PdfCrop[];
 }
 
-export interface RenderPdfOptions {
-  /** 长边像素上限，默认 1600 */
-  maxEdge?: number;
-  /** 质量，默认 0.9（JPEG） */
-  quality?: number;
-  /** 逐页回调，便于 UI 显示进度 */
-  onPage?: (pageNo: number, total: number) => void;
-  /**
-   * 每渲完一页就回调一次，让列表逐页入列 —— 整本渲完才显示的话，
-   * 打开一本 200 页的文档要空等很久（见 docs/compose/spec/usability.md S2.8）。
-   * 注意这不改变内存模型：所有页的位图仍会全部生成并留在 items 里。
-   */
-  onRenderedPage?: (page: PdfPageImage) => void;
-  /** 最多渲染多少页（防御超大文档），默认 200 */
-  maxPages?: number;
-  /** 是否抽文本层与裁剪区域，默认 true */
-  textLayer?: boolean;
-  /** 是否抽内嵌图片，默认 true */
-  structure?: boolean;
+export interface PdfDocumentInfo {
+  /** 文档真实总页数 */
+  totalPages: number;
+  /** 本次实际渲染的页数 */
+  renderedPages: number;
+  /** 是否因为 maxPages 截断 */
+  truncated: boolean;
 }
 
 /** pdfjs 的 ImageKind：2=RGB 24bpp，3=RGBA 32bpp */
@@ -147,29 +178,93 @@ async function encodeBitmap(bitmap: DecodedBitmap, maxEdge: number): Promise<str
 }
 
 export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): Promise<PdfPageImage[]> {
+  const doc = await openPdf(data, opts);
+  const out: PdfPageImage[] = [];
+  try {
+    for (let n = 1; n <= doc.renderedPages; n++) {
+      opts.onPage?.(n, doc.renderedPages);
+      const page = await doc.renderPage(n);
+      if (!page) break;
+      out.push(page);
+      opts.onRenderedPage?.(page);
+    }
+  } finally {
+    await doc.close();
+  }
+  return out;
+}
+
+/** 一份已打开的 PDF：按需渲染单页，位图由调用方决定留不留 */
+export interface OpenedPdf {
+  /** 文档真实页数 */
+  totalPages: number;
+  /** 本次允许渲染的页数（受 maxPages 限制） */
+  renderedPages: number;
+  /** 是否因 maxPages 截断 */
+  truncated: boolean;
+  /**
+   * 渲染第 n 页（1 起）。
+   * 返回 null 表示用户在密码框里放弃，或这一页渲染失败（页面损坏不该拖垮整本）。
+   */
+  renderPage(n: number): Promise<PdfPageImage | null>;
+  close(): Promise<void>;
+}
+
+/**
+ * 打开 PDF（G19 密码 / G24 按需渲染）。
+ *
+ * 为什么要把「打开」与「渲染」拆开：整本一次性渲染会把所有位图留在内存里，
+ * 200 页 A4 约 300–600 MB，1000 页直接上 GB；而用户实际一次只看一两页。
+ * 拆开之后，打开阶段只渲染到「够填满首屏」，其余页滚到跟前再渲。
+ *
+ * 加密文档走 pdfjs 的 onPassword：输错会带着 wrong=true 再问一次，
+ * 用户取消就整本结束 —— 不再是一句「PDF 渲染失败」（G19）。
+ */
+export async function openPdf(data: Uint8Array, opts: RenderPdfOptions = {}): Promise<OpenedPdf> {
   const {
     maxEdge = 1600,
     quality = 0.9,
-    onPage,
-    onRenderedPage,
     maxPages = 200,
     textLayer = true,
     structure = true,
+    onDocumentInfo,
+    keepBitmap,
+    shouldCancel,
+    getPassword,
   } = opts;
+
   const imageOpts = {
     imageXObjectCode: pdfjs.OPS.paintImageXObject,
     inlineImageCode: pdfjs.OPS.paintInlineImageXObject,
     encodeImage: encodeBitmap,
     maxEdge,
+    // 图片位置：图注配对要用（G6）。不传就只能按数量序配。
+    transformCode: pdfjs.OPS.transform,
+    saveCode: pdfjs.OPS.save,
+    restoreCode: pdfjs.OPS.restore,
   };
 
   // isEvalSupported:false —— 渲染进程 CSP 禁止 eval，pdfjs 会退回解释器
-  const doc = await pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: true }).promise;
-  const total = Math.min(doc.numPages, maxPages);
-  const out: PdfPageImage[] = [];
+  const task = pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: true });
+  let passwordAsked = 0;
+  task.onPassword = (updatePassword: (pw: string) => void, reason: number) => {
+    void (async () => {
+      passwordAsked++;
+      const wrong = reason === pdfjs.PasswordResponses.INCORRECT_PASSWORD;
+      const pw = getPassword ? await getPassword(passwordAsked, wrong) : null;
+      if (pw === null) {
+        void task.destroy();
+        return;
+      }
+      updatePassword(pw);
+    })();
+  };
 
-  for (let n = 1; n <= total; n++) {
-    onPage?.(n, total);
+  const doc = await task.promise;
+  const total = Math.min(doc.numPages, maxPages);
+  onDocumentInfo?.({ totalPages: doc.numPages, renderedPages: total, truncated: doc.numPages > total });
+
+  const renderOne = async (n: number): Promise<PdfPageImage | null> => {
     const page = await doc.getPage(n);
     const base = page.getViewport({ scale: 1 });
     const scale = Math.min(3, maxEdge / Math.max(base.width, base.height));
@@ -185,7 +280,6 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
 
     // 渲染必须先于文本层抽取：浏览器构建里先 getOperatorList 再 render，
     // render 的 promise 会一直不 resolve（pdf.js 的 intent state 互相等待）。
-    // 裁表格/公式区域本来就是在渲染之后从同一张 canvas 上裁，顺序不受影响。
     await page.render({ canvasContext: ctx, viewport }).promise;
 
     const pageText = textLayer
@@ -198,33 +292,57 @@ export async function renderPdf(data: Uint8Array, opts: RenderPdfOptions = {}): 
         }))
       : { hasTextLayer: false, pageWidth: base.width, pageHeight: base.height, lines: [], rules: [] };
 
+    // 页眉页脚在这里一次清掉，再做区域检测与结构构造：
+    // 正文（fill）、标题推断（headings）、图注配对（figures）必须共享同一份干净的行，
+    // 否则页脚会进大纲、页眉会顶掉图注（capability-gaps G4）。
+    const cleanText = stripMarginal(pageText);
+
     const crops: PdfCrop[] = [];
-    if (textLayer && pageText.hasTextLayer) {
-      for (const region of detectRegions(pageText)) {
+    if (textLayer && cleanText.hasTextLayer) {
+      for (const region of detectRegions(cleanText)) {
         const cropped = cropRegion(canvas, viewport, region.rect);
         if (cropped) crops.push({ kind: region.kind, rect: region.rect, dataUrl: cropped });
       }
     }
 
     // 内嵌图片抽不出来不该让这一页失败：extractImages 内部已兜底成空数组
-    const images = structure ? await extractImages(page, pageText, imageOpts) : [];
+    const images = structure ? await extractImages(page, cleanText, imageOpts) : [];
 
+    const wantBitmap = keepBitmap ? keepBitmap(n) : true;
     const rendered: PdfPageImage = {
       pageNo: n,
-      dataUrl: canvas.toDataURL('image/jpeg', quality),
+      dataUrl: wantBitmap ? canvas.toDataURL('image/jpeg', quality) : '',
       width: canvas.width,
       height: canvas.height,
-      structure: withImages(pageText, images),
-      textLayer: pageText,
+      structure: withImages(cleanText, images),
+      textLayer: cleanText,
       crops,
     };
-    out.push(rendered);
-    onRenderedPage?.(rendered);
-    page.cleanup();
-  }
 
-  await doc.destroy();
-  return out;
+    // 显式释放画布：不释放的话，即便 dataUrl 没留，浏览器也要等 GC 才回收
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
+    return rendered;
+  };
+
+  return {
+    totalPages: doc.numPages,
+    renderedPages: total,
+    truncated: doc.numPages > total,
+    async renderPage(n: number) {
+      if (n < 1 || n > total) return null;
+      if (shouldCancel?.()) return null;
+      try {
+        return await renderOne(n);
+      } catch {
+        return null;
+      }
+    },
+    async close() {
+      await doc.destroy();
+    },
+  };
 }
 
 /**

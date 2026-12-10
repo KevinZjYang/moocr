@@ -12,6 +12,12 @@ import { assembleDocument, type AssemblePage, type PageMode } from '../../layout
 import type { PageStructure } from '../../layout/src/types.ts';
 import { toHtml, type HtmlDoc } from '../../postprocess/src/html.ts';
 import { toDocx } from './docx.ts';
+import {
+  extractTables,
+  tablesToCsvFiles,
+  tablesToXlsx,
+  type TableGrid,
+} from './tables.ts';
 
 export type { PageMode };
 
@@ -53,6 +59,26 @@ export function toMarkdown(pages: ExportPage[], opts: ExportOptions = {}): strin
   return body;
 }
 
+/**
+ * 汇总整篇里所有表格，供 CSV / XLSX 出口用。
+ *
+ * 走的是**组装后**的 markdown（跨页表已经接回一张），而不是逐页拼 ——
+ * 否则跨页的表会各出一张工作表，用户还得自己在 Excel 里拼回去。
+ */
+export function collectTables(pages: ExportPage[], opts: ExportOptions = {}): TableGrid[] {
+  return extractTables(assemble(pages, opts));
+}
+
+/** 表格 → xlsx（一张表一个工作表，合并单元格保留为 mergeCells） */
+export function toXlsxBuffer(pages: ExportPage[], opts: ExportOptions = {}): Buffer {
+  return tablesToXlsx(collectTables(pages, opts), opts.title ?? 'moocr 表格');
+}
+
+/** 表格 → CSV 文件（多表时按序号拆成多个文件） */
+export function toCsvFiles(pages: ExportPage[], stem: string, opts: ExportOptions = {}): { path: string; data: string }[] {
+  return tablesToCsvFiles(collectTables(pages, opts), stem);
+}
+
 export function toHtmlDocument(pages: ExportPage[], opts: ExportOptions = {}): string {
   const doc: HtmlDoc = {
     markdown: assemble(pages, opts),
@@ -71,4 +97,15 @@ export async function toDocxBuffer(pages: ExportPage[], opts: ExportOptions = {}
 }
 
 export { toHtml };
+export {
+  extractTables,
+  tableToGrid,
+  gridToCsv,
+  tablesToCsvFiles,
+  tablesToXlsx,
+  colName,
+  type TableGrid,
+  type GridCell,
+} from './tables.ts';
+export { zipStore, unzipStore, type ZipEntry } from './zip.ts';
 export { splitMarkdownAssets, type MarkdownAsset } from './assets.ts';

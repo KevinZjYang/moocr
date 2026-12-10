@@ -21,6 +21,7 @@ import {
   ImportedXmlComponent,
   Packer,
   Paragraph,
+  type ParagraphChild,
   Table,
   TableCell,
   TableRow,
@@ -46,6 +47,16 @@ const IMAGE_MAX_WIDTH = 560;
 
 type Run = TextRun | ImportedXmlComponent;
 
+/**
+ * `Run` → `ParagraphChild`。
+ *
+ * docx 的 `ParagraphChild` 联合类型里没有 `ImportedXmlComponent`，而公式（OMML）
+ * 正是用它拼出来的：运行时 `Paragraph` 接受任意 XML 组件，类型定义没跟上。
+ * 这一处断言是必需的，否则整条公式链路在类型上就不成立（G25）。
+ */
+const asChild = (run: Run): ParagraphChild => run as unknown as ParagraphChild;
+const asChildren = (runs: Run[]): ParagraphChild[] => runs as unknown as ParagraphChild[];
+
 /** `data:image/png;base64,...` → mime 与字节 */
 function parseDataUri(src: string): { mime: string; data: Buffer } | null {
   const m = src.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
@@ -57,12 +68,59 @@ function parseDataUri(src: string): { mime: string; data: Buffer } | null {
   }
 }
 
-/** 从 PNG 的 IHDR 里读原始尺寸（我们自己编码的图都是 PNG） */
-function pngSize(buf: Buffer): { width: number; height: number } | null {
-  if (buf.length < 24 || buf.toString('ascii', 12, 16) !== 'IHDR') return null;
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
-  return width > 0 && height > 0 ? { width, height } : null;
+type ImageType = 'png' | 'jpg' | 'gif' | 'bmp';
+
+/**
+ * 按魔数认图片类型与尺寸。
+ *
+ * 原来只认 PNG（读 IHDR），非 PNG 一律退化成 `[图]` 文本 —— 而 docx 库本身
+ * 是支持 JPEG/GIF/BMP 的。图片来自别处（Markdown 外链、其它格式）时，
+ * 用户看到的是一行 `[图]` 加一条没有 warning 的静默降级（capability-gaps G7）。
+ * 认魔数而不是信 data URI 的 mime：mime 是调用方随手写的，字节不会说谎。
+ */
+function imageInfo(buf: Buffer): { kind: ImageType; width: number; height: number } | null {
+  // PNG：8 字节签名 + IHDR
+  if (buf.length > 24 && buf.readUInt32BE(0) === 0x89504e47 && buf.toString('ascii', 12, 16) === 'IHDR') {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { kind: 'png', width, height } : null;
+  }
+  // GIF87a / GIF89a
+  if (buf.length > 10 && buf.toString('ascii', 0, 4) === 'GIF8') {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    return width > 0 && height > 0 ? { kind: 'gif', width, height } : null;
+  }
+  // BMP
+  if (buf.length > 26 && buf.toString('ascii', 0, 2) === 'BM') {
+    const width = Math.abs(buf.readInt32LE(18));
+    const height = Math.abs(buf.readInt32LE(22));
+    return width > 0 && height > 0 ? { kind: 'bmp', width, height } : null;
+  }
+  // JPEG：扫段找 SOFn（C0-C3 / C5-C7 / C9-CB / CD-CF），宽高在段内 +5 / +7
+  if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) {
+        i++;
+        continue;
+      }
+      const marker = buf[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        i += 2;
+        continue;
+      }
+      const len = buf.readUInt16BE(i + 2);
+      const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSof) {
+        const height = buf.readUInt16BE(i + 5);
+        const width = buf.readUInt16BE(i + 7);
+        return width > 0 && height > 0 ? { kind: 'jpg', width, height } : null;
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
 }
 
 /** 去掉标点与空白，只用于比较两段文字是不是同一句话 */
@@ -150,7 +208,7 @@ async function mathParagraphs(tex: string): Promise<Paragraph[]> {
     if (comp) {
       out.push(
         new Paragraph({
-          children: [comp],
+          children: [asChild(comp)],
           alignment: AlignmentType.CENTER,
           spacing: { before: 120, after: 120 },
         })
@@ -183,7 +241,7 @@ async function tableFromHtml(html: string): Promise<Table | null> {
       const children = await inlineRuns(c.text, { font: SANS, size: 20 });
       tcs.push(
         new TableCell({
-          children: [new Paragraph({ children })],
+          children: [new Paragraph({ children: asChildren(children) })],
           columnSpan: c.colspan > 1 ? c.colspan : undefined,
           rowSpan: c.rowspan > 1 ? c.rowspan : undefined,
           margins: { top: 60, bottom: 60, left: 100, right: 100 },
@@ -225,7 +283,7 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
       case 'table': {
         const t = await tableFromHtml(b.html ?? '');
         if (t) out.push(t);
-        else out.push(new Paragraph({ children: await inlineRuns(b.html ?? '', { font: SANS }) }));
+        else out.push(new Paragraph({ children: asChildren(await inlineRuns(b.html ?? '', { font: SANS })) }));
         break;
       }
       case 'math':
@@ -233,8 +291,8 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
         break;
       case 'image': {
         const parsed = parseDataUri(b.src ?? '');
-        const size = parsed ? pngSize(parsed.data) : null;
-        if (!parsed || !size) {
+        const info = parsed ? imageInfo(parsed.data) : null;
+        if (!parsed || !info) {
           // 图注还在但图没了（早期结果或异常数据）：至少留一个可见标记
           out.push(
             new Paragraph({
@@ -245,16 +303,16 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
           );
           break;
         }
-        const scale = Math.min(1, IMAGE_MAX_WIDTH / size.width);
+        const scale = Math.min(1, IMAGE_MAX_WIDTH / info.width);
         out.push(
           new Paragraph({
             children: [
               new ImageRun({
-                type: 'png',
+                type: info.kind,
                 data: parsed.data,
                 transformation: {
-                  width: Math.round(size.width * scale),
-                  height: Math.round(size.height * scale),
+                  width: Math.round(info.width * scale),
+                  height: Math.round(info.height * scale),
                 },
               }),
             ],
@@ -286,7 +344,7 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
       case 'heading':
         out.push(
           new Paragraph({
-            children: await inlineRuns(b.text ?? '', { font: SANS }),
+            children: asChildren(await inlineRuns(b.text ?? '', { font: SANS })),
             heading: HEADINGS[Math.min((b.level ?? 1) - 1, HEADINGS.length - 1)],
             spacing: { before: 240, after: 120 },
           })
@@ -320,7 +378,7 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
       }
       case 'ul':
         for (const line of b.lines ?? []) {
-          out.push(new Paragraph({ children: await inlineRuns(line, { font: SANS }), bullet: { level: 0 } }));
+          out.push(new Paragraph({ children: asChildren(await inlineRuns(line, { font: SANS })), bullet: { level: 0 } }));
         }
         break;
       case 'ol': {
@@ -328,7 +386,7 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
         for (const line of lines) {
           out.push(
             new Paragraph({
-              children: [new TextRun({ text: `${olNext++}. `, font: SANS }), ...(await inlineRuns(line, { font: SANS }))],
+              children: [new TextRun({ text: `${olNext++}. `, font: SANS }), ...asChildren(await inlineRuns(line, { font: SANS }))],
               indent: { left: 360, hanging: 180 },
             })
           );
@@ -338,7 +396,7 @@ async function blockChildren(markdown: string, pageMode: PageMode): Promise<(Par
       case 'p':
         out.push(
           new Paragraph({
-            children: await inlineRuns((b.lines ?? []).join('\n'), { font: SANS }),
+            children: asChildren(await inlineRuns((b.lines ?? []).join('\n'), { font: SANS })),
             alignment: AlignmentType.LEFT,
             spacing: { after: 120 },
           })

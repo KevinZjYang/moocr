@@ -3,26 +3,41 @@
  *   node apps/renderer/test/run.ts
  */
 import {
+  BITMAP_MAX_ATTEMPTS,
+  bitmapRetry,
   exportName,
   exportPages,
+  exportRangeNote,
   flattenAll,
   flattenVisible,
+  forgetResident,
   groupSelection,
   groupStats,
   isPending,
   isStale,
+  jumpTarget,
   labelIndex,
+  liveResident,
+  matchPages,
   moveActive,
+  pageFeature,
   pageKey,
   pageLabel,
+  pageRevised,
+  pickEviction,
   planScope,
+  revertPage,
+  revisePage,
   selectGroup,
   selectRange,
   toggleSelection,
+  touchResident,
+  visibleHits,
   type FileGroup,
   type PageItem,
   type PageResult,
 } from '../src/session.ts';
+import { autoPreset } from '../../../packages/core/src/preset.ts';
 
 let pass = 0;
 let fail = 0;
@@ -84,7 +99,7 @@ function group(id: string, pages: PageItem[], patch: Partial<FileGroup> = {}): F
   };
 }
 
-const donePage = (groupId: string, pageNo: number, task = 'document', preset = 'standard') =>
+const donePage = (groupId: string, pageNo: number | undefined, task = 'document', preset = 'standard') =>
   page(groupId, pageNo, { status: 'done', result: pageResult(), resultTask: task, resultPreset: preset });
 
 // ── label 唯一性（原来同名 PDF 会串页） ─────────────────────────
@@ -239,6 +254,181 @@ console.log('export');
   eq('多文件选中按页数命名', exportName(groups, twoGroups), 'moocr-2pages');
   eq('多文件全部按页数命名', exportName(groups, all), 'moocr-3pages');
   eq('只导出选中里的已完成页', exportPages(groups, 'selection', new Set(['C:\\a.pdf#1', 'C:\\b.pdf#1'])).length, 1);
+}
+
+// ── 导出范围提示（G2） ─────────────────────────────────────────
+console.log('exportRangeNote');
+{
+  const truncated = group('C:\\big.pdf', [donePage('C:\\big.pdf', 1), donePage('C:\\big.pdf', 2)], {
+    totalPages: 300,
+    truncated: true,
+  });
+  const whole = group('C:\\small.pdf', [donePage('C:\\small.pdf', 1), donePage('C:\\small.pdf', 2)], { totalPages: 2 });
+  const groups = [truncated, whole];
+
+  const partial = exportPages([truncated], 'all', new Set<string>());
+  eq('截断时带上「共 N 页中的 M 页」', exportRangeNote([truncated], partial), '（共 300 页中的 2 页）');
+  const full = exportPages([whole], 'all', new Set<string>());
+  eq('导全了就不加范围说明', exportRangeNote([whole], full), '');
+  const imageOnly = group('C:\\a.png', [donePage('C:\\a.png', undefined)]);
+  eq('图片没有总页数，不加说明', exportRangeNote([imageOnly], exportPages([imageOnly], 'all', new Set<string>())), '');
+  const mixed = exportPages(groups, 'selection', new Set(['C:\\big.pdf#1', 'C:\\small.pdf#1']));
+  eq('跨文件导出不加说明', exportRangeNote(groups, mixed), '');
+}
+
+// ── 自动选档（G13） ────────────────────────────────────────────
+console.log('autoPreset');
+{
+  /** 只带文本层的页：lines 是 pageFeature 唯一读的字段 */
+  const textPage = (text: string, patch: Partial<PageItem> = {}): PageItem =>
+    page('C:\\a.pdf', 1, {
+      textLayer: { lines: [{ text }], hasTextLayer: true } as unknown as PageItem['textLayer'],
+      ...patch,
+    });
+
+  eq('短正文无裁片给 fast', autoPreset(pageFeature(textPage('价格表见附件'))), 'fast');
+  eq(
+    '公式密集给 accurate',
+    autoPreset(pageFeature(textPage('设 x ≤ 5 且 y ≥ 3 时取 ∫∑ 的近似值'))),
+    'accurate'
+  );
+  eq(
+    '裁片多给 accurate',
+    autoPreset(
+      pageFeature(
+        page('C:\\a.pdf', 1, {
+          textLayer: { lines: [{ text: '正文' }], hasTextLayer: true } as unknown as PageItem['textLayer'],
+          crops: [
+            { kind: 'table', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+            { kind: 'table', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+            { kind: 'formula', rect: { x: 0, y: 0, width: 1, height: 1 }, dataUrl: 'd' },
+          ],
+        })
+      )
+    ),
+    'accurate'
+  );
+  // 扫描件没有文本层：只能按像素量判，大页给小档会糊
+  eq('无文本层小图给 standard', autoPreset(pageFeature(page('C:\\a.png', undefined))), 'standard');
+  eq(
+    '无文本层大图给 accurate',
+    autoPreset(pageFeature(page('C:\\a.png', undefined, { width: 2000, height: 1600 }))),
+    'accurate'
+  );
+  // auto 档下每页档位本来就不同，只有换任务才算过期
+  const autoDone = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(), resultTask: 'document', resultPreset: 'fast' });
+  check('auto 档不按页档位判过期', !isStale(autoDone, 'document', 'auto'));
+  check('auto 档换任务仍算过期', isStale(autoDone, 'table', 'auto'));
+}
+
+// ── 搜索与跳页（G21） ─────────────────────────────────────────
+console.log('搜索与跳页');
+{
+  const g = group('C:\\a.pdf', [
+    page('C:\\a.pdf', 1, { status: 'done', result: pageResult('第一章 总则') }),
+    page('C:\\a.pdf', 2, { status: 'done', result: pageResult('附件 A：清单') }),
+    page('C:\\a.pdf', 3, { status: 'done', result: pageResult('附件 A 续') }),
+    page('C:\\a.pdf', 4, { status: 'idle' }),
+  ]);
+  const groups = [g];
+  eq('关键词命中两页', matchPages(groups, '附件 a').size, 2);
+  eq('未识别的页不算命中', matchPages(groups, 'zip').size, 0);
+  eq('空关键词不算命中', matchPages(groups, '   ').size, 0);
+
+  eq('按物理页号跳', jumpTarget(groups, 'C:\\a.pdf#1', 3), 'C:\\a.pdf#3');
+  // 图片没有物理页号：退回可见顺序数第 N 个块
+  const imgs = [
+    group('C:\\a.png', [page('C:\\a.png', undefined)], { kind: 'image' }),
+    group('C:\\b.png', [page('C:\\b.png', undefined)], { kind: 'image' }),
+  ];
+  eq('无物理页号时按可见顺序', jumpTarget(imgs, null, 2), 'C:\\b.png#0');
+  eq('越界返回 null', jumpTarget(imgs, null, 9), null);
+  eq('页号非法返回 null', jumpTarget(imgs, null, 0), null);
+
+  // 计数与「跳到下一处」必须用同一套页集合：折叠组里的命中数得到、跳不到
+  const folded = [
+    group('C:\\a.pdf', [
+      page('C:\\a.pdf', 1, { status: 'done', result: pageResult('附件 A') }),
+      page('C:\\a.pdf', 2, { status: 'done', result: pageResult('附件 A 续') }),
+    ]),
+    group('C:\\b.pdf', [page('C:\\b.pdf', 1, { status: 'done', result: pageResult('附件 A') })], { collapsed: true }),
+  ];
+  const allHits = matchPages(folded, '附件 a');
+  eq('原始命中含折叠组', allHits.size, 3);
+  eqList(
+    '可见命中跳过折叠组',
+    visibleHits(folded, allHits).map((p) => p.key),
+    ['C:\\a.pdf#1', 'C:\\a.pdf#2']
+  );
+  eq('空命中集得到空列表', visibleHits(folded, new Set<string>()).length, 0);
+}
+
+// ── 手工修订（G22） ───────────────────────────────────────────
+console.log('修订');
+{
+  const original = '第一行\n错字在这里';
+  const p = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(original) });
+  check('没改过不算已修订', !pageRevised(p));
+
+  const edited = revisePage(p, '第一行\n改对了');
+  check('改过就算已修订', pageRevised(edited));
+  eq('正文用改后的', edited.result!.markdown, '第一行\n改对了');
+  eq('原文留在 base', edited.result!.base, original);
+  eq('修订是最小编辑而不是整篇', edited.result!.revisions!.length, 1);
+
+  const back = revertPage(edited);
+  eq('还原回到原文', back.result!.markdown, original);
+  eq('还原后没有修订', back.result!.revisions!.length, 0);
+
+  const noResult = page('C:\\a.pdf', 2);
+  eq('没有结果的页改了也不动', revisePage(noResult, 'x'), noResult);
+}
+
+// ── 位图驻留（G24） ───────────────────────────────────────────
+console.log('位图驻留');
+{
+  const pages = [1, 2, 3, 4, 5].map((n) => page('C:\\a.pdf', n));
+  const groups = [group('C:\\a.pdf', pages)];
+  const resident = ['C:\\a.pdf#1', 'C:\\a.pdf#2', 'C:\\a.pdf#3', 'C:\\a.pdf#4'];
+  // 上限 3、当前在第 4 页：只淘汰最旧的那一页，当前页永不淘汰
+  eqList('超出上限时淘汰最旧的', pickEviction(groups, 'C:\\a.pdf#4', new Set(), 3, resident), ['C:\\a.pdf#1']);
+  eqList('当前页不淘汰', pickEviction(groups, 'C:\\a.pdf#1', new Set(), 0, resident).includes('C:\\a.pdf#1') ? ['bad'] : [], []);
+  eqList('正在识别的页不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(['C:\\a.pdf#1']), 3, resident), ['C:\\a.pdf#2']);
+  eqList('没超上限不淘汰', pickEviction(groups, 'C:\\a.pdf#4', new Set(), 9, resident), []);
+
+  // 失败必须有上限：每次失败都把 needsBitmap 写回去会触发依赖 groups 的 effect，自己叫自己
+  const firstTry = bitmapRetry(0);
+  check('首次失败再试一次', firstTry.retry && firstTry.tries === 1, JSON.stringify(firstTry));
+  const secondTry = bitmapRetry(firstTry.tries);
+  check(
+    '到上限就停手',
+    !secondTry.retry && secondTry.tries === BITMAP_MAX_ATTEMPTS,
+    JSON.stringify(secondTry)
+  );
+  check('再往后也不会复活', !bitmapRetry(BITMAP_MAX_ATTEMPTS).retry);
+
+  eqList('刚碰过的挪到末尾', touchResident(['a', 'b', 'c'], 'b'), ['a', 'c', 'b']);
+  eqList('新 key 追加到末尾', touchResident(['a'], 'd'), ['a', 'd']);
+
+  // 幽灵 key：页已经删了，驻留表里还留着 → 淘汰会挑到不存在的 key，真实页永不淘汰
+  const ghosts = ['C:\\gone.pdf#1', 'C:\\gone.pdf#2', 'C:\\a.pdf#1'];
+  const only = [group('C:\\a.pdf', [page('C:\\a.pdf', 1), page('C:\\a.pdf', 2)])];
+  eqList(
+    '驻留表剔掉已不存在的页',
+    liveResident(only, ghosts),
+    ['C:\\a.pdf#1']
+  );
+  eqList(
+    '未过滤时超限全花在幽灵 key 上',
+    pickEviction(only, 'C:\\a.pdf#2', new Set(), 1, ghosts),
+    ['C:\\gone.pdf#1', 'C:\\gone.pdf#2']
+  );
+  eqList(
+    '过滤后按真实驻留量淘汰',
+    pickEviction(only, 'C:\\a.pdf#2', new Set(), 0, liveResident(only, ghosts)),
+    ['C:\\a.pdf#1']
+  );
+  eqList('整组移除时清掉它的 key', forgetResident(['C:\\a.pdf#1', 'C:\\b.png#0'], 'C:\\a.pdf'), ['C:\\b.png#0']);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

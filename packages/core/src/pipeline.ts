@@ -16,6 +16,8 @@ import {
   repeatStats,
   truncateDegeneration,
 } from '../../postprocess/src/degeneration.ts';
+import { assessRisk, textSimilarity, type RiskSignal } from './risk.ts';
+import type { Revision } from './revisions.ts';
 
 export type { TaskKind };
 export { PROMPTS, TASK_LABELS, DEFAULT_MAX_TOKENS };
@@ -58,6 +60,16 @@ export interface PageResult {
   source?: 'ocr' | 'textlayer';
   /** 文本层页里局部 OCR 的统计 */
   patchSummary?: { tables: number; formulas: number; failed: number };
+  /**
+   * 页级风险信号（capability-gaps G8）。只用于排序与提示：
+   * `high` 的页在界面里带黄标，用户仍可照常导出。
+   */
+  risk?: RiskSignal;
+  /** 产出这一页时实际用的档位；自动选档 / 升档后与请求上的 preset 可能不同 */
+  preset?: string;
+  /** 手工修订记录（G22）；base 是首次编辑前的原文 */
+  revisions?: Revision[];
+  base?: string;
 }
 
 export interface PageRequest {
@@ -72,6 +84,23 @@ export interface PageRequest {
   imageUri?: string;
   /** kie 任务的字段 schema（对象或 JSON 文本），默认 KIE_SCHEMA */
   kieSchema?: Record<string, unknown> | string;
+  /**
+   * 这一页文本层的字数与汉字集合（文本层页才有）。
+   * 用于「输出明显短于页面文本」「汉字覆盖不全」这两路风险信号（G8）。
+   */
+  pageTextChars?: number;
+  pageHan?: string;
+  /**
+   * 二次短采样（G12）：同页用低预算再跑一次，比对两次结果的相似度。
+   * 默认关闭 —— 它会让每页多一次前向，且必然打破「同图同设置结果逐字一致」。
+   */
+  secondSample?: boolean;
+  /**
+   * 这一页请求的档位（`fast` / `standard` / `accurate` 之类，取值由调用方定义）。
+   * 管线不认识档位名，只负责把它原样回填到 `PageResult.preset`：调用方可能在
+   * `escalate` 里换了档却没换请求，让管线猜「实际用了哪档」必然猜错。
+   */
+  preset?: string;
 }
 
 function aggregate(attempts: AttemptInfo[], responses: CompletionResponse[]): PageTimings {
@@ -156,7 +185,45 @@ function render(
   return { markdown: norm.markdown, warnings };
 }
 
-export async function runPage(req: PageRequest): Promise<PageResult> {
+export interface RunPageOptions {
+  /**
+   * 升档重试（capability-gaps G9）。
+   *
+   * 退化之后管线其实已经知道「这页难」，原来却只写一句「可改用高保真档重跑」，
+   * 让用户自己去找那一页、记住档位名、点行内 ↻。这里把判断交回管线：
+   * 调用方注入「怎么升一档」，管线负责再跑一次并在结果更好时采用。
+   *
+   * 为什么由调用方注入：换 preset 在桌面端等于重启 sidecar，管线不该知道 sidecar。
+   * 只有单页重试才该升档 —— 一批页里每页都重启一次比不升更慢。
+   */
+  escalate?: (req: PageRequest, info: { attempts: number }) => Promise<EscalationStep | null>;
+  /**
+   * 管线内部用：本次是升档后的重跑，只给一次前向。
+   *
+   * 对外也开放，因为 `runBatch` 的 runner 注入口共用这个类型 —— 传入即关掉所有重试。
+   * 升档后的重跑再换 prompt、再升档，就是「重试叠乘」，见 MAX_FORWARDS_PER_PAGE。
+   */
+  singleForward?: boolean;
+}
+
+/** 升一档的结果。`preset` 是该次重跑**实际**用的档位，不填则管线不标、留给调用方兜底。 */
+export interface EscalationStep {
+  req: PageRequest;
+  note: string;
+  preset?: string;
+}
+
+/**
+ * 单页允许的前向次数上限：基础一次 + 一次补救。
+ *
+ * 一次补救要么是换 prompt 重试（退化守卫 / 表格 prompt），要么是升档重跑，二选一，
+ * 所以整页最多 2 次前向、最多 1 次升档。之前升档是完整递归 runPage：外层可能已经换过
+ * prompt（2 次），内层又把换 prompt 与升档各来一遍（2 次），一页烧 4 次前向，档位还能
+ * 连升两档（内层再升一次 = accurate → extreme），每次都要重启 sidecar。
+ */
+export const MAX_FORWARDS_PER_PAGE = 3;
+
+export async function runPage(req: PageRequest, opts: RunPageOptions = {}): Promise<PageResult> {
   const task = req.task ?? 'document';
   const maxTokens = req.maxTokens ?? DEFAULT_MAX_TOKENS[task];
   const imageUri = req.imageUri ?? (await imageDataUri(req.file));
@@ -192,10 +259,13 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
     wallMs: res.timings.wallMs,
   });
 
+  /** 还能再做一次补救吗：升档后的重跑只给一次前向，其余情况受整页上限约束 */
+  const canRetry = (): boolean => !opts.singleForward && attempts.length < MAX_FORWARDS_PER_PAGE;
+
   // 退化守卫：document 实测 12 组全 0%，其余任务可能退化。
   // 非 document 任务退回整页 prompt 重试一次；kie 必须保持自己的 prompt
   // （换成 document prompt 会丢掉 JSON 结构），故同 prompt 重试一次。
-  if (degenerated && task !== 'document') {
+  if (degenerated && task !== 'document' && canRetry()) {
     const retryAs: TaskKind = task === 'kie' ? 'kie' : 'document';
     warnings.push(
       retryAs === 'kie'
@@ -217,7 +287,7 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   // 整页任务也在大表格上退化过（GB 55001 一张 13 行多层表头，重复出现在表格中途，
   // 截断只会留下半张表）。重试同样的输入没意义（temperature=0，输出完全一致），
   // 所以换成 table prompt —— 它对表格更专注，输出仍是 OTSL，一样能渲染成表格。
-  if (degenerated && task === 'document') {
+  if (degenerated && task === 'document' && canRetry()) {
     const cutAt = stats.runs.reduce((min, r) => Math.min(min, r.offset), Number.POSITIVE_INFINITY);
     const beforeCut = Number.isFinite(cutAt) ? res.text.slice(0, cutAt) : res.text;
     const insideTable = /<[felux]cel>|<table|^\s*\|/im.test(beforeCut);
@@ -243,6 +313,48 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
   }
 
   let raw = res.text;
+
+  // 仍然退化 → 升档重跑一次（G9）。升档后仍退化、或内容比现在还少，就保留原路径的结果。
+  //
+  // 上限见 MAX_FORWARDS_PER_PAGE：已经换过 prompt 的页不再升档（补救只用一次），
+  // 升档后的重跑也只跑一次前向（singleForward），所以一页不会超过 2 次前向。
+  if (degenerated && opts.escalate && canRetry()) {
+    let esc: EscalationStep | null = null;
+    try {
+      esc = await opts.escalate(req, { attempts: attempts.length });
+    } catch (e) {
+      // 升档本身失败（端口被占、sidecar 起不来）必须留下可见记录：静默吞掉的话
+      // 用户只看到「输出有重复」，永远不知道自动升档这条路走不通。
+      // 但这也不该把整页判死 —— 原档位的结果仍然在手上。
+      warnings.push(`升一档重跑没能开始：${(e as Error).message}；已保留原档位的结果`);
+    }
+    if (esc) {
+      try {
+        const up = await runPage(esc.req, { singleForward: true });
+        const upChars = up.markdown.replace(/\s/g, '').length;
+        // 判据只要求「升档后不再退化、且不是空的」：退化输出的长度本来就不可比
+        // （重复段落会把它撑得很长），拿字数去卡会永远判原结果更好。
+        if (!up.degenerated && upChars >= 10) {
+          const adopted: PageResult = {
+            ...up,
+            // 两次前向都花掉了，要把次数与墙钟时间算在一页上，否则这一页看起来只跑了升档那一次
+            attempts: [...attempts, ...up.attempts].slice(0, MAX_FORWARDS_PER_PAGE),
+            timings: { ...up.timings, wallMs: up.timings.wallMs + aggregate(attempts, responses).wallMs },
+            warnings: [...warnings, esc.note, ...up.warnings],
+          };
+          // 实际档位只有调用方知道：报了就用它的，没报就别拿请求上的旧档位充数
+          // （`up.preset` 是升档前请求上的档位，标上去就是错的），留空让调用方兜底。
+          if (esc.preset) adopted.preset = esc.preset;
+          else delete adopted.preset;
+          return adopted;
+        }
+        warnings.push(`${esc.note}，但输出仍有重复或为空，已保留原结果`);
+      } catch (e) {
+        warnings.push(`${esc.note}失败：${(e as Error).message}`);
+      }
+    }
+  }
+
   if (degenerated) {
     const trunc = truncateDegeneration(raw);
     if (trunc.cut) {
@@ -267,20 +379,70 @@ export async function runPage(req: PageRequest): Promise<PageResult> {
     warnings.push(`输出达到 ${maxTokens} token 上限被截断，可提高 --max-tokens`);
   }
 
+  // 二次短采样（G12，默认关闭）：同页用低预算再跑一次，两次差太多说明这页不稳。
+  // 只做「像不像」，不改主结果 —— 改成取多数票会打破确定性，代价远大于收益。
+  let similarity: number | null = null;
+  let extraMs = 0;
+  if (req.secondSample && task !== 'kie') {
+    const t0 = Date.now();
+    try {
+      const again = await call0({
+        baseUrl: req.baseUrl,
+        prompt: promptFor(task),
+        imageUri,
+        maxTokens: Math.min(384, Math.max(128, Math.round(maxTokens / 4))),
+        timeoutMs: req.timeoutMs,
+      });
+      extraMs = Date.now() - t0;
+      similarity = textSimilarity(raw, again.text);
+      if (similarity < 0.7) {
+        warnings.push(
+          `二次采样一致性偏低（相似度 ${(similarity * 100).toFixed(0)}%），这一页的输出不稳定，建议核对`
+        );
+      }
+    } catch (e) {
+      extraMs = Date.now() - t0;
+      warnings.push(`二次采样失败：${(e as Error).message}`);
+    }
+  }
+
   const rendered = render(attempts[attempts.length - 1].task, raw, req.kieSchema);
   warnings.push(...rendered.warnings);
+
+  const timings = aggregate(attempts, responses);
+  if (extraMs > 0) timings.wallMs += extraMs;
+
+  // 页级风险分（G8）：只汇总已有信号，不猜「哪个字错了」
+  const risk = assessRisk({
+    markdown: rendered.markdown,
+    degenerated,
+    finishReason: res.finishReason,
+    attempts: attempts.length,
+    pageTextChars: req.pageTextChars ?? null,
+    pageHan: req.pageHan ?? null,
+    baselineChars: null,
+  });
+  if (similarity !== null && similarity < 0.7) {
+    risk.score = Math.round(Math.min(1, risk.score + 0.3) * 100) / 100;
+    risk.level = risk.score >= 0.5 ? 'high' : risk.score >= 0.25 ? 'watch' : 'ok';
+    risk.reasons.push('二次采样两次结果差异较大');
+  }
 
   return {
     file: req.file,
     task,
     markdown: rendered.markdown,
     summary: summarizeMarkdown(rendered.markdown),
-    timings: aggregate(attempts, responses),
+    timings,
     attempts,
     finishReason: res.finishReason,
     degenerated,
     warnings,
     raw: res.text,
+    risk,
+    // 这一页跑的就是请求上的档位，原样标出来：调用方可能在升档回调里把「当前档位」
+    // 换成了新档（sidecar 已经重启），不标的话这页会被打成它没用过的档位。
+    ...(req.preset === undefined ? {} : { preset: req.preset }),
     ...(rendered.json === undefined ? {} : { json: rendered.json }),
   };
 }

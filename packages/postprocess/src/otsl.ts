@@ -45,10 +45,8 @@ export interface OtslToHtmlResult {
 
 const TAG_RE = /<(fcel|ecel|lcel|ucel|xcel|nl)\s*>/gi;
 
-interface RawRow {
-  kind: OtslCellKind;
-  text: string;
-}[]
+/** 一行原始单元格：`[]` 属于类型本身，漏在外面会变成「RawRow 是数组元素」的误读 */
+type RawRow = { kind: OtslCellKind; text: string }[];
 
 /** 把 OTSL 文本切成行 × 原始单元格 */
 export function parseOtsl(input: string): { rows: RawRow[]; trailing: string } {

@@ -5,11 +5,41 @@ import type {
   RuntimeStatus,
 } from '../../../packages/runtime/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
+import type { NoticePayload } from './ipc-contract.ts';
+import type { UpdateCheck, UpdateInfo } from './updater.ts';
 
 export interface IdentifyTarget {
   label: string;
   path?: string;
   imageUri?: string;
+  /** 自动选档（G13）：这一页自己算出来的档位；不传则用整批的 preset */
+  preset?: string;
+  /** 页面自带文本层的字数（G8）：用来判断输出是不是异常短 */
+  pageTextChars?: number;
+  /** 页面上汉字的占比（G8）：判断输出是不是丢了整段中文 */
+  pageHan?: number;
+}
+
+/** 一页的失败原因（G11）：批量里有几页没出来时必须能说出为什么 */
+export interface IdentifyFailure {
+  label: string;
+  error: string;
+}
+
+/** 文件夹展开结果（G18）：不支持的条目单独回传，界面才能说「txt 已忽略」 */
+export interface ExpandPathsResult {
+  files: string[];
+  ignored: string[];
+  ignoredCount: number;
+  truncated: boolean;
+}
+
+/** 更新检查结果（G30）；没有新版本时 update 为 null */
+export type { UpdateInfo };
+
+export interface UpdateProgress {
+  received: number;
+  total: number;
 }
 
 export interface RuntimeActionResult {
@@ -41,20 +71,22 @@ export interface Api {
     preset: string;
     parallel?: number;
     kieSchema?: Record<string, unknown> | string;
+    /** 二次短采样（G12）：默认关闭，开了每页成本多一次前向 */
+    secondSample?: boolean;
   }): Promise<
-    | { ok: true; results: unknown[]; canceled?: boolean }
+    | { ok: true; results: unknown[]; canceled?: boolean; failures?: IdentifyFailure[] }
     | { ok: false; error: string; canceled?: boolean; code?: 'RUNTIME_MISSING'; missing?: string[] }
   >;
   /** 让当前这批识别不再派新页；已开工的页会跑完并回传 */
   identifyCancel(): Promise<{ ok: boolean }>;
   export(req: {
-    format: 'md' | 'html' | 'docx';
+    format: 'md' | 'html' | 'docx' | 'xlsx' | 'csv';
     pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
     defaultName?: string;
     /** keep = 保留原分页；merge（默认）= 跨页续接 */
     pageMode?: 'merge' | 'keep';
     savePath?: string;
-  }): Promise<{ ok: true; path: string } | { ok: false; error?: string; canceled?: boolean }>;
+  }): Promise<{ ok: true; path: string; paths?: string[] } | { ok: false; error?: string; canceled?: boolean }>;
   reveal(filePath: string): Promise<void>;
   openModelsDir(): Promise<{ ok: boolean; path?: string; error?: string }>;
   runtimeStatus(): Promise<RuntimeStatus>;
@@ -63,20 +95,47 @@ export interface Api {
   runtimeImport(): Promise<RuntimeActionResult>;
   runtimeReset(kind?: 'models' | 'all'): Promise<RuntimeActionResult>;
   claimArgv(): Promise<string[]>;
-  cacheStats(): Promise<{ entries: number; bytes: number; hits: number; misses: number }>;
+  cacheStats(): Promise<{
+    entries: number;
+    bytes: number;
+    hits: number;
+    misses: number;
+    /** 缓存上限（字节，G29） */
+    limitBytes: number;
+    /** 截图 / 粘贴目录占用 */
+    capturesBytes: number;
+    pastesBytes: number;
+  }>;
   cacheClear(): Promise<{ cleared: number }>;
+  /** 文本层整页结果的读写（G15）：指纹由渲染进程拼，主进程只管落盘 */
+  cacheGet(fingerprint: string): Promise<unknown | null>;
+  cachePut(fingerprint: string, result: unknown): Promise<{ ok: boolean }>;
+  /** 把剪贴板里的位图落成临时文件（G17）；没有图片时返回 ok:false */
+  pasteImage(): Promise<{ ok: true; path: string; width: number; height: number } | { ok: false; error: string }>;
+  /** 把拖进来的文件夹展开成受支持的文件（G18） */
+  expandPaths(paths: string[]): Promise<ExpandPathsResult>;
+  sessionLoad(): Promise<unknown | null>;
+  sessionSave(snapshot: unknown): Promise<{ ok: boolean; bytes?: number; error?: string }>;
+  sessionClear(): Promise<{ ok: boolean }>;
+  /** 检查更新的结果分四种：有新版本 / 已是最新 / 仓库还没发布 / 查失败（带原因） */
+  updateCheck(): Promise<UpdateCheck & { current: string }>;
+  updateDownload(): Promise<{ ok: boolean; path?: string; error?: string }>;
+  updateApply(file: string): Promise<{ ok: boolean; error?: string }>;
   capture(): Promise<{ ok: boolean; path?: string; error?: string }>;
   menuAction(action: string): Promise<{ ok: boolean; error?: string }>;
   /** 把主题结果告诉主进程，用来改窗口按钮配色 */
   setChromeTheme(dark: boolean): Promise<void>;
   onCapture(cb: (c: { path: string; width: number; height: number }) => void): () => void;
-  onNotice(cb: (n: { text: string }) => void): () => void;
+  /** 提示统一是 { kind, text }：渲染层按 kind 分级显示（G3） */
+  onNotice(cb: (n: NoticePayload) => void): () => void;
   onProgress(cb: (p: unknown) => void): () => void;
   onServerState(cb: (s: unknown) => void): () => void;
   onMenuOpen(cb: () => void): () => void;
   onOpenPaths(cb: (paths: string[]) => void): () => void;
   onRuntimeProgress(cb: (p: DownloadProgress) => void): () => void;
   onRuntimeState(cb: (s: RuntimeStatus) => void): () => void;
+  /** 安装包下载进度（G30） */
+  onUpdateProgress(cb: (p: UpdateProgress) => void): () => void;
 }
 
 const api: Api = {
@@ -105,6 +164,16 @@ const api: Api = {
   claimArgv: () => ipcRenderer.invoke('claim-argv'),
   cacheStats: () => ipcRenderer.invoke('cache-stats'),
   cacheClear: () => ipcRenderer.invoke('cache-clear'),
+  cacheGet: (fingerprint) => ipcRenderer.invoke('cache-get', fingerprint),
+  cachePut: (fingerprint, result) => ipcRenderer.invoke('cache-put', { fingerprint, result }),
+  pasteImage: () => ipcRenderer.invoke('paste-image'),
+  expandPaths: (paths) => ipcRenderer.invoke('expand-paths', paths),
+  sessionLoad: () => ipcRenderer.invoke('session-load'),
+  sessionSave: (snapshot) => ipcRenderer.invoke('session-save', snapshot),
+  sessionClear: () => ipcRenderer.invoke('session-clear'),
+  updateCheck: () => ipcRenderer.invoke('update-check'),
+  updateDownload: () => ipcRenderer.invoke('update-download'),
+  updateApply: (file) => ipcRenderer.invoke('update-apply', file),
   capture: () => ipcRenderer.invoke('capture'),
   menuAction: (action) => ipcRenderer.invoke('menu-action', action),
   setChromeTheme: (dark) => ipcRenderer.invoke('chrome-theme', dark),
@@ -114,7 +183,7 @@ const api: Api = {
     return () => ipcRenderer.off('capture-done', h);
   },
   onNotice: (cb) => {
-    const h = (_e: unknown, n: { text: string }) => cb(n);
+    const h = (_e: unknown, n: NoticePayload) => cb(n);
     ipcRenderer.on('notice', h);
     return () => ipcRenderer.off('notice', h);
   },
@@ -147,6 +216,11 @@ const api: Api = {
     const h = (_e: unknown, s: RuntimeStatus) => cb(s);
     ipcRenderer.on('runtime-state', h);
     return () => ipcRenderer.off('runtime-state', h);
+  },
+  onUpdateProgress: (cb) => {
+    const h = (_e: unknown, p: UpdateProgress) => cb(p);
+    ipcRenderer.on('update-progress', h);
+    return () => ipcRenderer.off('update-progress', h);
   },
 };
 

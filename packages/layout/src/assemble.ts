@@ -9,7 +9,7 @@
 import type { PageStructure } from './types.ts';
 import { emptyStructure } from './types.ts';
 import { inferHeadings, promoteHeadings } from './headings.ts';
-import { placeFigures } from './figures.ts';
+import { placeFigures, CAPTION_LIKE } from './figures.ts';
 import { existingHeadingLevel, isStructuralBlock, joinParagraphs, normalizeText, splitParagraphs } from './paragraphs.ts';
 
 export type PageMode = 'merge' | 'keep';
@@ -36,9 +36,12 @@ export interface AssembleOptions {
 const TERMINAL = /[。．.！!？?…；;：:”）)\]】」』"'”’]$/;
 /**
  * 图注行：图注本身常常没有句末标点，不能被误当成"断在半句上"。
- * 也认我们自己写的占位块（`[图 · p2 …]`），否则会被上一页的正文吸过去。
+ * 判据与图注配对共用一份（figures.ts 的 CAPTION_LIKE），否则「表 3-2」在这里算图注、
+ * 在配对那里不算，同一份文档两处口径打架。
+ * 另外要认出我们自己写的占位块（`[图 · p2 …]`），否则会被上一页的正文吸过去。
  */
-const CAPTION_LIKE = /^\[?(图|圖|figure|fig\.|table|表)\s*[·\d]/i;
+const PLACEHOLDER = /^\[图\s*·/;
+const isCaptionish = (text: string): boolean => CAPTION_LIKE.test(text) || PLACEHOLDER.test(text);
 /**
  * 判断一个字符是不是「不需要空格分隔」的东亚字符。
  *
@@ -71,7 +74,7 @@ function canMergeParagraphs(prev: string, next: string): boolean {
   // 两侧都不能是列表：上一页以列表收尾时，下一页的正文不是这个列表项的延续
   if (LIST_LIKE.test(firstLine(next)) || LIST_LIKE.test(lastLine(prev))) return false;
   // 图注两侧都不能续接：图注既不承接上文，也不该被下一页正文接上
-  if (CAPTION_LIKE.test(firstLine(prev)) || CAPTION_LIKE.test(firstLine(next))) return false;
+  if (isCaptionish(firstLine(prev)) || isCaptionish(firstLine(next))) return false;
   if (TERMINAL.test(prev.trimEnd())) return false;
   return true;
 }

@@ -5,7 +5,7 @@
  * 这样多个文件同时在列表里时，边界一眼可见 —— 原来是每行都重复文件名还被截断。
  */
 import { useEffect, useRef } from 'react';
-import { groupSelection, groupStats, isStale, type FileGroup, type PageItem } from './session';
+import { groupSelection, groupStats, isStale, type FileGroup, type GroupStats, type PageItem } from './session';
 
 /** 三态 checkbox：`indeterminate` 只能通过 DOM 设置 */
 function TriCheckbox({
@@ -45,6 +45,8 @@ export interface FileTreeProps {
   busy: boolean;
   /** 本批识别的完成情况，用于组头与顶部显示「识别中 3/12」 */
   batch: { keys: string[]; done: Set<string> } | null;
+  /** 结果区搜索命中的页（G21）：命中页在列表里也要标出来 */
+  hits?: Set<string>;
   registerScroll: (el: HTMLElement | null) => void;
   onActivate: (key: string) => void;
   onToggleSelect: (key: string, shift: boolean) => void;
@@ -76,6 +78,20 @@ function batchLine(group: FileGroup, batch: FileTreeProps['batch']): string | nu
     if (batch.done.has(p.key)) done++;
   }
   return total > 0 ? `识别中 ${done}/${total}` : null;
+}
+
+/**
+ * 组头第二行。截断必须在组头上说出来，而不是只闪一条提示 ——
+ * 用户关掉提示后还要能看见「这本 300 页的书只载入了 200 页」（G2）。
+ */
+function groupStatus(g: FileGroup, stats: GroupStats, running: string | null): string {
+  if (g.error) return '打开失败';
+  if (g.loading) return `渲染中 ${g.loading.done}${g.loading.total ? `/${g.loading.total}` : ''}`;
+  if (running) return running;
+  const loaded = g.truncated && g.totalPages ? `共 ${g.totalPages} 页，只载入前 ${g.pages.length} 页 · ` : '';
+  return `${loaded}${stats.done}/${stats.total} 页${stats.failed ? ` · 失败 ${stats.failed}` : ''}${
+    stats.stale && !stats.failed ? ` · 需重跑 ${stats.stale}` : ''
+  }`;
 }
 
 export function FileTree(props: FileTreeProps) {
@@ -137,15 +153,7 @@ export function FileTree(props: FileTreeProps) {
                 <span className="info">
                   <span className="name">{g.name}</span>
                   <span className={`status${g.error ? ' err' : ''}`}>
-                    {g.error
-                      ? `打开失败`
-                      : g.loading
-                        ? `渲染中 ${g.loading.done}${g.loading.total ? `/${g.loading.total}` : ''}`
-                        : running
-                          ? running
-                          : `${stats.done}/${stats.total} 页${stats.failed ? ` · 失败 ${stats.failed}` : ''}${
-                              stats.stale && !stats.failed ? ` · 需重跑 ${stats.stale}` : ''
-                            }`}
+                    {groupStatus(g, stats, running)}
                   </span>
                 </span>
                 <span className="acts">
@@ -174,13 +182,14 @@ export function FileTree(props: FileTreeProps) {
               {!g.collapsed &&
                 g.pages.map((p) => {
                   const stale = isStale(p, task, preset);
+                  const hit = props.hits?.has(p.key) ?? false;
                   return (
                     <div
                       key={p.key}
                       data-key={p.key}
-                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}`}
+                      className={`file ${p.key === activeKey ? 'active' : ''} ${p.status}${hit ? ' hit' : ''}`}
                       onClick={() => props.onActivate(p.key)}
-                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}`}
+                      title={`${g.path}${p.pageNo ? ` 第 ${p.pageNo} 页` : ''}${hit ? '（命中搜索）' : ''}`}
                     >
                       <TriCheckbox
                         checked={selected.has(p.key)}
@@ -193,7 +202,10 @@ export function FileTree(props: FileTreeProps) {
                       </span>
                       <span className="info">
                         <span className="name">{p.pageNo ? `第 ${p.pageNo} 页` : p.name}</span>
-                        <span className={`status${stale ? ' stale' : ''}`}>{statusLabel(p, task, preset)}</span>
+                        <span className={`status${stale ? ' stale' : ''}`}>
+                          {hit ? '命中 · ' : ''}
+                          {statusLabel(p, task, preset)}
+                        </span>
                       </span>
                       <span className="acts">
                         {p.textLayer && (

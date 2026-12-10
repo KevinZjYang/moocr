@@ -1,9 +1,15 @@
 /**
  * M3 真实链路导出验证：图片 → identify → 用真实 PageResult 导出 md/html/docx。
  * 用法: node scripts/m3-export-real.mjs [port]
+ *
+ * 导出要直传绝对 savePath（脚本要自己 stat 落盘结果），主进程对此有闸门，
+ * 见 scripts/_save-path.mjs；UI 必须带 MOOCR_ALLOW_SAVE_PATH=1 启动。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { allowSavePath, explainSavePathGate } from './_save-path.mjs';
+
+allowSavePath();
 
 const PORT = process.argv[2] ?? '9222';
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -67,7 +73,7 @@ for (const format of ['md', 'html', 'docx']) {
     `window.moocr.export(${JSON.stringify({ format, pages, defaultName: 'real', savePath })})`,
     true,
   );
-  if (!res?.ok) throw new Error(`export ${format} failed: ${res?.error}`);
+  if (!res?.ok) throw explainSavePathGate(res, PORT, format);
   const size = fs.statSync(savePath).size;
   console.log(`  ${format}: ${size} bytes → ${savePath}`);
   if (size < 200) throw new Error(`${format} 输出过小（${size}）`);

@@ -7,6 +7,7 @@
  */
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import type { PageText } from '../../../packages/textlayer/src/index.ts';
+import { revise, revert } from '../../../packages/core/src/revisions.ts';
 
 export interface PageTimings {
   wallMs: number;
@@ -49,6 +50,14 @@ export interface PageResult {
   /** 本页正文来源：OCR / PDF 文本层（文本层页只有表格与公式走模型） */
   source?: 'ocr' | 'textlayer';
   patchSummary?: { tables: number; formulas: number; failed: number };
+  /** 产出这一页时实际用的档位（自动选档 / 升档后与请求上的不同） */
+  preset?: string;
+  /** 页级风险信号（G8） */
+  risk?: { score: number; level: 'ok' | 'watch' | 'high'; reasons: string[] };
+  /** 手工修订（G22）：base 是首次编辑前的原文 */
+  revisions?: { at: number; del: number; ins: string }[];
+  base?: string;
+  raw?: string;
 }
 
 export type PageStatus = 'idle' | 'loading' | 'running' | 'done' | 'error';
@@ -64,6 +73,9 @@ export interface PageItem {
   name: string;
   pageNo?: number;
   dataUrl?: string;
+  /** 位图像素尺寸（PDF 页渲染结果）；按页估算复杂度时用 */
+  width?: number;
+  height?: number;
   /** PDF 页的结构提示（文本层 + 内嵌图），导出时用于还原标题层级与图表 */
   structure?: PageStructure;
   /** PDF 页的文本层；与 structure 共用同一份行数据 */
@@ -72,6 +84,18 @@ export interface PageItem {
   crops?: { kind: 'table' | 'formula'; rect: { x: number; y: number; width: number; height: number }; dataUrl: string }[];
   /** 用户对某页强制走 OCR，忽略文本层 */
   forceOcr?: boolean;
+  /**
+   * 位图不在内存里，滚到跟前再向已打开的 PDF 要（G24）。
+   * 200 页 PDF 全留位图要几百 MB，而用户一次只看一两页。
+   */
+  needsBitmap?: boolean;
+  /** 手动框选区域的识别结果（G14）：只取框内内容，token 远低于整页 */
+  regionResult?: {
+    rect: { x: number; y: number; width: number; height: number };
+    task: 'table' | 'formula';
+    markdown: string;
+    promptTokens: number | null;
+  };
   result?: PageResult;
   error?: string;
   status: PageStatus;
@@ -91,6 +115,13 @@ export interface FileGroup {
   loading: { done: number; total: number | null } | null;
   error?: string;
   pages: PageItem[];
+  /** PDF 的文档真实页数；图片与打不开的文件为 undefined */
+  totalPages?: number;
+  /**
+   * 文档页数超过单次载入上限，列表里只有前 N 页。
+   * 必须显性告诉用户 —— 静默截断等于让他交出少了三分之一的稿子（capability-gaps G2）。
+   */
+  truncated?: boolean;
 }
 
 export type Scope = 'all' | 'group' | 'selection';
@@ -112,6 +143,8 @@ export function pageLabel(path: string, pageNo?: number): string {
 
 /** 结果不是用当前设置跑出来的 —— 界面要提示重跑 */
 export function isStale(p: PageItem, task: string, preset: string): boolean {
+  // 自动选档时每页的档位本来就不同，没有「过期」可言
+  if (preset === 'auto') return p.status === 'done' && !!p.result && p.resultTask !== task;
   return p.status === 'done' && !!p.result && (p.resultTask !== task || p.resultPreset !== preset);
 }
 
@@ -291,6 +324,21 @@ export function exportPages(groups: FileGroup[], scope: Scope, sel: Set<string>,
     }));
 }
 
+/**
+ * 导出提示里的范围说明。
+ *
+ * 只在「一个文件、且导出的页数少于这个文件的总页数」时追加 —— 别的场合
+ * 「共 3 页中的 3 页」只是噪声。页数小于总页数的成因有两种：PDF 超过单次载入
+ * 上限被截断，或者用户只导了一部分页；两种都该让用户看见（capability-gaps G2）。
+ */
+export function exportRangeNote(groups: FileGroup[], exported: ExportPage[]): string {
+  const ids = new Set(exported.map((p) => p.groupId));
+  if (ids.size !== 1) return '';
+  const g = groups.find((x) => x.id === [...ids][0]);
+  if (!g || !g.totalPages || exported.length >= g.totalPages) return '';
+  return `（共 ${g.totalPages} 页中的 ${exported.length} 页）`;
+}
+
 /** 导出默认文件名：只涉及一个文件就用文件名，否则按页数 */
 export function exportName(groups: FileGroup[], exported: ExportPage[], groupId?: string): string {
   const single = groupId && exported.every((p) => p.groupId === groupId) ? groupId : null;
@@ -306,12 +354,183 @@ export function exportName(groups: FileGroup[], exported: ExportPage[], groupId?
 export function baseName(p: string): string {
   const seg = p.split(/[\\/]/);
   return seg[seg.length - 1] ?? p;
-}
-
-function stem(name: string): string {
+}function stem(name: string): string {
   const n = baseName(name);
   const i = n.lastIndexOf('.');
   return i > 0 ? n.slice(0, i) : n;
 }
 
 export const isPdf = (p: string): boolean => /\.pdf$/i.test(p);
+
+// ---------------------------------------------------------------- 自动选档（G13）
+
+const MATH_SYMBOLS = /[∑∏∫∮√≤≥±×÷∞∂∇∈∉⊂⊆→←⇒⇔≈≠≡⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ₀₁₂₃₄₅₆₇₈₉]/g;
+
+/**
+ * 一页的「复杂度特征」，喂给 packages/core 的 autoPreset。
+ *
+ * 有文本层就用文本层的字数与数学符号占比（最准）；没有就只看像素量。
+ * 这里不猜手写 —— 猜错要整页重跑，比升一档更贵。
+ */
+export function pageFeature(p: PageItem): {
+  textChars: number;
+  crops: number;
+  mathRatio: number;
+  imageOnly: boolean;
+  megapixels?: number;
+} {
+  const lines = p.textLayer?.lines ?? [];
+  const text = lines.map((l) => l.text).join('');
+  const chars = text.replace(/\s/g, '').length;
+  const math = (text.match(MATH_SYMBOLS) ?? []).length;
+  const mp = p.width && p.height ? (p.width * p.height) / 1_000_000 : undefined;
+  return {
+    textChars: chars,
+    crops: p.crops?.length ?? 0,
+    mathRatio: chars > 0 ? math / chars : 0,
+    imageOnly: !p.textLayer?.hasTextLayer,
+    ...(mp === undefined ? {} : { megapixels: mp }),
+  };
+}
+
+/**
+ * 本页文本层里的汉字集合（去重后拼成一个字符串）。
+ *
+ * 风险分用它算「结果覆盖了本页多少汉字」（G8）：漏段与看错字都不会让模型复读，
+ * 只会让某些汉字从结果里消失。传比例没用 —— 那是另一件事，比的是长度。
+ */
+export function pageHanChars(p: PageItem): string {
+  const text = (p.textLayer?.lines ?? []).map((l) => l.text).join('');
+  return [...new Set(text.match(/[\u3400-\u9fff]/g) ?? [])].join('');
+}
+
+// ---------------------------------------------------------------- 搜索与跳页（G21）
+
+/** 关键词命中的页；大小写不敏感，只搜结果正文 */
+export function matchPages(groups: FileGroup[], query: string): Set<string> {
+  const q = query.trim().toLowerCase();
+  const hits = new Set<string>();
+  if (!q) return hits;
+  for (const g of groups) {
+    for (const p of g.pages) {
+      const text = p.result?.markdown;
+      if (text && text.toLowerCase().includes(q)) hits.add(p.key);
+    }
+  }
+  return hits;
+}
+
+/**
+ * 可见页里的命中。
+ *
+ * 「命中几页」与「跳到下一处」必须走这一条：matchPages 连折叠组一起扫，
+ * 而跳转只能在可见顺序上走，两边用不同的页集合就会出现「数得到、跳不到」。
+ */
+export function visibleHits(groups: FileGroup[], hits: Set<string>): PageItem[] {
+  return flattenVisible(groups).filter((p) => hits.has(p.key));
+}
+
+/**
+ * 「跳到第 N 页」。
+ *
+ * 先在本文件里找物理页号；找不到（图片文件、或该页被截断）再退回可见顺序里
+ * 数第 N 个块 —— 两种理解用户都可能指，先满足更具体的那个。
+ */
+export function jumpTarget(groups: FileGroup[], activeKey: string | null, pageNo: number): string | null {
+  if (!Number.isFinite(pageNo) || pageNo < 1) return null;
+  const group = groups.find((g) => g.pages.some((p) => p.key === activeKey));
+  if (group) {
+    const hit = group.pages.find((p) => p.pageNo === pageNo);
+    if (hit) return hit.key;
+  }
+  const order = flattenVisible(groups);
+  return order[pageNo - 1]?.key ?? null;
+}
+
+// ---------------------------------------------------------------- 手工修订（G22）
+
+/**
+ * 记一次手工编辑。
+ *
+ * 修订按「最小编辑」存（位置 + 删多少 + 插什么），而不是整篇替换：
+ * 整篇替换看不出改了什么，也没法在重新识别后重放。
+ */
+export function revisePage(p: PageItem, next: string): PageItem {
+  if (!p.result) return p;
+  const { markdown, base, revisions } = revise(p.result.markdown, next, {
+    base: p.result.base ?? p.result.markdown,
+    revisions: p.result.revisions ?? [],
+  });
+  return { ...p, result: { ...p.result, markdown, base, revisions } };
+}
+
+/** 还原到首次编辑前的原文 */
+export function revertPage(p: PageItem): PageItem {
+  if (!p.result) return p;
+  const { markdown, base } = revert(
+    { base: p.result.base ?? p.result.markdown, revisions: p.result.revisions ?? [] },
+    p.result.markdown
+  );
+  return { ...p, result: { ...p.result, markdown, base, revisions: [] } };
+}
+
+/** 这一页改过没有 */
+export function pageRevised(p: PageItem): boolean {
+  return (p.result?.revisions?.length ?? 0) > 0;
+}
+
+// ---------------------------------------------------------------- 位图驻留（G24）
+
+/**
+ * 该淘汰哪一页的位图。
+ *
+ * 位图驻留上限之外的页要被释放；优先释放「离当前页最远」的，
+ * 因为用户最可能滚回去看的是当前页附近。当前页与正在识别的页永远不淘汰。
+ */
+export function pickEviction(
+  groups: FileGroup[],
+  activeKey: string | null,
+  keep: Set<string>,
+  maxResident: number,
+  /** 当前已驻留的 key（按最近使用排序，旧的在前） */
+  resident: string[]
+): string[] {
+  const live = resident.filter((k) => !keep.has(k) && k !== activeKey);
+  const excess = resident.length - maxResident;
+  return excess > 0 ? live.slice(0, excess) : [];
+}
+
+/** 一页位图的渲染最多试几次 */
+export const BITMAP_MAX_ATTEMPTS = 2;
+
+/**
+ * 记一次位图渲染失败后的处置。
+ *
+ * 必须有上限：失败后把 needsBitmap 原样写回去会改 groups，而渲染靠「依赖 groups
+ * 的 effect」触发，于是同一页会自己把自己叫起来，永远渲不完也永远报不完错。
+ */
+export function bitmapRetry(triesSoFar: number): { tries: number; retry: boolean } {
+  const tries = triesSoFar + 1;
+  return { tries, retry: tries < BITMAP_MAX_ATTEMPTS };
+}
+
+/** 最近使用排序：刚碰过的挪到末尾，淘汰时才挑得到真正最旧的那张 */
+export function touchResident(resident: string[], key: string): string[] {
+  return [...resident.filter((k) => k !== key), key];
+}
+
+/**
+ * 驻留表里只留还存在的页。
+ *
+ * 页被删了而 key 还留在表里时，pickEviction 的「超限多少」会算大，
+ * 被挑中的可能是已经不存在的 key —— 真正的旧位图反而一个都淘汰不掉。
+ */
+export function liveResident(groups: FileGroup[], resident: string[]): string[] {
+  const live = new Set(flattenAll(groups).map((p) => p.key));
+  return resident.filter((k) => live.has(k));
+}
+
+/** 整组被移除后，驻留表里属于它的位图 key 一并作废 */
+export function forgetResident(resident: string[], groupId: string): string[] {
+  return resident.filter((k) => !k.startsWith(`${groupId}#`));
+}

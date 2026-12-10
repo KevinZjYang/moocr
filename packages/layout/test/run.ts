@@ -11,7 +11,7 @@ import {
   promoteHeadings,
   type HeadingHint,
 } from '../src/headings.ts';
-import { figureCaptions, placeFigures } from '../src/figures.ts';
+import { figureCaptions, placeFigures, CAPTION_LIKE } from '../src/figures.ts';
 import { assembleDocument, joinContinuation, mergeTables } from '../src/assemble.ts';
 import type { PageStructure, StructureImage, TextLine } from '../src/types.ts';
 
@@ -355,6 +355,51 @@ check('占位插在图注之前', scan.markdown.indexOf('[图 · p7') < scan.mar
 // 完全没有图也没有图注：原样返回
 const untouched = placeFigures('纯文本，没有图。', page([line('纯文本，没有图。', 10, 100)]));
 eq('无图无图注不改动', untouched.markdown, '纯文本，没有图。');
+
+// ---------------------------------------------------------------- G6：按几何配对
+console.log('\n[figures] 几何配对');
+const shotAt = (index: number, rect: { x: number; y: number; width: number; height: number }): StructureImage => ({
+  ...shot(index),
+  rect,
+});
+
+// 两图一注：注只挨着下面那张，上面的图不该抢走它
+const geo = page(
+  [
+    line('Figure 1: bottom one', 9, 120, 300),
+    line('正文一段。', 10, 200, 250),
+  ],
+  [
+    shotAt(0, { x: 70, y: 600, width: 400, height: 120 }),
+    shotAt(1, { x: 70, y: 320, width: 400, height: 120 }),
+  ]
+);
+const geoOut = placeFigures('Figure 1: bottom one\n\n正文一段。', geo, { pageNo: 3 });
+eq('两图一注只配 1 张', geoOut.placed, 1);
+check(
+  '配的是离注最近的那张',
+  geoOut.markdown.includes(`![Figure 1: bottom one](${PNG}#1)`),
+  geoOut.markdown.slice(0, 160)
+);
+check('配上的图在注之前', geoOut.markdown.indexOf(`#1]`) < geoOut.markdown.indexOf('Figure 1: bottom one'));
+
+// 注在图之上：图要插在图注段落之后，否则阅读顺序变成图—注—图
+const above = page([line('图 2 架构', 9, 120, 700)], [shotAt(0, { x: 70, y: 540, width: 400, height: 120 })]);
+const aboveOut = placeFigures('图 2 架构\n\n正文。', above, { pageNo: 4 });
+const aboveLines = aboveOut.markdown.split('\n');
+check(
+  '注在图之上时图插在注后面',
+  aboveLines.findIndex((l) => l.startsWith('图 2 架构')) < aboveLines.findIndex((l) => l.startsWith('![图 2 架构]')),
+  aboveLines.slice(0, 5)
+);
+
+// 表注也参与配对（原来只认图，表注完全不认）
+const tableCap = page([line('表 3-2 参数表', 9, 120, 300)], [shotAt(0, { x: 70, y: 320, width: 400, height: 120 })]);
+const tableOut = placeFigures('表 3-2 参数表\n\n正文。', tableCap, { pageNo: 5 });
+eq('表注配上图', tableOut.placed, 1);
+check('表注不占位', tableOut.placeholders === 0);
+check('图注正则认多种编号', ['图 1', '图1-1', '图A.1', '附图 1', '表 3-2', 'Table 4', 'Figure 1:'].every((t) => CAPTION_LIKE.test(t)), 'CAPTION_LIKE');
+check('没有编号的「图所示」不算图注', !CAPTION_LIKE.test('图所示的情况很少'));
 
 // ---------------------------------------------------------------- 组装 / 跨页续接
 console.log('\n[assemble] 续接');

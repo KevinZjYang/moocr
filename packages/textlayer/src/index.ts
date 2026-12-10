@@ -5,12 +5,15 @@ export {
   groupLines,
   orderLines,
   dropMarginalLines,
+  isMarginalLine,
+  stripMarginal,
   segmentParagraphs,
   type RawTextItem,
   type ParagraphBlock,
 } from './lines.ts';
 export {
   detectTables,
+  detectRulerTables,
   detectFormulas,
   detectRegions,
   looksLikeFormula,

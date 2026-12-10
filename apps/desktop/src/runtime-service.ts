@@ -124,7 +124,9 @@ export class RuntimeService {
   }
 
   async reset(kind: 'models' | 'all' = 'models'): Promise<RuntimeStatus> {
-    this.cached = await this.installer.reset(kind);
+    await this.installer.reset(kind);
+    // reset 只负责删文件，不返回状态：删完重新扫一遍，界面才拿得到「现在缺什么」
+    this.cached = await this.installer.status();
     return this.cached;
   }
 
