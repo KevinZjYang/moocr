@@ -928,7 +928,8 @@ export default function App(): JSX.Element {
 
   // ── 识别 ────────────────────────────────────────────────────
   const run = useCallback(
-    async (only?: PageItem[]) => {
+    async (only?: PageItem[], opts?: { force?: boolean }) => {
+      const force = opts?.force === true;
       if (busy) return;
       if (runtime && !runtime.ready) {
         setRuntimeOpen(true);
@@ -999,9 +1000,11 @@ export default function App(): JSX.Element {
             if (!t.textLayer || t.forceOcr || !t.crops) continue;
             // 裁片也用整批那一个档位：逐页换档 = 逐页重启 sidecar
             const cropPreset = runPreset;
-            // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉
+            // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉。
+            // 但「重跑」要真的重算，所以 force 时跳过这一层缓存 —— 否则用户点重跑
+            // 拿到的是上次那份一模一样的结果，界面上什么都不会变。
             const fingerprint = textLayerFingerprint({ pageText: t.textLayer, crops: t.crops, preset: cropPreset });
-            const hit = (await api.cacheGet(fingerprint)) as PageResult | null;
+            const hit = force ? null : ((await api.cacheGet(fingerprint)) as PageResult | null);
             if (hit?.markdown) {
               settled.add(t.key);
               patchPage(t.key, {
@@ -1046,7 +1049,17 @@ export default function App(): JSX.Element {
         }
 
         const ocrTargets = targets.filter((t) => !settled.has(t.key));
-        if (ocrTargets.length === 0) return;
+        if (ocrTargets.length === 0) {
+          // 全部页都走文本层走完了：这条路上一次模型都没调，如果什么都不说，
+          // 用户看到的就是「点了重跑，什么都没发生」。
+          setNotice({
+            kind: 'info',
+            text: force
+              ? `已重跑 ${settled.size} 页：这几页有 PDF 文本层，正文直接组装，没调用模型`
+              : `${settled.size} 页命中了文本层缓存，没有重新计算；要真重算请点「重跑」`,
+          });
+          return;
+        }
 
         // 先把位图补齐：会话恢复出来的 PDF 页只有 needsBitmap 标记，位图不落盘。
         // 这时直接把 undefined 当 imageUri 发出去，主进程认不出这是张图，整页变「没有返回结果」。
@@ -1102,6 +1115,8 @@ export default function App(): JSX.Element {
           parallel,
           kieSchema,
           secondSample,
+          // 重跑 = 再算一遍：不查结果缓存，但仍把新结果写回去
+          ...(force ? { noCache: true } : {}),
         });
 
         if (!res.ok) {
@@ -1187,6 +1202,20 @@ export default function App(): JSX.Element {
         // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
         setBusy(false);
         setBatch(null);
+        // 同一条路径上还要收尾「仍停在 running 的页」：文本层这一路先批量标成
+        // running，再按结果改回 done/error；一旦中途 return（没位图、没目标、
+        // 走完了但没落状态），这些页会永远停在 running —— 而 run() 会过滤掉
+        // running 的页，于是「重跑」变成点了什么都不发生，且没有任何提示。
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            pages: g.pages.map((p) => {
+              if (!targetKeys.has(p.key) || p.status !== 'running') return p;
+              const b = before.get(p.key);
+              return { ...p, status: b?.status ?? 'idle', error: b?.error, result: b?.result };
+            }),
+          }))
+        );
       }
     },
     // secondSample 必须在这里：漏了的话勾上开关后点识别，用的还是上一次的闭包值
@@ -1206,7 +1235,8 @@ export default function App(): JSX.Element {
         setNotice({ kind: 'warn', text: '正在识别中，先点主按钮「取消」再单独重跑这一页' });
         return;
       }
-      void run(pages);
+      // 行内 ↻ 与组头「↻」都是重跑：忽略缓存，真的要再算一遍
+      void run(pages, { force: true });
     },
     [busy, run]
   );
@@ -1698,7 +1728,7 @@ export default function App(): JSX.Element {
 
           <button
             className={busy ? 'danger' : 'primary'}
-            onClick={() => (busy ? cancel() : void run())}
+            onClick={() => (busy ? cancel() : void run(undefined, { force: plan.pending.length === 0 }))}
             disabled={primaryDisabled}
             title={primaryTitle}
           >

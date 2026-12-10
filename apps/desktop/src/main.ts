@@ -902,6 +902,13 @@ ipcMain.handle(
       kieSchema?: Record<string, unknown> | string;
       /** 二次短采样（G12），默认关闭 */
       secondSample?: boolean;
+      /**
+       * 忽略结果缓存重新识别。
+       *
+       * 「重跑」按钮的语义就是「再算一遍」：原来它照样查缓存，同一张图同一设置
+       * 会毫秒级返回同一份结果，用户看到的是「点了没反应」。
+       */
+      noCache?: boolean;
     }
   ): Promise<
     | { ok: true; results: PageResult[]; canceled?: boolean; failures?: PageFailure[] }
@@ -963,7 +970,9 @@ ipcMain.handle(
                 ? callPreset
                 : 'standard';
 
-        const hit = cache.read(cache.key(it.uri, req.task, preset, req.kieSchema, req.secondSample === true));
+        const hit = req.noCache
+          ? null
+          : cache.read(cache.key(it.uri, req.task, preset, req.kieSchema, req.secondSample === true));
         if (hit) {
           // 缓存里存的是当次识别的 label，复用时要换成本次请求的 label，
           // 否则界面按 label 回填会对不上，表现为「点了识别但一直转圈」。
