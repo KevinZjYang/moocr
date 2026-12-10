@@ -299,6 +299,8 @@ export default function App(): JSX.Element {
       void tdoc.close().catch(() => {});
     }
     bitmapDocsPending.current.delete(id);
+    // 补抽还没落地就删组：pending 里那份打开完成后会写进 textDocs，没人再 close
+    textDocsPending.current.delete(id);
     resident.current = forgetResident(resident.current, id);
     for (const key of [...bitmapTries.current.keys()]) {
       if (key.startsWith(`${id}#`)) bitmapTries.current.delete(key);
@@ -558,8 +560,9 @@ export default function App(): JSX.Element {
   /**
    * 只为「按需抽文本层」而开的文档句柄。
    *
-   * 打开文件时全局开关是关的，就没抽文本层；用户随后打开开关再点某一页的「文」，
-   * 这时才需要文本层数据 —— 为此重开一份带 textLayer 的文档，按页抽、抽完缓存。
+   * 会话恢复出来的页没有 textLayer / crops（快照不存这么大一坨），这些页要切「文」
+   * 或按「文本层」模式重跑时，才需要现抽一份 —— 为此开一份带 textLayer 的文档，
+   * 按页抽、抽完写回页面。
    */
   const textDocs = useRef<Map<string, OpenedPdf>>(new Map());
 
@@ -616,6 +619,11 @@ export default function App(): JSX.Element {
               structure: false,
               getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
             });
+            // 打开期间这个文件被移出列表了：直接关掉，别把它挂进 ref 等一个永不发生的释放
+            if (!groupsRef.current.some((g) => g.id === group.id)) {
+              void opened.close().catch(() => {});
+              return null;
+            }
             textDocs.current.set(group.id, opened);
             return opened;
           })()
@@ -1084,10 +1092,11 @@ export default function App(): JSX.Element {
             let pageText = t.textLayer;
             let crops = t.crops;
             if (!pageText || !crops) {
-              // 打开文件时开关是关的 → 这里补抽一次；抽不到就退回 OCR，
-              // 并且要留下原因：静默换路的话用户不知道这页为什么没用上文本层
+              // 会话恢复出来的页没有文本层数据（快照不存这么大一坨），这里补抽一次；
+              // 抽不到就退回 OCR。图片页本来就没有文本层，不算「回退」，不挂标记。
+              if (t.pageNo === undefined) continue;
               const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === t.key));
-              const got = group && t.pageNo ? await ensureTextLayerData(group, t.pageNo) : null;
+              const got = group ? await ensureTextLayerData(group, t.pageNo) : null;
               if (!got) {
                 fallbackReasons.set(t.key, '这页没有可用的 PDF 文本层（扫描件，或文字是图片）');
                 continue;

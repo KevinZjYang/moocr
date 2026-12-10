@@ -1,6 +1,6 @@
 ---
 feature: textlayer-first
-status: in-progress
+status: delivered
 updated: 2026-12-10
 source: feat/capability-gaps
 ---
@@ -9,15 +9,18 @@ source: feat/capability-gaps
 
 ## Report
 
-**What was built** — 新增 `packages/textlayer`（纯函数：文本层抽取、质量门、行/段落/阅读顺序、表格与公式区域检测、正文组装），渲染进程拆页时同趟抽文本层并从同一张 canvas 裁出表格/公式区域；`apps/renderer/src/textlayer-run.ts` 负责编排——正文本地生成、只有裁剪区域送模型；界面加来源提示与每页 `文`/`模` 强制开关。扫描件与文本层乱码页自动回退整页 OCR，行为与以前一致。
+**What was built** — 新增 `packages/textlayer`（纯函数：文本层抽取、质量门、行/段落/阅读顺序、表格与公式区域检测、正文组装），渲染进程拆页时同趟抽文本层并从同一张 canvas 裁出表格/公式区域；`apps/renderer/src/textlayer-run.ts` 负责编排——正文本地生成、只有裁剪区域送模型。
+
+**默认策略后来反转**（第三轮，见 S2.11–S2.13）：文本层改为工具栏显式开关、**默认关**，即默认每页整页 OCR；原因是一份国产规范 PDF 的文本层「字合法但全错」而质量门无法识别。表格区域没能还原时改判整页回退，不再保留错行原文；回退页在左栏有「转 OCR」小标。
 
 **Verification** —
-- `node packages/textlayer/test/run.ts` → 81 passed, 0 failed（含假 pdfjs 页面对象的抽取测试、回退路径测试）
-- `node packages/postprocess/test/run.ts` → 56 passed；`packages/core` → 44 passed；`packages/exporters` → 33 passed
-- `node scripts/m9-textlayer-probe.mjs` → 探针全部通过（fixture p1 框线 24 条、检出 1 个 3×3 表格与 1 个公式区域；纯图片 PDF 三页均 `hasTextLayer=false` 且被质量门拦截）
-- `node scripts/m9-textlayer-e2e.mjs` → 2 页文本层路径共 60 ms，模型调用 2 次且全部是局部区域，0 次整页 `document` 调用
-- 渲染进程 `vite build` 通过
-- 浏览器内端到端（`apps/renderer/e2e/textlayer.html`，桩 API 只在测试入口使用）：打开 fixture PDF → 点「识别」→ p1 结果 282 字、顶部显示「本页正文来自 PDF 文本层；局部 OCR：表格 1、公式 1」，p2（无框线表格页）81 字、0 次模型调用；点行内 `文` 变 `模` 后**立即重跑**，只发一次整页 `document` 调用且不再有来源提示。
+- `node packages/textlayer/test/run.ts` → 128 passed（含「表格被正文保护拒掉 / 回填为空 → 整页回退」与 `failedTables`/`failedFormulas` 分类记账）
+- 八段合计 757 项全绿：postprocess 64、core 137、exporters 112、textlayer 128、layout 92、runtime 8、renderer 115、desktop 101；`tsc --noEmit` 0 错；`build:renderer` / `build:main` 通过
+- 真机（Electron + 本地模型，Intel A770）对「提取自 GB 55002-2021」7 页 PDF：
+  - 默认模式下重跑第 1 页（那张续表）→ 14.2 s、2764 字、1 个表格，单元格是真值 `≤60 / 61~130 / ≤24 / 25~60…`，不再是 `篇24 2;J七 溉孺`
+  - 打开「文本层」开关（推理服务未启动）→ 选一页点主按钮 → 1.5 s 内出结果、`0 ms`、结果区显示「本页正文来自 PDF 文本层，没有经过模型认字」
+  - 关闭开关后点某页的「文」→ 按需抽取成功并改走文本层
+- 早前两轮：`scripts/m9-textlayer-probe.mjs` 探针通过（fixture p1 检出 3×3 表格与公式区域；纯图片 PDF 被质量门拦截）、`scripts/m9-textlayer-e2e.mjs` 断言文本层页 0 次整页调用
 
 ## [S1] Problem
 
@@ -194,10 +197,10 @@ patchSummary?: { tables: number; formulas: number; failed: number };
 - [x] T5: 合并与回退（`fill.ts` + 单测） — acceptance: 表格区域的原始文本行被 HTML 取代且不重复、公式行被 `$$…$$` 取代、模型失败时保留原文并记 warning、区域重叠时按 IOU 去重 (covers: S2.7, S2.8)
 - [x] T6: 渲染进程接入（`pdf.ts` 抽取 + 裁剪 + `App.tsx` 分流与来源标记 + 强制 OCR） — acceptance: 打开带文本层的 PDF 点识别，不启动 sidecar 也能出结果且结果区显示「来自 PDF 文本层」；有表格/公式的页显示局部 OCR 数量；点「强制 OCR」后该页改走模型 (covers: S2.1, S2.7, S2.9)
 - [x] T7: 端到端脚本与文档（`scripts/m9-textlayer-e2e.mjs` + README 一段） — acceptance: 一条命令对 fixture 产出「文本层 vs OCR」的字数、耗时对照，并断言文本层页没有调用模型 (covers: S2.8, S2.10)
-- [ ] T8: 默认策略反转（`App.tsx` 工具栏开关 + `session.ts` 的 `pageMode` + 按需抽取） — acceptance: 新打开的 PDF 默认每页走 OCR；打开开关后点识别，有文本层的页走本地组装（开关必须进 `run` 的依赖，否则勾了没反应）；单页 `文`/`模` 翻转优先于全局开关，缺数据时按需抽取并在抽不到时给出原因 (covers: S2.11)
-- [ ] T9: 表格失败即整页回退（`fill.ts` 的 `failedTables` + `textlayer-run.ts`） — acceptance: 表格区域回填被拒（空/退化/丢汉字/找不到行）时返回 `{fallback}` 而不是保留错行原文；公式失败仍保留原文 (covers: S2.12)
-- [ ] T10: 界面说清来源（结果区结论句 + 左栏「转 OCR」小标） — acceptance: 回退页在左栏带小标且悬停显示原因，结果区写明「文本层不可用，已整页识别」 (covers: S2.13)
-- [ ] T11: 真机验证与探针 — acceptance: 对「提取自 …」那份 7 页 PDF，默认识别不再出现错行表格；快速模式下开启后仍按原逻辑走 (covers: S2.11, S2.12)
+- [x] T8: 默认策略反转（`App.tsx` 工具栏开关 + `session.ts` 的 `pageMode` + 按需抽取） — acceptance: 新打开的 PDF 默认每页走 OCR；打开开关后点识别，有文本层的页走本地组装（开关必须进 `run` 的依赖，否则勾了没反应）；单页 `文`/`模` 翻转优先于全局开关，缺数据时按需抽取并在抽不到时给出原因 (covers: S2.11)
+- [x] T9: 表格失败即整页回退（`fill.ts` 的 `failedTables` + `textlayer-run.ts`） — acceptance: 表格区域回填被拒（空/退化/丢汉字/找不到行）时返回 `{fallback}` 而不是保留错行原文；公式失败仍保留原文 (covers: S2.12)
+- [x] T10: 界面说清来源（结果区结论句 + 左栏「转 OCR」小标） — acceptance: 回退页在左栏带小标且悬停显示原因，结果区写明「文本层不可用，已整页识别」 (covers: S2.13)
+- [x] T11: 真机验证与探针 — acceptance: 对「提取自 …」那份 7 页 PDF，默认识别不再出现错行表格；快速模式下开启后仍按原逻辑走 (covers: S2.11, S2.12)
 
 ## Journey log
 
