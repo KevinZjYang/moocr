@@ -27,6 +27,7 @@ import {
   pickEviction,
   planScope,
   revertPage,
+  restoredStatus,
   revisePage,
   selectGroup,
   selectRange,
@@ -406,6 +407,13 @@ console.log('位图驻留');
     JSON.stringify(secondTry)
   );
   check('再往后也不会复活', !bitmapRetry(BITMAP_MAX_ATTEMPTS).retry);
+
+  // 会话恢复不继承上一轮的失败：那次失败可能是取消打开、模型没就绪或文件临时读不到，
+  // 继承下来会让用户下次启动就看到整本标红，而真正的原因早就不在了。
+  eq('上一轮的失败在恢复时回到 idle', restoredStatus('error'), 'idle');
+  eq('已完成页保持 done', restoredStatus('done'), 'done');
+  eq('没有状态按 idle 处理', restoredStatus(undefined), 'idle');
+  eq('跑一半被杀掉的 running 也回到 idle', restoredStatus('running'), 'idle');
 
   eqList('刚碰过的挪到末尾', touchResident(['a', 'b', 'c'], 'b'), ['a', 'c', 'b']);
   eqList('新 key 追加到末尾', touchResident(['a'], 'd'), ['a', 'd']);

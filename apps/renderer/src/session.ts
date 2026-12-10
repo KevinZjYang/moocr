@@ -514,6 +514,20 @@ export function bitmapRetry(triesSoFar: number): { tries: number; retry: boolean
   return { tries, retry: tries < BITMAP_MAX_ATTEMPTS };
 }
 
+/**
+ * 会话恢复时这一页该是什么状态。
+ *
+ * 上一轮的 error 一律不继承：它可能是当次取消了打开、模型还没就绪、或文件临时
+ * 读不到 —— 这些都不该在下次启动时继续显示成红的。真有毛病，这一轮按需渲染或
+ * 识别时会自己再报出来，而且报的是当下的原因。
+ */
+export function restoredStatus(status: string | undefined): PageStatus {
+  // running/loading 正常不会进快照（保存时已过滤），这里兜底是为了「手改过或旧版本
+  // 留下的快照」不会让界面停在一个永远不会推进的中间态
+  if (status === 'error' || status === 'running' || status === 'loading') return 'idle';
+  return ((status ?? 'idle') as PageStatus) || 'idle';
+}
+
 /** 最近使用排序：刚碰过的挪到末尾，淘汰时才挑得到真正最旧的那张 */
 export function touchResident(resident: string[], key: string): string[] {
   return [...resident.filter((k) => k !== key), key];

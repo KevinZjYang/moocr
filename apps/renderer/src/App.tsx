@@ -28,6 +28,7 @@ import {
   pageFeature,
   pageHanChars,
   pageKey,
+  restoredStatus,
   pageLabel,
   pickEviction,
   planScope,
@@ -264,6 +265,12 @@ export default function App(): JSX.Element {
       pdfDocs.current.delete(id);
       void doc.close().catch(() => {});
     }
+    const bdoc = bitmapDocs.current.get(id);
+    if (bdoc) {
+      bitmapDocs.current.delete(id);
+      void bdoc.close().catch(() => {});
+    }
+    bitmapDocsPending.current.delete(id);
     resident.current = forgetResident(resident.current, id);
     for (const key of [...bitmapTries.current.keys()]) {
       if (key.startsWith(`${id}#`)) bitmapTries.current.delete(key);
@@ -489,6 +496,9 @@ export default function App(): JSX.Element {
           text: skipped.length === 1 ? '已取消打开这个 PDF' : `已取消打开 ${skipped.length} 个 PDF`,
         });
       }
+      // 取消只对「这一轮打开」有效。不复位的话，之后所有按需渲染（滚到某页、
+      // 识别前补位图）都会被 renderPage 当成「正在取消」而返回空，整本被标成失败。
+      cancelLoad.current = false;
     },
     [askPassword, patchGroup, patchPage, pushPage, releaseGroup]
   );
@@ -503,6 +513,46 @@ export default function App(): JSX.Element {
    * PDF 页只有 needsBitmap 标记（位图不落盘），不补渲就发出去，主进程会当作
    * 没有图片而把这一页过滤掉，用户看到的是「没有返回结果」。
    */
+  /**
+   * 按需渲染专用的文档句柄。
+   *
+   * 不能复用打开阶段那个：pdf.js 在同一页上「先抽文本层（getOperatorList）再
+   * render」，render 的 promise 会一直不 resolve（浏览器构建里 intent state 互相
+   * 等待，pdf.ts 里 renderOne 上方那条注释说的就是这个）。而按需渲染要渲的，恰恰
+   * 都是打开阶段已经抽过文本层的页 —— 复用必然挂死，表现是「既不报错也不出图」。
+   *
+   * 所以这里另开一份只渲图的文档（不抽文本层、不留结构），页代理是全新的。
+   */
+  const bitmapDocs = useRef<Map<string, OpenedPdf>>(new Map());
+  const bitmapDocsPending = useRef<Map<string, Promise<OpenedPdf | null>>>(new Map());
+
+  const ensureBitmapDoc = useCallback(
+    async (group: FileGroup): Promise<OpenedPdf | null> => {
+      const existing = bitmapDocs.current.get(group.id);
+      if (existing) return existing;
+      const inflight = bitmapDocsPending.current.get(group.id);
+      if (inflight) return inflight;
+      const p = (async () => {
+        const r = await api.readPdf(group.path);
+        if (!r.ok) return null;
+        const doc = await openPdf(r.data, {
+          maxEdge: 1600,
+          keepBitmap: () => true,
+          textLayer: false,
+          structure: false,
+          getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
+        });
+        bitmapDocs.current.set(group.id, doc);
+        return doc;
+      })()
+        .catch(() => null)
+        .finally(() => bitmapDocsPending.current.delete(group.id));
+      bitmapDocsPending.current.set(group.id, p);
+      return p;
+    },
+    [askPassword]
+  );
+
   const ensureBitmap = useCallback(
     async (key: string, force = false): Promise<string | null> => {
       const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === key));
@@ -513,7 +563,7 @@ export default function App(): JSX.Element {
         // 已放弃的页不再自动重试：这里返回 null 而不是改状态，改动状态会再触发本函数
         if (!page.needsBitmap) return null;
       }
-      const doc = pdfDocs.current.get(group.id);
+      const doc = await ensureBitmapDoc(group);
       if (!doc) return null;
       if (force) bitmapTries.current.delete(key);
       // 先清标记再渲：避免滚动抖动时同一页反复进这条路径
@@ -614,22 +664,27 @@ export default function App(): JSX.Element {
           loading: null,
           ...(g.totalPages ? { totalPages: g.totalPages } : {}),
           ...(g.truncated ? { truncated: true } : {}),
-          pages: g.pages.map((p) => ({
-            key: pageKey(g.id, p.pageNo),
-            label: pageLabel(g.path, p.pageNo),
-            name: p.name,
-            path: g.path,
-            ...(p.pageNo ? { pageNo: p.pageNo } : {}),
-            status: (p.status as PageItem['status']) ?? 'idle',
-            ...(p.error ? { error: p.error } : {}),
-            ...(p.forceOcr ? { forceOcr: true } : {}),
-            ...(p.result ? { result: p.result as PageResult } : {}),
-            ...(p.resultTask ? { resultTask: p.resultTask } : {}),
-            ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
-            // 位图不落盘：PDF 页滚到跟前再向已打开的文档要（G24），
-            // 图片下面按路径重读。所以这里既不用重新打开文件，也不用等一轮渲染。
-            ...(g.kind === 'pdf' ? { needsBitmap: true } : {}),
-          })),
+          pages: g.pages.map((p) => {
+            // 上一轮的失败状态不继承：它可能是当次取消、模型还没就绪、或文件临时读不到。
+            // 真有毛病，这一轮按需渲染/识别时会自己再报出来；继承过来只会让人以为永远坏了。
+            const status = restoredStatus(p.status);
+            return {
+              key: pageKey(g.id, p.pageNo),
+              label: pageLabel(g.path, p.pageNo),
+              name: p.name,
+              path: g.path,
+              ...(p.pageNo ? { pageNo: p.pageNo } : {}),
+              status,
+              ...(status !== 'idle' && p.error ? { error: p.error } : {}),
+              ...(p.forceOcr ? { forceOcr: true } : {}),
+              ...(p.result ? { result: p.result as PageResult } : {}),
+              ...(p.resultTask ? { resultTask: p.resultTask } : {}),
+              ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
+              // 位图不落盘：PDF 页滚到跟前再向已打开的文档要（G24），
+              // 图片下面按路径重读。所以这里既不用重新打开文件，也不用等一轮渲染。
+              ...(g.kind === 'pdf' ? { needsBitmap: true } : {}),
+            };
+          }),
         }));
 
         knownIds.current = new Set(restored.map((g) => g.id));
