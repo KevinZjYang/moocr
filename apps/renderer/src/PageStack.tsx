@@ -4,7 +4,7 @@
  * 两栏的 section 一一对应 —— 右栏对没有结果的页也渲染占位块，
  * 否则「滚到第几页」在两栏里会指向不同的东西，滚动联动就无从对齐。
  */
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView';
 import { isStale, pageRevised, visibleBlocks, type FileGroup, type PageItem, type PageResult } from './session';
 
@@ -230,12 +230,52 @@ function PreviewBlock({
   );
 }
 
+/** 一次滚轮手势只翻一页：手势里的连续事件靠这个时间窗合并掉 */
+const WHEEL_STEP_MS = 320;
+
 export function PreviewStack(props: StackProps) {
   const blocks = useMemo(() => visibleBlocks(props.groups), [props.groups]);
+  const scrollEl = useRef<HTMLDivElement | null>(null);
+  const lastStep = useRef(0);
+  const { registerScroll } = props;
+
+  // 滚轮自己接管：交给浏览器的吸附时，滚动量得过半屏才会翻页，
+  // 一格滚轮（约 100px）会原样弹回来，看起来就是「滚不动」。
+  // React 的 onWheel 是挂在根上的 passive 监听，preventDefault 不生效，只能原生挂；
+  // 监听跟着元素走：元素被重建时旧的必须摘掉，否则滚轮会静默失效。
+  const onWheel = useCallback((e: WheelEvent) => {
+    const el = scrollEl.current;
+    if (!el) return;
+    if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) || Math.abs(e.deltaY) < 1) return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - lastStep.current < WHEEL_STEP_MS) return;
+    lastStep.current = now;
+    const step = el.querySelector<HTMLElement>('.preview-block')?.offsetHeight || el.clientHeight;
+    if (step <= 0) return;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    const next = Math.round(el.scrollTop / step) + (e.deltaY > 0 ? 1 : -1);
+    el.scrollTop = Math.min(max, Math.max(0, next * step));
+  }, []);
+
+  const setScroll = useCallback(
+    (el: HTMLDivElement | null) => {
+      const prev = scrollEl.current;
+      if (prev && prev !== el) prev.removeEventListener('wheel', onWheel);
+      scrollEl.current = el;
+      if (el) el.addEventListener('wheel', onWheel, { passive: false });
+      registerScroll(el);
+    },
+    [onWheel, registerScroll]
+  );
 
   return (
     <section className="stack">
-      <div className="stack-scroll" ref={props.registerScroll}>
+      {/* 左右两栏都有栏头，中栏少了这一条会让三栏的内容起点错开一截 */}
+      <div className="col-head">
+        <span className="col-head-title">原图</span>
+      </div>
+      <div className="stack-scroll" ref={setScroll}>
         {blocks.length === 0 && <div className="empty">没有可预览的页</div>}
         {props.regionTask && blocks.length > 0 && (
           <div className="region-hint">
