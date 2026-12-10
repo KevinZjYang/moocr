@@ -21,6 +21,7 @@ import { bucketByWeight, concurrencyFor, pageWeight } from '../../../packages/co
 import type { PageFeature } from '../../../packages/core/src/preset.ts';
 import { captureRegion, cancelCapture, isCapturing, overlayConfig, overlayFinish } from './capture.ts';
 import { ResultCache } from './result-cache.ts';
+import { startPerfSampler, type PerfSampler } from './perf.ts';
 import { imageMegapixels } from './image-size.ts';
 import { resolveCallPreset } from './call-preset.ts';
 import { StartGate } from './start-gate.ts';
@@ -114,6 +115,8 @@ const recoveryGate = new StartGate(() => Date.now(), RESTART_MIN_INTERVAL_MS);
 let pendingArgv: string[] = [];
 let capturing = false;
 let cache: ResultCache | null = null;
+/** 状态栏占用采样：只在窗口可见时跑，收进托盘就停 */
+let perf: PerfSampler | null = null;
 let runtimeService: RuntimeService | null = null;
 /** 当前这批识别是否已被用户取消（只影响「还要不要派下一页」） */
 let identifyCanceled = false;
@@ -585,7 +588,23 @@ function createWindow(): void {
     }
   });
 
+  // 占用采样跟着窗口的可见性走：收进托盘后没人看状态栏，没必要继续读 GPU 计数器
+  const startPerf = () => {
+    if (perf) return;
+    perf = startPerfSampler({ onSample: (s) => send('perf', s) });
+  };
+  const stopPerf = () => {
+    perf?.stop();
+    perf = null;
+  };
+  win.on('show', startPerf);
+  win.on('hide', stopPerf);
+  win.on('minimize', stopPerf);
+  win.on('restore', startPerf);
+  if (win.isVisible()) startPerf();
+
   win.on('closed', () => {
+    stopPerf();
     win = null;
   });
 }
@@ -902,6 +921,13 @@ ipcMain.handle(
       kieSchema?: Record<string, unknown> | string;
       /** 二次短采样（G12），默认关闭 */
       secondSample?: boolean;
+      /**
+       * 忽略结果缓存重新识别。
+       *
+       * 「重跑」按钮的语义就是「再算一遍」：原来它照样查缓存，同一张图同一设置
+       * 会毫秒级返回同一份结果，用户看到的是「点了没反应」。
+       */
+      noCache?: boolean;
     }
   ): Promise<
     | { ok: true; results: PageResult[]; canceled?: boolean; failures?: PageFailure[] }
@@ -963,7 +989,9 @@ ipcMain.handle(
                 ? callPreset
                 : 'standard';
 
-        const hit = cache.read(cache.key(it.uri, req.task, preset, req.kieSchema, req.secondSample === true));
+        const hit = req.noCache
+          ? null
+          : cache.read(cache.key(it.uri, req.task, preset, req.kieSchema, req.secondSample === true));
         if (hit) {
           // 缓存里存的是当次识别的 label，复用时要换成本次请求的 label，
           // 否则界面按 label 回填会对不上，表现为「点了识别但一直转圈」。
@@ -1747,6 +1775,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     quitting = true;
+    perf?.stop();
+    perf = null;
     globalShortcut.unregisterAll();
     tray?.destroy();
     tray = null;

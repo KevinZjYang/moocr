@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // React 19 把 JSX 命名空间挪进了 react 模块，全局 JSX 不再存在（G25）
 import type { JSX } from 'react';
+import type { PerfSample } from '../../desktop/src/perf.ts';
 import { FileTree } from './FileTree';
 import { MenuBar, type ThemeMode } from './MenuBar';
 import { PreviewStack, ResultStack } from './PageStack';
-import { openPdf, type OpenedPdf, type PdfDocumentInfo, type PdfPageImage } from './pdf';
+import { openPdf, type OpenedPdf, type PdfCrop, type PdfDocumentInfo, type PdfPageImage } from './pdf';
+import type { PageText } from '../../../packages/textlayer/src/index.ts';
 import type { RuntimeProgressView, RuntimeStatusView } from './RuntimePanel';
 import { RuntimePanel } from './RuntimePanel';
 import { runTextLayerPage, textLayerFingerprint, type CropResponse } from './textlayer-run';
@@ -28,6 +30,7 @@ import {
   pageFeature,
   pageHanChars,
   pageKey,
+  restoredStatus,
   pageLabel,
   pickEviction,
   planScope,
@@ -37,6 +40,7 @@ import {
   selectRange,
   toggleSelection,
   touchResident,
+  usesTextLayer,
   visibleHits,
   type FileGroup,
   type PageItem,
@@ -77,6 +81,16 @@ function mb(bytes: number | undefined): string {
   return m >= 10 ? `${Math.round(m)} MB` : `${m.toFixed(1)} MB`;
 }
 
+/** 字节 → GB（内存占用；MB 在这个量级上没有可读性） */
+function gb(bytes: number | undefined): string {
+  return `${((bytes ?? 0) / 1024 / 1024 / 1024).toFixed(1)} GB`;
+}
+
+/** 占用接近顶格才提醒：OCR 期间 CPU/GPU 打满本来就是正常的，不该天天见黄 */
+function perfTone(pct: number | null): string {
+  return pct !== null && pct >= 90 ? 'hot' : '';
+}
+
 /**
  * 会话快照的形状（G20）。
  *
@@ -103,7 +117,9 @@ interface SessionSnapshotLike {
       name: string;
       status: string;
       error?: string;
+      /** 旧快照里是 `forceOcr`；新快照记 `pageMode`，导入时统一折算 */
       forceOcr?: boolean;
+      pageMode?: 'text' | 'ocr';
       result?: unknown;
       resultTask?: string;
       resultPreset?: string;
@@ -178,6 +194,14 @@ export default function App(): JSX.Element {
   } | null>(null);
   /** 框选识别模式（G14）：值为要识别的类型，null = 关 */
   const [regionTask, setRegionTask] = useState<'table' | 'formula' | null>(null);
+  /** 整机占用（状态栏）：主进程约 2 秒推一次；读不到 GPU 时 gpu 为 null */
+  const [perf, setPerf] = useState<PerfSample | null>(null);
+  /**
+   * 文本层快速模式（默认关）。关 = 每页整页 OCR；开 = 过门的页本地组装正文、
+   * 只把表格公式送模型。默认关的理由见 docs/compose/spec/textlayer-first.md S2.11：
+   * 文本层「字全错但看着正常」检测不出来，只能让用户显式选择。
+   */
+  const [textLayerMode, setTextLayerMode] = useState(false);
   /** 会话里有结果因为体积超限被丢掉（G20）：提示用户需要重跑 */
   const [sessionNote, setSessionNote] = useState<string | null>(null);
 
@@ -264,6 +288,19 @@ export default function App(): JSX.Element {
       pdfDocs.current.delete(id);
       void doc.close().catch(() => {});
     }
+    const bdoc = bitmapDocs.current.get(id);
+    if (bdoc) {
+      bitmapDocs.current.delete(id);
+      void bdoc.close().catch(() => {});
+    }
+    const tdoc = textDocs.current.get(id);
+    if (tdoc) {
+      textDocs.current.delete(id);
+      void tdoc.close().catch(() => {});
+    }
+    bitmapDocsPending.current.delete(id);
+    // 补抽还没落地就删组：pending 里那份打开完成后会写进 textDocs，没人再 close
+    textDocsPending.current.delete(id);
     resident.current = forgetResident(resident.current, id);
     for (const key of [...bitmapTries.current.keys()]) {
       if (key.startsWith(`${id}#`)) bitmapTries.current.delete(key);
@@ -416,7 +453,9 @@ export default function App(): JSX.Element {
             setNotice({ kind: 'error', text: `${g.name}：${r.error}` });
             continue;
           }
-          // 位图按需渲染（G24）：打开阶段只给前几页留位图，其余只抽文本层与结构
+          // 位图按需渲染（G24）：打开阶段只给前几页留位图，其余只抽文本层与结构。
+          // 文本层照旧每页都抽：导出要用的标题层级/图片配对来自它（structure），
+          // 与「正文字信不信任文本层」是两件事 —— 后者由 textLayerMode 决定。
           const doc = await openPdf(r.data, {
             maxEdge: 1600,
             keepBitmap: (n) => n <= BUDGET_BITMAP_PAGES,
@@ -489,8 +528,11 @@ export default function App(): JSX.Element {
           text: skipped.length === 1 ? '已取消打开这个 PDF' : `已取消打开 ${skipped.length} 个 PDF`,
         });
       }
+      // 取消只对「这一轮打开」有效。不复位的话，之后所有按需渲染（滚到某页、
+      // 识别前补位图）都会被 renderPage 当成「正在取消」而返回空，整本被标成失败。
+      cancelLoad.current = false;
     },
-    [askPassword, patchGroup, patchPage, pushPage, releaseGroup]
+    [askPassword, patchGroup, patchPage, pushPage, releaseGroup, textLayerMode]
   );
 
   /**
@@ -503,6 +545,102 @@ export default function App(): JSX.Element {
    * PDF 页只有 needsBitmap 标记（位图不落盘），不补渲就发出去，主进程会当作
    * 没有图片而把这一页过滤掉，用户看到的是「没有返回结果」。
    */
+  /**
+   * 按需渲染专用的文档句柄。
+   *
+   * 不能复用打开阶段那个：pdf.js 在同一页上「先抽文本层（getOperatorList）再
+   * render」，render 的 promise 会一直不 resolve（浏览器构建里 intent state 互相
+   * 等待，pdf.ts 里 renderOne 上方那条注释说的就是这个）。而按需渲染要渲的，恰恰
+   * 都是打开阶段已经抽过文本层的页 —— 复用必然挂死，表现是「既不报错也不出图」。
+   *
+   * 所以这里另开一份只渲图的文档（不抽文本层、不留结构），页代理是全新的。
+   */
+  const bitmapDocs = useRef<Map<string, OpenedPdf>>(new Map());
+  const bitmapDocsPending = useRef<Map<string, Promise<OpenedPdf | null>>>(new Map());
+  /**
+   * 只为「按需抽文本层」而开的文档句柄。
+   *
+   * 会话恢复出来的页没有 textLayer / crops（快照不存这么大一坨），这些页要切「文」
+   * 或按「文本层」模式重跑时，才需要现抽一份 —— 为此开一份带 textLayer 的文档，
+   * 按页抽、抽完写回页面。
+   */
+  const textDocs = useRef<Map<string, OpenedPdf>>(new Map());
+
+  const ensureBitmapDoc = useCallback(
+    async (group: FileGroup): Promise<OpenedPdf | null> => {
+      const existing = bitmapDocs.current.get(group.id);
+      if (existing) return existing;
+      const inflight = bitmapDocsPending.current.get(group.id);
+      if (inflight) return inflight;
+      const p = (async () => {
+        const r = await api.readPdf(group.path);
+        if (!r.ok) return null;
+        const doc = await openPdf(r.data, {
+          maxEdge: 1600,
+          keepBitmap: () => true,
+          textLayer: false,
+          structure: false,
+          getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
+        });
+        bitmapDocs.current.set(group.id, doc);
+        return doc;
+      })()
+        .catch(() => null)
+        .finally(() => bitmapDocsPending.current.delete(group.id));
+      bitmapDocsPending.current.set(group.id, p);
+      return p;
+    },
+    [askPassword]
+  );
+
+  const textDocsPending = useRef<Map<string, Promise<OpenedPdf | null>>>(new Map());
+  /**
+   * 按需抽一页的文本层（含表格/公式裁片）。
+   *
+   * 只在「用户要用文本层、但打开文件时没抽」时走到。抽到就写回这一页，
+   * 之后再切「文」/重跑都不用再抽。抽不到返回 null，调用方按没有文本层处理（走 OCR）。
+   *
+   * 这里不需要整页 JPEG：裁片是直接从 canvas 上裁的，`keepBitmap:false` 只是不把
+   * 位图留在内存里。连点两页「文」也只会开一份文档（pending 表合并并发）。
+   */
+  const ensureTextLayerData = useCallback(
+    async (group: FileGroup, pageNo: number): Promise<{ pageText: PageText; crops: PdfCrop[] } | null> => {
+      let doc = textDocs.current.get(group.id);
+      if (!doc) {
+        let pending = textDocsPending.current.get(group.id);
+        if (!pending) {
+          pending = (async () => {
+            const r = await api.readPdf(group.path);
+            if (!r.ok) return null;
+            const opened = await openPdf(r.data, {
+              maxEdge: 1600,
+              keepBitmap: () => false,
+              textLayer: true,
+              structure: false,
+              getPassword: (_attempt, wrong) => askPassword(group.name, wrong),
+            });
+            // 打开期间这个文件被移出列表了：直接关掉，别把它挂进 ref 等一个永不发生的释放
+            if (!groupsRef.current.some((g) => g.id === group.id)) {
+              void opened.close().catch(() => {});
+              return null;
+            }
+            textDocs.current.set(group.id, opened);
+            return opened;
+          })()
+            .catch(() => null)
+            .finally(() => textDocsPending.current.delete(group.id));
+          textDocsPending.current.set(group.id, pending);
+        }
+        doc = (await pending) ?? undefined;
+        if (!doc) return null;
+      }
+      const pg = await doc.renderPage(pageNo);
+      if (!pg?.textLayer) return null;
+      return { pageText: pg.textLayer, crops: pg.crops };
+    },
+    [askPassword]
+  );
+
   const ensureBitmap = useCallback(
     async (key: string, force = false): Promise<string | null> => {
       const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === key));
@@ -513,7 +651,7 @@ export default function App(): JSX.Element {
         // 已放弃的页不再自动重试：这里返回 null 而不是改状态，改动状态会再触发本函数
         if (!page.needsBitmap) return null;
       }
-      const doc = pdfDocs.current.get(group.id);
+      const doc = await ensureBitmapDoc(group);
       if (!doc) return null;
       if (force) bitmapTries.current.delete(key);
       // 先清标记再渲：避免滚动抖动时同一页反复进这条路径
@@ -614,22 +752,27 @@ export default function App(): JSX.Element {
           loading: null,
           ...(g.totalPages ? { totalPages: g.totalPages } : {}),
           ...(g.truncated ? { truncated: true } : {}),
-          pages: g.pages.map((p) => ({
-            key: pageKey(g.id, p.pageNo),
-            label: pageLabel(g.path, p.pageNo),
-            name: p.name,
-            path: g.path,
-            ...(p.pageNo ? { pageNo: p.pageNo } : {}),
-            status: (p.status as PageItem['status']) ?? 'idle',
-            ...(p.error ? { error: p.error } : {}),
-            ...(p.forceOcr ? { forceOcr: true } : {}),
-            ...(p.result ? { result: p.result as PageResult } : {}),
-            ...(p.resultTask ? { resultTask: p.resultTask } : {}),
-            ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
-            // 位图不落盘：PDF 页滚到跟前再向已打开的文档要（G24），
-            // 图片下面按路径重读。所以这里既不用重新打开文件，也不用等一轮渲染。
-            ...(g.kind === 'pdf' ? { needsBitmap: true } : {}),
-          })),
+          pages: g.pages.map((p) => {
+            // 上一轮的失败状态不继承：它可能是当次取消、模型还没就绪、或文件临时读不到。
+            // 真有毛病，这一轮按需渲染/识别时会自己再报出来；继承过来只会让人以为永远坏了。
+            const status = restoredStatus(p.status);
+            return {
+              key: pageKey(g.id, p.pageNo),
+              label: pageLabel(g.path, p.pageNo),
+              name: p.name,
+              path: g.path,
+              ...(p.pageNo ? { pageNo: p.pageNo } : {}),
+              status,
+              ...(status !== 'idle' && p.error ? { error: p.error } : {}),
+              ...(p.pageMode ? { pageMode: p.pageMode } : p.forceOcr ? { pageMode: 'ocr' as const } : {}),
+              ...(p.result ? { result: p.result as PageResult } : {}),
+              ...(p.resultTask ? { resultTask: p.resultTask } : {}),
+              ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
+              // 位图不落盘：PDF 页滚到跟前再向已打开的文档要（G24），
+              // 图片下面按路径重读。所以这里既不用重新打开文件，也不用等一轮渲染。
+              ...(g.kind === 'pdf' ? { needsBitmap: true } : {}),
+            };
+          }),
         }));
 
         knownIds.current = new Set(restored.map((g) => g.id));
@@ -694,7 +837,7 @@ export default function App(): JSX.Element {
             name: p.name,
             status: p.status,
             ...(p.error ? { error: p.error } : {}),
-            ...(p.forceOcr ? { forceOcr: true } : {}),
+            ...(p.pageMode ? { pageMode: p.pageMode } : {}),
             ...(p.result ? { result: p.result } : {}),
             ...(p.resultTask ? { resultTask: p.resultTask } : {}),
             ...(p.resultPreset ? { resultPreset: p.resultPreset } : {}),
@@ -749,6 +892,7 @@ export default function App(): JSX.Element {
         text: `正在下载更新 ${mb(p.received)} MB${p.total ? ` / ${mb(p.total)} MB` : ''}…`,
       });
     });
+    const offG = api.onPerf((s: PerfSample) => setPerf(s));
     return () => {
       offA();
       offB();
@@ -756,6 +900,7 @@ export default function App(): JSX.Element {
       offD();
       offE();
       offF();
+      offG();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -873,7 +1018,8 @@ export default function App(): JSX.Element {
 
   // ── 识别 ────────────────────────────────────────────────────
   const run = useCallback(
-    async (only?: PageItem[]) => {
+    async (only?: PageItem[], opts?: { force?: boolean }) => {
+      const force = opts?.force === true;
       if (busy) return;
       if (runtime && !runtime.ready) {
         setRuntimeOpen(true);
@@ -941,12 +1087,31 @@ export default function App(): JSX.Element {
         if (task === 'document') {
           for (const t of targets) {
             if (cancelRef.current) break;
-            if (!t.textLayer || t.forceOcr || !t.crops) continue;
+            // 走不走文本层由「全局开关 + 单页覆盖」决定，默认一律 OCR
+            if (!usesTextLayer(t, textLayerMode)) continue;
+            let pageText = t.textLayer;
+            let crops = t.crops;
+            if (!pageText || !crops) {
+              // 会话恢复出来的页没有文本层数据（快照不存这么大一坨），这里补抽一次；
+              // 抽不到就退回 OCR。图片页本来就没有文本层，不算「回退」，不挂标记。
+              if (t.pageNo === undefined) continue;
+              const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === t.key));
+              const got = group ? await ensureTextLayerData(group, t.pageNo) : null;
+              if (!got) {
+                fallbackReasons.set(t.key, '这页没有可用的 PDF 文本层（扫描件，或文字是图片）');
+                continue;
+              }
+              pageText = got.pageText;
+              crops = got.crops;
+              patchPage(t.key, { textLayer: pageText, crops });
+            }
             // 裁片也用整批那一个档位：逐页换档 = 逐页重启 sidecar
             const cropPreset = runPreset;
-            // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉
-            const fingerprint = textLayerFingerprint({ pageText: t.textLayer, crops: t.crops, preset: cropPreset });
-            const hit = (await api.cacheGet(fingerprint)) as PageResult | null;
+            // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉。
+            // 但「重跑」要真的重算，所以 force 时跳过这一层缓存 —— 否则用户点重跑
+            // 拿到的是上次那份一模一样的结果，界面上什么都不会变。
+            const fingerprint = textLayerFingerprint({ pageText, crops, preset: cropPreset });
+            const hit = force ? null : ((await api.cacheGet(fingerprint)) as PageResult | null);
             if (hit?.markdown) {
               settled.add(t.key);
               patchPage(t.key, {
@@ -954,6 +1119,7 @@ export default function App(): JSX.Element {
                 status: 'done',
                 resultTask: task,
                 resultPreset: preset === 'auto' ? 'textlayer' : preset,
+                textLayerFallback: undefined,
                 error: undefined,
               });
               markBatchDone([t.key]);
@@ -961,8 +1127,8 @@ export default function App(): JSX.Element {
             }
             const outcome = await runTextLayerPage({
               label: t.label,
-              pageText: t.textLayer,
-              crops: t.crops,
+              pageText,
+              crops,
               preset: cropPreset,
               parallel,
               identify: (req) => api.identify(req) as Promise<CropResponse>,
@@ -975,6 +1141,7 @@ export default function App(): JSX.Element {
                 status: 'done',
                 resultTask: task,
                 resultPreset: preset === 'auto' ? 'textlayer' : preset,
+                textLayerFallback: undefined,
                 error: undefined,
               });
               markBatchDone([t.key]);
@@ -991,7 +1158,17 @@ export default function App(): JSX.Element {
         }
 
         const ocrTargets = targets.filter((t) => !settled.has(t.key));
-        if (ocrTargets.length === 0) return;
+        if (ocrTargets.length === 0) {
+          // 全部页都走文本层走完了：这条路上一次模型都没调，如果什么都不说，
+          // 用户看到的就是「点了重跑，什么都没发生」。
+          setNotice({
+            kind: 'info',
+            text: force
+              ? `已重跑 ${settled.size} 页：这几页有 PDF 文本层，正文直接组装，没调用模型`
+              : `${settled.size} 页命中了文本层缓存，没有重新计算；要真重算请点「重跑」`,
+          });
+          return;
+        }
 
         // 先把位图补齐：会话恢复出来的 PDF 页只有 needsBitmap 标记，位图不落盘。
         // 这时直接把 undefined 当 imageUri 发出去，主进程认不出这是张图，整页变「没有返回结果」。
@@ -1047,6 +1224,8 @@ export default function App(): JSX.Element {
           parallel,
           kieSchema,
           secondSample,
+          // 重跑 = 再算一遍：不查结果缓存，但仍把新结果写回去
+          ...(force ? { noCache: true } : {}),
         });
 
         if (!res.ok) {
@@ -1102,6 +1281,8 @@ export default function App(): JSX.Element {
                   resultTask: task,
                   // 升档重试过的页实际用的是更高档：记实际档位，否则界面会一直标「需重跑」
                   resultPreset: r.preset ?? preset,
+                  // 文本层不可用而转整页识别的页：左栏要标出来，用户才知道这页为什么没走文本层
+                  textLayerFallback: fallbackReasons.get(p.key),
                   error: undefined,
                 };
               }
@@ -1132,10 +1313,40 @@ export default function App(): JSX.Element {
         // 任何路径都要解除 busy，否则一次异常会让「识别」按钮永久失效。
         setBusy(false);
         setBatch(null);
+        // 同一条路径上还要收尾「仍停在 running 的页」：文本层这一路先批量标成
+        // running，再按结果改回 done/error；一旦中途 return（没位图、没目标、
+        // 走完了但没落状态），这些页会永远停在 running —— 而 run() 会过滤掉
+        // running 的页，于是「重跑」变成点了什么都不发生，且没有任何提示。
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            pages: g.pages.map((p) => {
+              if (!targetKeys.has(p.key) || p.status !== 'running') return p;
+              const b = before.get(p.key);
+              return { ...p, status: b?.status ?? 'idle', error: b?.error, result: b?.result };
+            }),
+          }))
+        );
       }
     },
-    // secondSample 必须在这里：漏了的话勾上开关后点识别，用的还是上一次的闭包值
-    [busy, groups, selected, task, preset, parallel, schemaText, runtime, patchPage, markBatchDone, secondSample, ensureBitmap]
+    // secondSample / textLayerMode 必须在这里：漏了的话勾上开关后点识别，
+    // 用的还是上一次的闭包值 —— 表现为「开关点了没反应」
+    [
+      busy,
+      groups,
+      selected,
+      task,
+      preset,
+      parallel,
+      schemaText,
+      runtime,
+      patchPage,
+      markBatchDone,
+      secondSample,
+      textLayerMode,
+      ensureBitmap,
+      ensureTextLayerData,
+    ]
   );
 
   const cancel = useCallback(() => {
@@ -1151,7 +1362,8 @@ export default function App(): JSX.Element {
         setNotice({ kind: 'warn', text: '正在识别中，先点主按钮「取消」再单独重跑这一页' });
         return;
       }
-      void run(pages);
+      // 行内 ↻ 与组头「↻」都是重跑：忽略缓存，真的要再算一遍
+      void run(pages, { force: true });
     },
     [busy, run]
   );
@@ -1268,18 +1480,40 @@ export default function App(): JSX.Element {
     setGroups((prev) => prev.map((g) => (g.id === id ? { ...g, collapsed: !g.collapsed } : g)));
   }, []);
 
-  const toggleForceOcr = useCallback(
+  /**
+   * 单页切换来源（`文` ↔ `模`）。
+   *
+   * 默认是整页 OCR（全局「文本层」开关关着），所以在这里点「文」= 这一页改走文本层，
+   * 需要用文本层数据；打开文件时没抽的话现在就抽一次，抽不到就别改。
+   */
+  const togglePageMode = useCallback(
     (page: PageItem) => {
       if (busy) {
         setNotice({ kind: 'warn', text: '正在识别中，先点主按钮「取消」再切换这一页的来源' });
         return;
       }
-      const next = !page.forceOcr;
-      patchPage(page.key, { forceOcr: next });
-      // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
-      void run([{ ...page, forceOcr: next, status: 'idle' }]);
+      const wantsText = !usesTextLayer(page, textLayerMode);
+      const next = wantsText ? 'text' : 'ocr';
+      const apply = (patch: Partial<PageItem>) => {
+        patchPage(page.key, { pageMode: next, ...patch });
+        // 只切标记不重跑的话，用户会以为按钮没反应：直接按新选择跑这一页
+        void run([{ ...page, pageMode: next, status: 'idle', ...patch }]);
+      };
+      if (!wantsText || (page.textLayer && page.crops)) {
+        apply({});
+        return;
+      }
+      void (async () => {
+        const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === page.key));
+        const got = group && page.pageNo ? await ensureTextLayerData(group, page.pageNo) : null;
+        if (!got) {
+          setNotice({ kind: 'info', text: '这页没有可用的 PDF 文本层（扫描件或文字是图），只能走模型识别' });
+          return;
+        }
+        apply({ textLayer: got.pageText, crops: got.crops });
+      })();
     },
-    [busy, patchPage, run]
+    [busy, ensureTextLayerData, patchPage, run, textLayerMode]
   );
 
   // ── 框选识别（G14）─────────────────────────────────────────
@@ -1513,6 +1747,18 @@ export default function App(): JSX.Element {
         case 'export-csv':
           void doExport('csv');
           break;
+        case 'remove-group': {
+          // 按当前页所属的组来删：组 id 与页 key 的拼法不统一（图片页没有 #页号），
+          // 从页反查组比拆 key 可靠
+          const group = groupsRef.current.find((g) => g.pages.some((p) => p.key === activeKey));
+          if (!group) {
+            setNotice({ kind: 'info', text: '先选一页，才知道要移除哪个文件' });
+            break;
+          }
+          removeGroup(group.id);
+          setNotice({ kind: 'info', text: `已把「${group.name}」移出列表（文件本身没动）` });
+          break;
+        }
         case 'clear-list':
           if (groups.length > 0) setConfirmClear(true);
           break;
@@ -1532,7 +1778,7 @@ export default function App(): JSX.Element {
           void api.menuAction(action);
       }
     },
-    [pickFiles, doExport, groups.length, refreshCacheInfo]
+    [pickFiles, doExport, groups.length, refreshCacheInfo, removeGroup, activeKey]
   );
 
   // ── 派生值 ──────────────────────────────────────────────────
@@ -1619,6 +1865,19 @@ export default function App(): JSX.Element {
             二次采样
           </label>
 
+          {/* 默认关：PDF 文本层「看着正常、字却全错」判断不出来，只能让用户显式选 */}
+          <label
+            className="check"
+            title={
+              textLayerMode
+                ? '正在用 PDF 自带的文字层：正文本地拼装，只把表格公式送模型。快，但 PDF 的文本层本身若是坏的（很多转换/提取工具生成的 PDF 就是这样），整页字会全错。'
+                : '默认整页交给模型识别。打开后，有文字层的 PDF 页会直接拼装正文（秒出、字符精确），只把表格与公式送模型 —— 前提是这个 PDF 的文字层是好的。'
+            }
+          >
+            <input type="checkbox" checked={textLayerMode} onChange={(e) => setTextLayerMode(e.target.checked)} />
+            文本层
+          </label>
+
           {task === 'kie' && (
             <button className="ghost" onClick={() => setShowSchema((v) => !v)}>
               {showSchema ? '收起 schema' : '字段 schema'}
@@ -1631,7 +1890,7 @@ export default function App(): JSX.Element {
 
           <button
             className={busy ? 'danger' : 'primary'}
-            onClick={() => (busy ? cancel() : void run())}
+            onClick={() => (busy ? cancel() : void run(undefined, { force: plan.pending.length === 0 }))}
             disabled={primaryDisabled}
             title={primaryTitle}
           >
@@ -1832,7 +2091,8 @@ export default function App(): JSX.Element {
           onToggleCollapse={toggleCollapse}
           onRunGroup={(g) => runOrWarn(planScope(groups, selected, 'group', task, preset, g.id).targets)}
           onRunPage={(p) => runOrWarn([p])}
-          onToggleForceOcr={toggleForceOcr}
+          onTogglePageMode={togglePageMode}
+          textLayerMode={textLayerMode}
           onRemovePage={(p) => removePage(p.key)}
           onRemoveGroup={(g) => removeGroup(g.id)}
         />
@@ -1890,6 +2150,30 @@ export default function App(): JSX.Element {
           </span>
         )}
         <span className="statusbar-spacer" />
+        {/* 占用情况：OCR 是重活，用户需要一眼看出卡在 CPU、GPU 还是内存上 */}
+        {perf && (
+          <span className="perf" title="整机占用，约 2 秒刷新一次">
+            <span className={perfTone(perf.cpu)} title="整机 CPU 占用">
+              CPU {perf.cpu === null ? '—' : `${perf.cpu}%`}
+            </span>
+            <span
+              className={perfTone(perf.gpu)}
+              title={
+                perf.gpu === null
+                  ? '读不到 GPU 占用（需要 Windows 的 GPU 引擎计数器，且窗口可见时才采样）'
+                  : 'GPU 引擎占用（取最忙的 3D / 计算队列）'
+              }
+            >
+              GPU {perf.gpu === null ? '—' : `${perf.gpu}%`}
+            </span>
+            <span
+              className={perfTone(Math.round((perf.memUsed / Math.max(1, perf.memTotal)) * 100))}
+              title={`已用 ${gb(perf.memUsed)} / 共 ${gb(perf.memTotal)}`}
+            >
+              内存 {gb(perf.memUsed)} / {gb(perf.memTotal)}
+            </span>
+          </span>
+        )}
         {cacheInfo && (
           <span
             className="cache-use"

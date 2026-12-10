@@ -3,7 +3,7 @@
  *   node packages/core/test/run.ts
  */
 import { runPage, PROMPTS, DEFAULT_MAX_TOKENS } from '../src/pipeline.ts';
-import { assessRisk, hanCoverage, medianChars, textSimilarity, withBatchBaseline } from '../src/risk.ts';
+import { assessRisk, hanCoverage, medianChars, textSimilarity, withBatchBaseline, SAMPLE_AGREE_MIN } from '../src/risk.ts';
 import { autoPreset, autoPresetForBatch, bucketByPreset, nextPreset } from '../src/preset.ts';
 import { bucketByWeight, concurrencyFor, pageWeight } from '../src/concurrency.ts';
 import { applyRevisions, diffRevision, isRevised, revise, revert } from '../src/revisions.ts';
@@ -427,6 +427,26 @@ async function main(): Promise<void> {
     eq('主结果不被第二次覆盖', r2.markdown, '# 正文\n\n内容完整。');
     check('两次差异大时给出告警', r2.warnings.some((w) => w.includes('二次采样一致性偏低')), r2.warnings);
     check('差异大提高风险分', (r2.risk?.score ?? 0) >= 0.3, r2.risk);
+    // 相似度要作为数值带出来：文件列表按它标「不稳」，不能靠匹配中文告警文案
+    check(
+      '差异大时带出相似度数值',
+      typeof r2.sampleAgreement === 'number' && r2.sampleAgreement < SAMPLE_AGREE_MIN,
+      r2.sampleAgreement
+    );
+    check('关闭时没有相似度字段', !('sampleAgreement' in r1), r1.sampleAgreement);
+
+    // 两次读到的东西一致时不告警，并且相似度如实带出来
+    const agree = scripted([res('同一页的文字完全一致，没有差别。'), res('同一页的文字完全一致，没有差别。')]);
+    const r3 = await runPage({
+      file: FILE,
+      baseUrl: 'http://x',
+      imageUri: URI,
+      task: 'document',
+      secondSample: true,
+      completeFn: agree.fn,
+    });
+    eq('两次一致时相似度为 1', r3.sampleAgreement, 1);
+    eq('两次一致时不告警', r3.warnings.some((w) => w.includes('二次采样')), false);
 
     // 关闭态必须与「没有这条信号」逐字一致：+0.3 与那句告警都只能由 similarity !== null
     // 触发，否则开关会在缓存里串味（关着也看到开着时的分数）

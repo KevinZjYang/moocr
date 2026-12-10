@@ -8,6 +8,7 @@
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import type { PageText } from '../../../packages/textlayer/src/index.ts';
 import { revise, revert } from '../../../packages/core/src/revisions.ts';
+import { SAMPLE_AGREE_MIN } from '../../../packages/core/src/risk.ts';
 
 export interface PageTimings {
   wallMs: number;
@@ -54,6 +55,8 @@ export interface PageResult {
   preset?: string;
   /** 页级风险信号（G8） */
   risk?: { score: number; level: 'ok' | 'watch' | 'high'; reasons: string[] };
+  /** 二次采样两次结果的相似度（0–1）；没开、不支持或第二次失败时没有这个字段 */
+  sampleAgreement?: number;
   /** 手工修订（G22）：base 是首次编辑前的原文 */
   revisions?: { at: number; del: number; ins: string }[];
   base?: string;
@@ -82,8 +85,16 @@ export interface PageItem {
   textLayer?: PageText;
   /** 文本层页里需要局部 OCR 的区域，图已裁好 */
   crops?: { kind: 'table' | 'formula'; rect: { x: number; y: number; width: number; height: number }; dataUrl: string }[];
-  /** 用户对某页强制走 OCR，忽略文本层 */
-  forceOcr?: boolean;
+  /**
+   * 这一页用哪条路：`text` = 用 PDF 文本层拼正文，`ocr` = 整页送给模型。
+   * 不填就跟随工具栏的全局开关（见 `usesTextLayer`）。
+   */
+  pageMode?: 'text' | 'ocr';
+  /**
+   * 上一次跑文本层时被判定不可用、已改走 OCR 的原因。
+   * 左栏据此标「转 OCR」——用户得知道这页为什么没走文本层。
+   */
+  textLayerFallback?: string;
   /**
    * 位图不在内存里，滚到跟前再向已打开的 PDF 要（G24）。
    * 200 页 PDF 全留位图要几百 MB，而用户一次只看一两页。
@@ -153,6 +164,31 @@ export function isPending(p: PageItem, task: string, preset: string): boolean {
   return p.status === 'idle' || p.status === 'error' || isStale(p, task, preset);
 }
 
+/**
+ * 这一页该不该用 PDF 文本层。
+ *
+ * 默认**不用**（工具栏「文本层」开关默认关）：文本层看似正常、字却全错的情况
+ * 无法自动识别（详见 docs/compose/spec/textlayer-first.md S2.11），只能由用户显式开启。
+ * 单页的 `pageMode` 优先于全局开关。
+ */
+export function usesTextLayer(p: PageItem, textLayerMode: boolean): boolean {
+  return p.pageMode ? p.pageMode === 'text' : textLayerMode;
+}
+
+/**
+ * 二次采样两次结果差异大的相似度（0–1）；不是这种页就返回 null。
+ *
+ * 阈值与管线共用 `SAMPLE_AGREE_MIN`：左栏按一个数标、结果区按另一个数告警，
+ * 用户会看到「列表里没标，结果里却说这页不稳」。
+ * 需重跑的页不标：它反正要重做，再叠一个「不稳」只会让人分不清先看哪个。
+ */
+export function sampleUnstable(p: PageItem, task: string, preset: string): number | null {
+  const agree = p.result?.sampleAgreement;
+  if (agree === undefined || agree >= SAMPLE_AGREE_MIN) return null;
+  if (isStale(p, task, preset)) return null;
+  return agree;
+}
+
 /** 折叠的组不参与可见顺序：键盘导航与 Shift 范围选中都以它为准 */
 export function flattenVisible(groups: FileGroup[]): PageItem[] {
   const out: PageItem[] = [];
@@ -192,16 +228,27 @@ export interface GroupStats {
   failed: number;
   running: number;
   stale: number;
+  /** 二次采样差异大的页数：组头据此说「这个文件里有几页要核对」 */
+  unstable: number;
 }
 
 export function groupStats(group: FileGroup, task: string, preset: string): GroupStats {
-  const s: GroupStats = { total: group.pages.length, done: 0, pending: 0, failed: 0, running: 0, stale: 0 };
+  const s: GroupStats = {
+    total: group.pages.length,
+    done: 0,
+    pending: 0,
+    failed: 0,
+    running: 0,
+    stale: 0,
+    unstable: 0,
+  };
   for (const p of group.pages) {
     if (p.status === 'running' || p.status === 'loading') s.running++;
     else if (p.status === 'error') s.failed++;
     else if (p.status === 'done' && p.result) {
       s.done++;
       if (isStale(p, task, preset)) s.stale++;
+      if (sampleUnstable(p, task, preset) !== null) s.unstable++;
     }
     if (isPending(p, task, preset)) s.pending++;
   }
@@ -512,6 +559,20 @@ export const BITMAP_MAX_ATTEMPTS = 2;
 export function bitmapRetry(triesSoFar: number): { tries: number; retry: boolean } {
   const tries = triesSoFar + 1;
   return { tries, retry: tries < BITMAP_MAX_ATTEMPTS };
+}
+
+/**
+ * 会话恢复时这一页该是什么状态。
+ *
+ * 上一轮的 error 一律不继承：它可能是当次取消了打开、模型还没就绪、或文件临时
+ * 读不到 —— 这些都不该在下次启动时继续显示成红的。真有毛病，这一轮按需渲染或
+ * 识别时会自己再报出来，而且报的是当下的原因。
+ */
+export function restoredStatus(status: string | undefined): PageStatus {
+  // running/loading 正常不会进快照（保存时已过滤），这里兜底是为了「手改过或旧版本
+  // 留下的快照」不会让界面停在一个永远不会推进的中间态
+  if (status === 'error' || status === 'running' || status === 'loading') return 'idle';
+  return ((status ?? 'idle') as PageStatus) || 'idle';
 }
 
 /** 最近使用排序：刚碰过的挪到末尾，淘汰时才挑得到真正最旧的那张 */

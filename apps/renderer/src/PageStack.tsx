@@ -4,7 +4,7 @@
  * 两栏的 section 一一对应 —— 右栏对没有结果的页也渲染占位块，
  * 否则「滚到第几页」在两栏里会指向不同的东西，滚动联动就无从对齐。
  */
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView';
 import { isStale, pageRevised, visibleBlocks, type FileGroup, type PageItem, type PageResult } from './session';
 
@@ -230,12 +230,93 @@ function PreviewBlock({
   );
 }
 
+/** 一次滚轮手势只翻一页：手势里的连续事件靠这个时间窗合并掉 */
+const WHEEL_STEP_MS = 320;
+/** 滚动停下多久算「停稳」，再补一次对齐 */
+const SETTLE_MS = 140;
+
 export function PreviewStack(props: StackProps) {
   const blocks = useMemo(() => visibleBlocks(props.groups), [props.groups]);
+  const scrollEl = useRef<HTMLDivElement | null>(null);
+  const lastStep = useRef(0);
+  const settle = useRef(0);
+  const { registerScroll } = props;
+
+  /**
+   * 把落点对回最近的页首。
+   *
+   * CSS 吸附只在滚动时重算：结果更新、窗口缩放这些「内容变了但没人滚动」的场合，
+   * 中栏会停在两页交界处（实测一页 952px 时停在 3330），一页一屏就破了。
+   * 滚轮与联动本来只产生页首落点，所以这里只补漏，不会跟它们抢。
+   */
+  const snapToPage = useCallback(() => {
+    const el = scrollEl.current;
+    if (!el) return;
+    const step = el.querySelector<HTMLElement>('.preview-block')?.offsetHeight || el.clientHeight;
+    if (step <= 0) return;
+    const off = el.scrollTop % step;
+    if (off <= 2 || step - off <= 2) return;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = Math.min(max, Math.round(el.scrollTop / step) * step);
+  }, []);
+
+  const scheduleSnap = useCallback(() => {
+    window.clearTimeout(settle.current);
+    settle.current = window.setTimeout(snapToPage, SETTLE_MS);
+  }, [snapToPage]);
+
+  // 滚轮自己接管：交给浏览器的吸附时，滚动量得过半屏才会翻页，
+  // 一格滚轮（约 100px）会原样弹回来，看起来就是「滚不动」。
+  // React 的 onWheel 是挂在根上的 passive 监听，preventDefault 不生效，只能原生挂；
+  // 监听跟着元素走：元素被重建时旧的必须摘掉，否则滚轮会静默失效。
+  const onWheel = useCallback((e: WheelEvent) => {
+    const el = scrollEl.current;
+    if (!el) return;
+    if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) || Math.abs(e.deltaY) < 1) return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - lastStep.current < WHEEL_STEP_MS) return;
+    lastStep.current = now;
+    const step = el.querySelector<HTMLElement>('.preview-block')?.offsetHeight || el.clientHeight;
+    if (step <= 0) return;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    const next = Math.round(el.scrollTop / step) + (e.deltaY > 0 ? 1 : -1);
+    el.scrollTop = Math.min(max, Math.max(0, next * step));
+  }, []);
+
+  const setScroll = useCallback(
+    (el: HTMLDivElement | null) => {
+      const prev = scrollEl.current;
+      if (prev && prev !== el) {
+        prev.removeEventListener('wheel', onWheel);
+        prev.removeEventListener('scroll', scheduleSnap);
+      }
+      scrollEl.current = el;
+      if (el) {
+        el.addEventListener('wheel', onWheel, { passive: false });
+        el.addEventListener('scroll', scheduleSnap, { passive: true });
+      }
+      registerScroll(el);
+    },
+    [onWheel, registerScroll, scheduleSnap]
+  );
+
+  // 窗口尺寸一变，块高跟着变，原来的落点就不再是页首
+  useEffect(() => {
+    window.addEventListener('resize', scheduleSnap);
+    return () => {
+      window.removeEventListener('resize', scheduleSnap);
+      window.clearTimeout(settle.current);
+    };
+  }, [scheduleSnap]);
 
   return (
     <section className="stack">
-      <div className="stack-scroll" ref={props.registerScroll}>
+      {/* 左右两栏都有栏头，中栏少了这一条会让三栏的内容起点错开一截 */}
+      <div className="col-head">
+        <span className="col-head-title">原图</span>
+      </div>
+      <div className="stack-scroll" ref={setScroll}>
         {blocks.length === 0 && <div className="empty">没有可预览的页</div>}
         {props.regionTask && blocks.length > 0 && (
           <div className="region-hint">

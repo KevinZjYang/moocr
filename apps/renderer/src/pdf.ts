@@ -245,7 +245,25 @@ export async function openPdf(data: Uint8Array, opts: RenderPdfOptions = {}): Pr
   };
 
   // isEvalSupported:false —— 渲染进程 CSP 禁止 eval，pdfjs 会退回解释器
-  const task = pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: true });
+  //
+  // cMap / standard_fonts 必须显式给：中文 PDF 常用 CID 字体，缺 cmap 时 pdf.js
+  // 拿不到字形映射，`render()` 会卡在字体加载上不 resolve —— 表现是「既不报错，
+  // 也不出图」，按需渲染的页会一直停在占位符。这两个目录由 scripts/build-renderer.mjs
+  // 从 pdfjs-dist 拷到 dist/renderer/ 下，路径按 index.html 的位置算。
+  //
+  // useWorkerFetch: false 是必须的：默认让 worker 去取这些资源，而打包版页面跑在
+  // file:// 下，worker 里取 file:// 会一直挂着（既不 reject 也不 resolve）。
+  // 主线程取同一个地址是通的（实测 fetch 与 XHR 都 200），所以交给主线程。
+  const assetBase = new URL('./', document.baseURI).href;
+  const task = pdfjs.getDocument({
+    data,
+    isEvalSupported: false,
+    useSystemFonts: true,
+    useWorkerFetch: false,
+    cMapUrl: `${assetBase}cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${assetBase}standard_fonts/`,
+  });
   let passwordAsked = 0;
   task.onPassword = (updatePassword: (pw: string) => void, reason: number) => {
     void (async () => {

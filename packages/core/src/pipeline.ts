@@ -16,7 +16,7 @@ import {
   repeatStats,
   truncateDegeneration,
 } from '../../postprocess/src/degeneration.ts';
-import { assessRisk, textSimilarity, type RiskSignal } from './risk.ts';
+import { assessRisk, textSimilarity, SAMPLE_AGREE_MIN, type RiskSignal } from './risk.ts';
 import type { Revision } from './revisions.ts';
 
 export type { TaskKind };
@@ -65,6 +65,14 @@ export interface PageResult {
    * `high` 的页在界面里带黄标，用户仍可照常导出。
    */
   risk?: RiskSignal;
+  /**
+   * 二次采样两次结果的相似度（0–1，G12）。没开二次采样、任务不支持（kie）、
+   * 或第二次调用失败时为 undefined。
+   *
+   * 单独存一份数值而不是只写进 warnings：文件列表要按它标出「这页不稳」，
+   * 靠匹配中文告警文案来识别，改一个字就全线失效。
+   */
+  sampleAgreement?: number;
   /** 产出这一页时实际用的档位；自动选档 / 升档后与请求上的 preset 可能不同 */
   preset?: string;
   /** 手工修订记录（G22）；base 是首次编辑前的原文 */
@@ -395,7 +403,7 @@ export async function runPage(req: PageRequest, opts: RunPageOptions = {}): Prom
       });
       extraMs = Date.now() - t0;
       similarity = textSimilarity(raw, again.text);
-      if (similarity < 0.7) {
+      if (similarity < SAMPLE_AGREE_MIN) {
         warnings.push(
           `二次采样一致性偏低（相似度 ${(similarity * 100).toFixed(0)}%），这一页的输出不稳定，建议核对`
         );
@@ -422,7 +430,7 @@ export async function runPage(req: PageRequest, opts: RunPageOptions = {}): Prom
     pageHan: req.pageHan ?? null,
     baselineChars: null,
   });
-  if (similarity !== null && similarity < 0.7) {
+  if (similarity !== null && similarity < SAMPLE_AGREE_MIN) {
     risk.score = Math.round(Math.min(1, risk.score + 0.3) * 100) / 100;
     risk.level = risk.score >= 0.5 ? 'high' : risk.score >= 0.25 ? 'watch' : 'ok';
     risk.reasons.push('二次采样两次结果差异较大');
@@ -440,6 +448,8 @@ export async function runPage(req: PageRequest, opts: RunPageOptions = {}): Prom
     warnings,
     raw: res.text,
     risk,
+    // 相似度原样带回界面：列表要按它标「不稳 NN%」，阈值判断放在用它的地方
+    ...(similarity === null ? {} : { sampleAgreement: Math.round(similarity * 1000) / 1000 }),
     // 这一页跑的就是请求上的档位，原样标出来：调用方可能在升档回调里把「当前档位」
     // 换成了新档（sidecar 已经重启），不标的话这页会被打成它没用过的档位。
     ...(req.preset === undefined ? {} : { preset: req.preset }),

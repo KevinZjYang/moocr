@@ -503,7 +503,10 @@ main > * {
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
-  padding: 7px 8px;
+  /* 三栏的栏头必须同高：内容区起点一致，左右中才对得齐（见 .col-head） */
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 8px;
   border-bottom: 1px solid var(--border);
   font-size: 11.5px;
   color: var(--muted);
@@ -618,6 +621,12 @@ main > * {
 .group-head:focus-within .acts,
 .file:hover .acts,
 .file:focus-within .acts {
+  opacity: 1;
+}
+
+/* 组头只有一个文件，按钮常显：整组移除只能靠悬停才出现的话，等于没有这个功能。
+   页行仍保持悬停才显示 —— 一百多行每行挂两个按钮会把列表淹掉。 */
+.group-head .acts {
   opacity: 1;
 }
 
@@ -752,6 +761,44 @@ main > * {
   color: var(--err);
 }
 
+/* 页行的状态行里带小标时要能「标在左、文字让位」：
+   直接给整行 text-overflow: ellipsis 的话，窄栏下小标自己会被截掉 */
+.file .status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.file .status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 二次采样两次结果差异大的页：左栏常显一个黄标。
+   它比「风险高」更值得先看（模型对这页的读法在摇摆），所以不藏在悬停里 */
+.file .unstable-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--warn-line);
+  border-radius: 4px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 10px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 文本层不可用、已改整页识别的页：中性色，不是「有问题」而是「换了条路」 */
+.file .fallback-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 14px;
+}
+
 /* ── 连续视图（中栏预览 / 右栏结果） ──────────────────────── */
 .stack {
   display: flex;
@@ -771,6 +818,26 @@ main > * {
   overflow: auto;
   padding: 0 0 60px;
   scroll-behavior: auto;
+}
+
+/* 中栏一页一屏、按页吸附：滚一下就是下一页，也让右栏的页首和中栏对齐 */
+.stack:not(.result-stack) .stack-scroll {
+  scroll-snap-type: y mandatory;
+  padding-bottom: 0;
+}
+
+/* 结果长短不一，用 proximity 而不是 mandatory：长结果能停在块中间看，
+   不会被硬拽回页首；短结果仍然按页对齐。 */
+.result-stack .stack-scroll {
+  scroll-snap-type: y proximity;
+}
+.result-block {
+  scroll-snap-align: start;
+}
+
+/* 中栏每块正好一屏，不需要垫高来对齐末页；结果栏仍需要（页内容可能比屏幕短） */
+.stack:not(.result-stack) .stack-scroll::after {
+  display: none;
 }
 
 /* 两栏内容高度天然不同（左边是整页位图，右边是长短不一的 Markdown），
@@ -794,11 +861,25 @@ main > * {
   align-items: center;
   padding: 0 14px 18px;
   border-bottom: 1px solid var(--border);
+  /* 一页一屏：块高等于滚动容器高度，滚动按页吸附（见 .stack-scroll 的 snap） */
+  height: 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+/* 位图在「标题之外剩下的高度」里完整放下：宽高都不超过可用区，不裁切 */
+.preview-block .page-canvas {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
 }
 
 .preview-block img {
   max-width: 100%;
+  max-height: 100%;
+  width: auto;
   height: auto;
+  object-fit: contain;
   border-radius: 4px;
   box-shadow: 0 8px 32px var(--thumb-shadow);
 }
@@ -1389,23 +1470,31 @@ pre.json {
 .col-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  /* 不换行：栏头高度固定 34px（三栏对齐的基准），换行就会撑破并被切掉。
+     窄了让里面的东西按下面的规则收窄，而不是折到第二行去 */
+  flex-wrap: nowrap;
   /* gap 简写在前，行距才生效（见 .toolbar 同一处坑） */
   gap: 10px;
-  row-gap: 6px;
   flex: 0 0 auto;
-  padding: 7px 10px;
+  /* 与 .files-head 同高：三栏内容区必须从同一条线开始 */
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
 }
 
 .col-head-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   font-size: 11.5px;
   color: var(--muted);
   white-space: nowrap;
 }
 
-/* 头部的搜索框吃掉剩余宽度；窄到装不下时整条头部换行，而不是把输入框藏起来 */
+/* 头部的搜索框吃掉剩余宽度；装不下时先压缩「跳到页」，最后才截标题，
+   搜索框保有 120px 可用宽度 */
 .col-head .find {
   flex: 1 1 200px;
   min-width: 0;
@@ -1416,7 +1505,8 @@ pre.json {
   min-width: 120px;
 }
 .col-head .find input.jump {
-  flex: 0 0 auto;
+  flex: 0 1 62px;
+  min-width: 34px;
 }
 
 /* 全局状态栏（S2.4）：只读状态，放按钮会让它变成第二根工具栏 */
@@ -1458,6 +1548,25 @@ pre.json {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: default;
+}
+
+/* 整机占用（S2.4）：数字会一直跳动，等宽数字字形才不会左右抖 */
+.perf {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.perf > span {
+  cursor: default;
+}
+/* 打满才提醒：OCR 期间 CPU/GPU 跑满属于正常，天天见黄就等于没有提示 */
+.perf > .hot {
+  color: var(--warn);
+  font-weight: 600;
 }
 
 /* 处于开启态的开关按钮（框选识别）：不给反馈就看不出它是不是开着 */

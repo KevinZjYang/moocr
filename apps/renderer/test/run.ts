@@ -27,11 +27,14 @@ import {
   pickEviction,
   planScope,
   revertPage,
+  restoredStatus,
   revisePage,
+  sampleUnstable,
   selectGroup,
   selectRange,
   toggleSelection,
   touchResident,
+  usesTextLayer,
   visibleHits,
   type FileGroup,
   type PageItem,
@@ -156,6 +159,43 @@ console.log('stats');
   eq('失败数', s.failed, 1);
   eq('进行中', s.running, 1);
   eq('待识别（含过期）', s.pending, 3);
+  eq('没有不稳页时计数为 0', s.unstable, 0);
+}
+
+// ── 文本层：默认不走，单页覆盖优先 ─────────────────────────────
+console.log('textlayer mode');
+{
+  const plain = page('C:\\a.pdf', 1, { status: 'done', result: pageResult(), resultTask: 'document', resultPreset: 'standard' });
+  check('全局开关关着时默认走 OCR', !usesTextLayer(plain, false));
+  check('全局开关打开后走文本层', usesTextLayer(plain, true));
+
+  const forcedOcr = { ...plain, pageMode: 'ocr' as const };
+  check('单页指定 OCR 时压过全局开关', !usesTextLayer(forcedOcr, true));
+  const forcedText = { ...plain, pageMode: 'text' as const };
+  check('单页指定文本层时压过全局开关', usesTextLayer(forcedText, false));
+}
+
+// ── 二次采样差异大的页（左栏标「不稳」） ───────────────────────
+console.log('unstable');
+{
+  const withAgree = (agree: number | undefined, task = 'document', preset = 'standard') => {
+    const r = pageResult();
+    if (agree !== undefined) r.sampleAgreement = agree;
+    return page('C:\\a.pdf', 1, { status: 'done', result: r, resultTask: task, resultPreset: preset });
+  };
+  eq('低于阈值返回相似度', sampleUnstable(withAgree(0.66), 'document', 'standard'), 0.66);
+  eq('等于阈值不算不稳', sampleUnstable(withAgree(0.7), 'document', 'standard'), null);
+  eq('高于阈值不算不稳', sampleUnstable(withAgree(0.95), 'document', 'standard'), null);
+  eq('没做二次采样不算不稳', sampleUnstable(withAgree(undefined), 'document', 'standard'), null);
+  eq('没有结果的页不算不稳', sampleUnstable(page('C:\\a.pdf', 2), 'document', 'standard'), null);
+  eq('需重跑的页不叠加不稳', sampleUnstable(withAgree(0.5, 'document', 'fast'), 'document', 'standard'), null);
+
+  const g = group('C:\\a.pdf', [
+    withAgree(0.4),
+    page('C:\\a.pdf', 2, { status: 'done', result: { ...pageResult(), sampleAgreement: 0.9 }, resultTask: 'document', resultPreset: 'standard' }),
+    withAgree(0.6),
+  ]);
+  eq('组头统计不稳页数', groupStats(g, 'document', 'standard').unstable, 2);
 }
 
 // ── 选中 ───────────────────────────────────────────────────────
@@ -406,6 +446,13 @@ console.log('位图驻留');
     JSON.stringify(secondTry)
   );
   check('再往后也不会复活', !bitmapRetry(BITMAP_MAX_ATTEMPTS).retry);
+
+  // 会话恢复不继承上一轮的失败：那次失败可能是取消打开、模型没就绪或文件临时读不到，
+  // 继承下来会让用户下次启动就看到整本标红，而真正的原因早就不在了。
+  eq('上一轮的失败在恢复时回到 idle', restoredStatus('error'), 'idle');
+  eq('已完成页保持 done', restoredStatus('done'), 'done');
+  eq('没有状态按 idle 处理', restoredStatus(undefined), 'idle');
+  eq('跑一半被杀掉的 running 也回到 idle', restoredStatus('running'), 'idle');
 
   eqList('刚碰过的挪到末尾', touchResident(['a', 'b', 'c'], 'b'), ['a', 'c', 'b']);
   eqList('新 key 追加到末尾', touchResident(['a'], 'd'), ['a', 'd']);

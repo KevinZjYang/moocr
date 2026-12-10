@@ -6,6 +6,7 @@ import type {
 } from '../../../packages/runtime/src/index.ts';
 import type { PageStructure } from '../../../packages/layout/src/types.ts';
 import type { NoticePayload } from './ipc-contract.ts';
+import type { PerfSample } from './perf.ts';
 import type { UpdateCheck, UpdateInfo } from './updater.ts';
 
 export interface IdentifyTarget {
@@ -134,6 +135,8 @@ export interface Api {
   onOpenPaths(cb: (paths: string[]) => void): () => void;
   onRuntimeProgress(cb: (p: DownloadProgress) => void): () => void;
   onRuntimeState(cb: (s: RuntimeStatus) => void): () => void;
+  /** 状态栏的 CPU / GPU / 内存占用（约 2 秒一次） */
+  onPerf(cb: (s: PerfSample) => void): () => void;
   /** 安装包下载进度（G30） */
   onUpdateProgress(cb: (p: UpdateProgress) => void): () => void;
 }
@@ -216,6 +219,11 @@ const api: Api = {
     const h = (_e: unknown, s: RuntimeStatus) => cb(s);
     ipcRenderer.on('runtime-state', h);
     return () => ipcRenderer.off('runtime-state', h);
+  },
+  onPerf: (cb) => {
+    const h = (_e: unknown, s: PerfSample) => cb(s);
+    ipcRenderer.on('perf', h);
+    return () => ipcRenderer.off('perf', h);
   },
   onUpdateProgress: (cb) => {
     const h = (_e: unknown, p: UpdateProgress) => cb(p);
