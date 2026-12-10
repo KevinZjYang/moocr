@@ -88,6 +88,32 @@ const stacked = buildOtslTable('<fcel>a<fcel>b<nl><ucel><fcel>c<nl>');
 check('合法 ucel 不告警', stacked.warnings.length === 0, stacked.warnings);
 eq('合法 ucel 得到 rowspan=2', stacked.cells.find((c) => c.text === 'a')?.rowspan, 2);
 
+// ---------------------------------------------------------------- 模型吐出的不合规合并标记
+// 实测来源：Xiaomi-OCR-0 在国标续表上把「已并进左边的格」写成 <xcel>，
+// 而那些位置其实没有任何格覆盖。原来的实现直接丢掉这一格，导致该行少一格、
+// 后面的列整体左移（页面上表头 11 列、数据 12 列，对不齐）。
+console.log('\n[otsl] 不合规的合并标记');
+const strayXcel = buildOtslTable(
+  '<fcel>结构类型<xcel><fcel>设防烈度<lcel><lcel><lcel><nl>' + '<xcel><xcel><fcel>6度<lcel><fcel>7度<lcel><nl>'
+);
+eq('孤立的 xcel 不再丢格：首格横跨两列', strayXcel.cells.find((c) => c.text === '结构类型')?.colspan, 2);
+eq('次行的 xcel 并入上格', strayXcel.cells.find((c) => c.text === '结构类型')?.rowspan, 2);
+eq('每行覆盖的列数与总列数一致（第 0 行）',
+  strayXcel.cells.filter((c) => c.row === 0).reduce((n, c) => n + c.colspan, 0), strayXcel.cols);
+eq('每行覆盖的列数与总列数一致（第 1 行）',
+  strayXcel.cells.filter((c) => c.row === 1).reduce((n, c) => n + c.colspan, 0) +
+    strayXcel.cells.filter((c) => c.row < 1 && 1 < c.row + c.rowspan).reduce((n, c) => n + c.colspan, 0),
+  strayXcel.cols);
+
+// 一页十几处这种标记时，提示必须只有一条（原来逐格刷屏，像软件报错）
+const manyStray = buildOtslTable(
+  '<xcel><fcel>a<fcel>b<nl><xcel><xcel><fcel>c<nl><xcel><xcel><fcel>d<nl>'
+);
+eq('合并标记对不上时只给一条提示', manyStray.warnings.length, 1);
+check('提示里点出标记种类与处数', /<xcel> \d+ 处/.test(manyStray.warnings[0]), manyStray.warnings);
+check('提示是给人看的，不是 row/col 坐标', !/row \d+ col \d+/.test(manyStray.warnings[0]), manyStray.warnings);
+eq('行列仍完整（没丢格）', manyStray.rows, 3);
+
 // HTML 输出
 console.log('\n[otsl] html');
 const html = otslToHtml(mergedRaw);
