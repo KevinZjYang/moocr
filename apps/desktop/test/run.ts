@@ -447,5 +447,28 @@ console.log('占用采样');
   );
 }
 
+// ── 托盘 / 窗口图标 ───────────────────────────────────────────
+// 打包产物的 files 里没有 assets/，而打包版 appRoot() 指向 resourcesPath：
+// 图标没随包发出去 → windowIcon() 返回 undefined → 托盘拿到空图（任务栏上什么都看不见）。
+{
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+    build?: { extraResources?: { from: string; to: string }[] };
+  };
+  const extra = pkg.build?.extraResources ?? [];
+  check(
+    '打包时把 assets/ 一起发出去（托盘与窗口图标靠它）',
+    extra.some((e) => e.from === 'assets' && e.to === 'assets'),
+    JSON.stringify(extra)
+  );
+  for (const name of ['icon.ico', 'icon.png']) {
+    check(`assets/${name} 存在`, fs.existsSync(path.join(repoRoot, 'assets', name)));
+  }
+  check(
+    '图标取不到时用内嵌兜底，不让托盘变成空白',
+    mainSrc.includes('FALLBACK_ICON_PNG') && mainSrc.includes('img.isEmpty()')
+  );
+  check('托盘用的是兜底过的图标', mainSrc.includes('new Tray(appIcon())'));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
