@@ -494,6 +494,28 @@ function windowIcon(): string | undefined {
     .find((p) => fs.existsSync(p));
 }
 
+/**
+ * 32×32 的应用图标（PNG base64），磁盘上取不到时兜底用。
+ *
+ * 之前托盘是空白方块：打包产物的 `files` 里没有 assets/，`appRoot()` 在打包版指向
+ * resourcesPath，`windowIcon()` 找不到文件就返回 undefined，托盘拿到的是
+ * `nativeImage.createEmpty()` —— 一个看不见的图标。现在 assets 随包发出（见
+ * package.json 的 extraResources），但万一某次打包又漏了、或者用户自己删了文件，
+ * 也不能让托盘凭空消失：图标是「程序还在运行」的唯一凭证。
+ */
+const FALLBACK_ICON_PNG =
+  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAErElEQVR42s2XTYgcVRDHf/W6e3amZ3cnZE3QJCQBEfUiKkgMEYIQyDHksDmICYqyy0bw4lFQ8KYYkYAuLoKYCB5EAjklRLwJBryoiIoIugkh2SSa/ZidnZ7uVx6qZ+d7NptLfFCHfv1eVb1/1b9ePaFt6CSBfEW2/j1FhTIBAAnCZkYBBaBKJnMsDrIh3T/0JHsQpoBDeHYBoS3YpAOSOwApjqvANyhz8jF/tzshHcanOUGB04RUyAAP62rudQjggABIWSThdfmEM02bsm58hhcZ4SwJ4EkBh0jXqXUTVrs2qnocIQWgznGZ5QudJBAFYYZdCL8hFPEoECAOMt+pJnCgfgPbffaRowAZDkFZQ3mMWa46AUWZoUhMhgcCFEg8lCtQ3mISj9ncMBCa++KxfF/FpBivH4EMT5EYZUZAQwVBOEyKGuwOGgrH3oX9L0NtETSDKIbvPoXz70AkvUiIg1ThyFtw4FVo1Gy+VIGlG/D+AagtgxNHqopwWOFNxxTjKDvIEESEzMP4OBw8CaMPmJQnoLwV9r8E5dggbk8PEZsrx/marSZj200m9kAQNtETMgRlB1OMh0CU52hnEi1eN+NzR+HGPBQCaKxBsmrx1LZYqNpcsgofHISoCEkG23fD9Dmo3rY1nbkZAFFIhLbKQns8PfgMFv6Aa1ehkM+Hw3JA4eY8eeECqZsOn/VfH6H91WkGUclOEsVQcCbqN2ZB5Cwf8BAWoBBDfWXgcteTxoGD5WVLuOUFgx1/d8bXkUsNqRvzcPkMrP5rc/1Yq68xQcavBGzLa4AV0Qwoj0JSzePXPBl354TmlPVAPNqOguIQMm4S8Hg4sJBFDmorhpEAdW9yN2MkF4BQWnr6jHDoKQIx63UPjz4Lz7xg8/2QUG39++FL+P17GHEtPaqbdKCpVJxBWRyDLTsHO+DCvBQ6KI7nnJeWHrgHB5qMGAF+vgS/XBq8bi3PG8EoW8z3bjCGOyACEsBKCodegWOnjdOurW41v79+A779DEpA1uhkjNxLCJq3mktN6eXP4afzvbet5t//3DQUoj6HyHSTSahA6o2GjRrUM9j7FDx5NM8L6fRCvRWt6m24+J5x3uWGVbtpuIED4qDh4cjbdrF8+DzM/wWjE7Dzif5JqGpe34nzetF0MIDjH8HefXDquZyO0tHYhD0FIPMwNmZXankrBBEUHfx4AS5f2LgRKueMSDw8tBv2nbCK6sJNhEBCg76xlofAGxPGQzMyrCnxKSSpXUZpYjdkmgxhQQPpTZA8s1wA2x8xTgUKC3+aA9LPizzTFXjwYaPktt2djOkeDSQEGjmDOx0oVUymztmpCmW7WM7OGG7dtBKBTOD4rMGeVA32UsVo2dvUZ0DDMccSwrW8EzStWQOWrtstVr0F1X8sjnv3QVwa3BHFJVuzvNDas3ILanda6IASoAjXmGMpFFBVLhLyNIlmOBzJqvVwQdjKcAR8A+rVwR1RvQqnDoCL2kKUh6u2aD2QqickJOGigA5uy31bkRnSQfQm4dDOo7ctZxIns1xBmSbCIQQoKU48gSiuS2C4OOknHiVFCIhwKNMyyxUmrSrc36fZ/+Jxej+f5/8Bi51AJ/YbikQAAAAASUVORK5CYII=';
+
+/**
+ * 托盘/窗口共用的图标。绝不让它变成空图：宁可给内嵌的小图标，也不要在任务栏上
+ * 看不见程序，用户会以为它没启动。
+ */
+function appIcon(): Electron.NativeImage {
+  const p = windowIcon();
+  const img = p ? nativeImage.createFromPath(p) : nativeImage.createEmpty();
+  return img.isEmpty() ? nativeImage.createFromDataURL(`data:image/png;base64,${FALLBACK_ICON_PNG}`) : img;
+}
+
 /** 关窗是否真的要退出（托盘常驻时，关窗只是隐藏） */
 let quitting = false;
 
@@ -510,11 +532,11 @@ function toggleWindow(): void {
 }
 
 function createWindow(): void {
-  const icon = windowIcon();
+  const icon = appIcon();
   // 记住上次的窗口位置与大小（G30）：每次启动都要重拖一遍是最烦人的小事
   const saved = readPrefs().bounds;
   win = new BrowserWindow({
-    ...(icon ? { icon } : {}),
+    icon,
     ...(saved ? { width: saved.width, height: saved.height } : { width: 1440, height: 940 }),
     ...(saved && typeof saved.x === 'number' && typeof saved.y === 'number' ? { x: saved.x, y: saved.y } : {}),
     minWidth: 1080,
@@ -671,8 +693,7 @@ function refreshTray(): void {
 
 function createTray(): void {
   if (tray) return;
-  const icon = windowIcon();
-  tray = new Tray(icon ? nativeImage.createFromPath(icon) : nativeImage.createEmpty());
+  tray = new Tray(appIcon());
   tray.setToolTip('墨客 moocr');
   tray.on('click', () => toggleWindow());
   refreshTray();
