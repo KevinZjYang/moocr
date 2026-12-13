@@ -1148,7 +1148,14 @@ ipcMain.handle(
     _e,
     req: {
       format: 'md' | 'html' | 'docx' | 'xlsx' | 'csv';
-      pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
+      pages: {
+        label: string;
+        markdown: string;
+        pageNo?: number;
+        structure?: PageStructure;
+        groupId?: string;
+        sourceName?: string;
+      }[];
       defaultName?: string;
       /** keep = 保留原分页（每页另起一页）；默认 merge = 跨页续接 */
       pageMode?: 'merge' | 'keep';
@@ -1169,6 +1176,17 @@ ipcMain.handle(
       // HTML 的 <title> 用文件名；DOCX 不带题头（正文自己的标题已经是 H1，再加一行文件名是噪声）
       const opts = { pageMode: req.pageMode ?? 'merge' };
       const ext = req.format;
+      const sources = new Map<string, { name: string; pages: typeof pages }>();
+      for (const page of pages) {
+        const id = page.groupId ?? page.sourceName ?? '__single__';
+        const source = sources.get(id) ?? {
+          name: page.sourceName ?? base,
+          pages: [],
+        };
+        source.pages.push(page);
+        sources.set(id, source);
+      }
+      const splitBySource = sources.size > 1;
 
       const wantsAbsolute = typeof req.savePath === 'string' && path.isAbsolute(req.savePath);
       const allowAbsolute = !app.isPackaged && process.env.MOOCR_ALLOW_SAVE_PATH === '1';
@@ -1182,6 +1200,13 @@ ipcMain.handle(
       let target = '';
       if (wantsAbsolute) {
         target = req.savePath as string;
+      } else if (splitBySource) {
+        const res = await dialog.showOpenDialog({
+          title: '选择多文件导出的目录',
+          properties: ['openDirectory', 'createDirectory'],
+        });
+        if (res.canceled || !res.filePaths[0]) return { ok: false, canceled: true };
+        target = res.filePaths[0];
       } else {
         const filters =
           req.format === 'md'
@@ -1198,36 +1223,74 @@ ipcMain.handle(
         target = res.filePath;
       }
 
-      if (req.format === 'md') {
-        // 图片旁置：md 里只留相对路径，不然一本带图的规范光 base64 就几百 KB
-        const stem = path.basename(target, path.extname(target));
-        const { markdown, assets } = splitMarkdownAssets(toMarkdown(pages, opts), `${stem}.assets`);
-        if (assets.length > 0) {
-          const dir = path.join(path.dirname(target), `${stem}.assets`);
-          await fs.promises.mkdir(dir, { recursive: true });
-          for (const a of assets) {
-            await fs.promises.writeFile(path.join(path.dirname(target), a.path), a.data);
+      const writeOne = async (file: string, name: string, filePages: typeof pages): Promise<string[]> => {
+        if (req.format === 'md') {
+          // 图片旁置：md 里只留相对路径，不然一本带图的规范光 base64 就几百 KB
+          const stem = path.basename(file, path.extname(file));
+          const { markdown, assets } = splitMarkdownAssets(toMarkdown(filePages, opts), `${stem}.assets`);
+          if (assets.length > 0) {
+            const dir = path.join(path.dirname(file), `${stem}.assets`);
+            await fs.promises.mkdir(dir, { recursive: true });
+            for (const a of assets) {
+              await fs.promises.writeFile(path.join(path.dirname(file), a.path), a.data);
+            }
           }
+          await fs.promises.writeFile(file, markdown, 'utf8');
+        } else if (req.format === 'html') {
+          await fs.promises.writeFile(file, toHtmlDocument(filePages, { ...opts, title: name }), 'utf8');
+        } else if (req.format === 'xlsx') {
+          await fs.promises.writeFile(file, toXlsxBuffer(filePages, opts));
+        } else if (req.format === 'csv') {
+          // 多张表拆成多个文件：CSV 一个文件只能装一张表
+          const stem = path.basename(file, path.extname(file));
+          const dir = path.dirname(file);
+          const csvFiles = toCsvFiles(filePages, stem, opts);
+          for (const f of csvFiles) await fs.promises.writeFile(path.join(dir, f.path), f.data, 'utf8');
+          return csvFiles.map((f) => path.join(dir, f.path));
+        } else {
+          const buf = await toDocxBuffer(filePages, opts);
+          await fs.promises.writeFile(file, buf);
         }
-        await fs.promises.writeFile(target, markdown, 'utf8');
-      } else if (req.format === 'html') {
-        await fs.promises.writeFile(target, toHtmlDocument(pages, { ...opts, title: base }), 'utf8');
-      } else if (req.format === 'xlsx') {
-        await fs.promises.writeFile(target, toXlsxBuffer(pages, opts));
-      } else if (req.format === 'csv') {
-        // 多张表拆成多个文件：CSV 一个文件只能装一张表
-        const stem = path.basename(target, path.extname(target));
-        const dir = path.dirname(target);
-        const files = toCsvFiles(pages, stem, opts);
-        if (files.length === 0) return { ok: false, error: '结果里没有可导出的表格' };
-        for (const f of files) await fs.promises.writeFile(path.join(dir, f.path), f.data, 'utf8');
-        const paths = files.map((f) => path.join(dir, f.path));
+        return [file];
+      };
+
+      if (!splitBySource) {
+        const paths = await writeOne(target, base, pages);
+        if (paths.length === 0) return { ok: false, error: '结果里没有可导出的表格' };
         return { ok: true, path: paths[0], ...(paths.length > 1 ? { paths } : {}) };
-      } else {
-        const buf = await toDocxBuffer(pages, opts);
-        await fs.promises.writeFile(target, buf);
       }
-      return { ok: true, path: target };
+
+      // savePath remains an explicit file path for automation. When the payload spans
+      // several source files, write the per-source files beside that requested path.
+      const outputDir = wantsAbsolute ? path.dirname(target) : target;
+      await fs.promises.mkdir(outputDir, { recursive: true });
+      const usedNames = new Map<string, number>();
+      const paths: string[] = [];
+      for (const source of sources.values()) {
+        const rawName = path.basename(source.name, path.extname(source.name));
+        const safeName = (rawName || 'moocr').replace(/[\\/:*?"<>|]/g, '_');
+        let count = (usedNames.get(safeName.toLocaleLowerCase()) ?? 0) + 1;
+        let uniqueName = count === 1 ? safeName : `${safeName} (${count})`;
+        const occupied = (name: string) => {
+          const file = path.join(outputDir, `${name}.${ext}`);
+          if (fs.existsSync(file) || fs.existsSync(path.join(outputDir, `${name}.assets`))) return true;
+          if (req.format !== 'csv') return false;
+          const prefix = `${name}-表`.toLocaleLowerCase();
+          return fs.readdirSync(outputDir).some((entry) => {
+            const normalized = entry.toLocaleLowerCase();
+            return normalized.startsWith(prefix) && normalized.endsWith('.csv');
+          });
+        };
+        while (usedNames.has(uniqueName.toLocaleLowerCase()) || occupied(uniqueName)) {
+          count++;
+          uniqueName = `${safeName} (${count})`;
+        }
+        usedNames.set(uniqueName.toLocaleLowerCase(), 1);
+        const file = path.join(outputDir, `${uniqueName}.${ext}`);
+        paths.push(...(await writeOne(file, uniqueName, source.pages)));
+      }
+      if (paths.length === 0) return { ok: false, error: '结果里没有可导出的表格' };
+      return { ok: true, path: paths[0], ...(paths.length > 1 ? { paths } : {}) };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
     }

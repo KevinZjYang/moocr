@@ -41,6 +41,8 @@ import {
   type PageResult,
 } from '../src/session.ts';
 import { autoPreset } from '../../../packages/core/src/preset.ts';
+import { textLayerFingerprint } from '../src/textlayer-run.ts';
+import type { PageText } from '../../../packages/textlayer/src/index.ts';
 
 let pass = 0;
 let fail = 0;
@@ -277,6 +279,11 @@ console.log('export');
   // 组内页序与插入顺序无关：导出必须按 group.pages 的顺序，而不是「完成的先后」
   const all = exportPages(groups, 'all', new Set<string>());
   eqList('导出按组与页序', all.map((p) => `${p.label}`), ['a.pdf p2', 'a.pdf p3', 'b.pdf p1']);
+  eqList('导出页保留源文件分组与名称', all.map((p) => `${p.groupId}:${p.sourceName}`), [
+    'C:\\a.pdf:a.pdf',
+    'C:\\a.pdf:a.pdf',
+    'C:\\b.pdf:b.pdf',
+  ]);
   eq('未完成的页不进导出', all.length, 3);
   check('导出锚点带文件名', all[0].label === 'a.pdf p2', all[0].label);
 
@@ -476,6 +483,32 @@ console.log('位图驻留');
     ['C:\\a.pdf#1']
   );
   eqList('整组移除时清掉它的 key', forgetResident(['C:\\a.pdf#1', 'C:\\b.png#0'], 'C:\\a.pdf'), ['C:\\b.png#0']);
+}
+
+console.log('textlayer cache fingerprint');
+{
+  const pageText: PageText = {
+    hasTextLayer: true,
+    pageWidth: 100,
+    pageHeight: 200,
+    lines: [{ text: 'same text', size: 10, x: 1, y: 2, width: 30 }],
+    rules: [],
+  };
+  const crop = (dataUrl: string) => ({
+    kind: 'table' as const,
+    rect: { x: 1, y: 2, width: 30, height: 10 },
+    dataUrl,
+  });
+  const a = await textLayerFingerprint({ pageText, crops: [crop('data:image/png;base64,AAAA')], preset: 'standard' });
+  const b = await textLayerFingerprint({ pageText, crops: [crop('data:image/png;base64,BBBB')], preset: 'standard' });
+  check('相同长度但图像内容不同的裁片得到不同缓存键', a !== b);
+  const changedLayout = await textLayerFingerprint({
+    pageText: { ...pageText, lines: [{ ...pageText.lines[0], x: 2 }] },
+    crops: [crop('data:image/png;base64,AAAA')],
+    preset: 'standard',
+  });
+  check('文本层几何变化使缓存失效', a !== changedLayout);
+  check('指纹使用完整 SHA-256 摘要', /^tl4-[0-9a-f]{64}$/.test(a), a);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

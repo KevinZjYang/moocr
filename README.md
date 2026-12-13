@@ -6,7 +6,7 @@
 
 硬件不绑定 Intel：**任何有可用 Vulkan 驱动的显卡**都能跑 —— Intel（Arc / 核显）、AMD、NVIDIA 走同一份 Vulkan 后端。原生 PDF 还可以切到**文本层快速模式**：正文本地读出来，不经过模型。
 
-> **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.4.0-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
+> **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.4.1-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
 
 ![主界面](docs/screenshot-main.png)
 
@@ -65,7 +65,7 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 ## 安装（Windows）
 
-下载 `moocr-0.4.0-setup-x64.exe`，双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
+下载 `moocr-0.4.1-setup-x64.exe`，双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
 
 1. 点「一键下载」——llama.cpp 运行时已在安装包里，这里只下两个模型文件（529 MB + 207 MB）；
 2. 下载完自动校验 sha256、解压、预热模型，状态变绿即可识别；
@@ -99,7 +99,7 @@ npm start
 
 开发版从仓库 `resources/` 读资产；打包版从安装目录与 `%APPDATA%\moocr\runtime` 读。两边用同一份 `packages/runtime/runtime-manifest.json`，所以 `npm run fetch` 下过的文件应用内也能识别。
 
-改代码之后跑这两个：`npm run typecheck`（`tsc --noEmit`，仓库有 `tsconfig.json`）与 `npm test`（八个套件，共 765 项）。CI 在 `.github/workflows/ci.yml` 上跑 typecheck / test / build / 打包。
+改代码之后跑这两个：`npm run typecheck`（`tsc --noEmit`，仓库有 `tsconfig.json`）与 `npm test`（九个套件，共 800 项）。CI 在 `.github/workflows/ci.yml` 上跑 typecheck / test / build / 打包。
 
 暂不支持纯 CPU 和 macOS：安装包里只有 Vulkan 后端（CPU 后端能跑，但整页要一分多钟），macOS 缺成熟的 Vulkan 驱动。
 

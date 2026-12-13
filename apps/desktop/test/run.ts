@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   INVOKE_CHANNELS,
@@ -23,7 +24,7 @@ import {
 import { ResultCache } from '../src/result-cache.ts';
 import { StartGate } from '../src/start-gate.ts';
 import { resolveCallPreset } from '../src/call-preset.ts';
-import { safeAssetName, verifyDigest, isHttpsUrl, parseRelease } from '../src/updater.ts';
+import { safeAssetName, verifyDigest, isHttpsUrl, parseRelease, downloadUpdate } from '../src/updater.ts';
 import { planEvictions, pathKey } from '../src/housekeeping.ts';
 import { imageMegapixels } from '../src/image-size.ts';
 import {
@@ -319,6 +320,65 @@ console.log('更新包校验');
   );
 }
 
+console.log('更新包流式下载');
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moocr-update-stream-'));
+  const bytes = Buffer.alloc(512 * 1024, 0x5a);
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.length) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + 16 * 1024, bytes.length);
+      controller.enqueue(bytes.subarray(offset, end));
+      offset = end;
+    },
+  });
+  const progress: number[] = [];
+  const result = await downloadUpdate(
+    {
+      version: '1.0.0',
+      assetUrl: 'https://example.test/moocr-1.0.0-setup-x64.exe',
+      assetName: 'moocr-1.0.0-setup-x64.exe',
+      notes: '',
+      pageUrl: 'https://example.test/releases/1.0.0',
+    },
+    dir,
+    (received) => progress.push(received),
+    { fetchImpl: async () => new Response(body, { status: 200, headers: { 'content-length': String(bytes.length) } }) }
+  );
+  check('流式写盘保留完整安装包内容', fs.readFileSync(result.path).equals(bytes));
+  check('流式下载摘要与文件内容一致', result.sha256 === crypto.createHash('sha256').update(bytes).digest('hex'));
+  check('流式下载进度单调并达到总字节数', progress.at(-1) === bytes.length && progress.every((n, i) => i === 0 || n >= progress[i - 1]));
+  await fs.promises.rm(dir, { recursive: true, force: true });
+
+  const failedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'moocr-update-failed-'));
+  const brokenBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Buffer.from('partial'));
+      controller.error(new Error('network cut'));
+    },
+  });
+  await downloadUpdate(
+    {
+      version: '1.0.0',
+      assetUrl: 'https://example.test/moocr-1.0.0-setup-x64.exe',
+      assetName: 'moocr-1.0.0-setup-x64.exe',
+      notes: '',
+      pageUrl: 'https://example.test/releases/1.0.0',
+    },
+    failedDir,
+    undefined,
+    { fetchImpl: async () => new Response(brokenBody, { status: 200 }) }
+  ).then(
+    () => check('网络中断时拒绝将临时文件视为完整安装包', false),
+    () => check('网络中断时拒绝将临时文件视为完整安装包', !fs.existsSync(path.join(failedDir, 'moocr-1.0.0-setup-x64.exe.part')))
+  );
+  await fs.promises.rm(failedDir, { recursive: true, force: true });
+}
+
 // ── 目录清理：跳过会话引用的文件 ──────────────────────────────
 console.log('目录清理');
 {
@@ -374,6 +434,16 @@ console.log('接线核对');
     '清理截图时带上会话引用集合',
     mainSrc.includes("limitCaptures(path.join(app.getPath('userData'), 'captures'), CAPTURE_MAX_FILES, CAPTURE_MAX_BYTES, keep)")
   );
+  check(
+    '多文件导出按 groupId 拆成独立结果',
+    mainSrc.includes('const splitBySource = sources.size > 1') && mainSrc.includes('writeOne(file, uniqueName, source.pages)')
+  );
+  check('多文件导出让用户选择输出目录', mainSrc.includes("properties: ['openDirectory', 'createDirectory']"));
+  check(
+    '自动化多文件 savePath 保持文件路径语义',
+    mainSrc.includes('const outputDir = wantsAbsolute ? path.dirname(target) : target')
+  );
+  check('CSV 重名检查忽略 Windows 文件名大小写', mainSrc.includes('const prefix = `${name}-表`.toLocaleLowerCase()'));
 
   const scripts = [
     'm3-export-real.mjs',

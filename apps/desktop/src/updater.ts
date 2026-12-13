@@ -178,43 +178,58 @@ export async function checkForUpdate(current: string, repo = DEFAULT_REPO): Prom
 export async function downloadUpdate(
   info: UpdateInfo,
   dir: string,
-  onProgress?: (received: number, total: number) => void
+  onProgress?: (received: number, total: number) => void,
+  deps: { fetchImpl?: typeof fetch } = {}
 ): Promise<DownloadedUpdate> {
   if (!info.assetUrl || !info.assetName) throw new Error('这个版本没有可下载的安装包');
   if (!isHttpsUrl(info.assetUrl)) throw new Error(`安装包直链不是 https，已拒绝下载：${info.assetUrl}`);
   const fs = await import('node:fs');
   const path = await import('node:path');
   const crypto = await import('node:crypto');
+  const { Readable, Transform } = await import('node:stream');
+  const { pipeline } = await import('node:stream/promises');
   fs.mkdirSync(dir, { recursive: true });
 
   const target = path.join(dir, safeAssetName(info.assetName));
   const tmp = `${target}.part`;
-  const res = await fetch(info.assetUrl, { signal: AbortSignal.timeout(30 * 60_000) });
+  const res = await (deps.fetchImpl ?? fetch)(info.assetUrl, { signal: AbortSignal.timeout(30 * 60_000) });
   if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`);
 
   const total = Number(res.headers.get('content-length') ?? 0);
   const hash = crypto.createHash('sha256');
   let received = 0;
   const out = fs.createWriteStream(tmp);
+  const meter = new Transform({
+    transform(chunk: Buffer | Uint8Array, _encoding, callback) {
+      try {
+        const buf = Buffer.from(chunk);
+        hash.update(buf);
+        received += buf.byteLength;
+        onProgress?.(received, total);
+        callback(null, buf);
+      } catch (e) {
+        callback(e as Error);
+      }
+    },
+  });
   try {
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      const buf = Buffer.from(chunk);
-      hash.update(buf);
-      out.write(buf);
-      received += buf.byteLength;
-      onProgress?.(received, total);
-    }
-    await new Promise<void>((resolve, reject) => out.end(() => resolve()).on('error', reject));
+    // pipeline propagates backpressure from disk to the response stream and rejects on
+    // either source or file errors, so a slow disk cannot accumulate the whole installer in RAM.
+    await pipeline(
+      Readable.fromWeb(res.body as import('node:stream/web').ReadableStream<Uint8Array>),
+      meter,
+      out
+    );
   } catch (e) {
     // 半截文件必须清掉：updates 目录里的任何 exe 都不该是意外出现的
     out.destroy();
     try {
-      fs.rmSync(tmp, { force: true });
+      await fs.promises.rm(tmp, { force: true });
     } catch {
       /* 删不掉也不影响抛错 */
     }
     throw e;
   }
-  fs.renameSync(tmp, target);
+  await fs.promises.rename(tmp, target);
   return { path: target, sha256: hash.digest('hex') };
 }

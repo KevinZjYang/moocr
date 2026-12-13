@@ -67,24 +67,24 @@ export function looksLikeLatex(text: string): boolean {
  * 版本常量改一次 = 旧缓存全部作废。改 normalize/assemble 的行为时要加一，
  * 否则用户会拿到上一版逻辑拼出来的结果（与主进程 PIPELINE_VERSION 同理）。
  */
-export const TEXTLAYER_CACHE_VERSION = 3;
+export const TEXTLAYER_CACHE_VERSION = 4;
 
-/** FNV-1a 32 位：够短（8 位十六进制）且不需要额外依赖 */
-function fnv1a(s: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, '0');
-}
-
-export function textLayerFingerprint(input: { pageText: PageText; crops: PdfCrop[]; preset: string }): string {
-  const text = input.pageText.lines.map((l) => l.text).join('\u0001');
-  const crops = input.crops
-    .map((c) => `${c.kind}:${Math.round(c.rect.x)},${Math.round(c.rect.y)},${Math.round(c.rect.width)},${Math.round(c.rect.height)}:${c.dataUrl.length}`)
-    .join('\u0002');
-  return `tl${TEXTLAYER_CACHE_VERSION}-${fnv1a(`${input.preset}\u0003${text}\u0003${crops}`)}`;
+export async function textLayerFingerprint(input: {
+  pageText: PageText;
+  crops: PdfCrop[];
+  preset: string;
+}): Promise<string> {
+  // Layout depends on line geometry and vector rules too, while local OCR depends on
+  // every crop pixel. Hash the complete input so equal-length images cannot share a key.
+  const canonical = JSON.stringify({
+    version: TEXTLAYER_CACHE_VERSION,
+    preset: input.preset,
+    pageText: input.pageText,
+    crops: input.crops,
+  });
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `tl${TEXTLAYER_CACHE_VERSION}-${hex}`;
 }
 
 export async function runTextLayerPage(input: TextLayerInput): Promise<TextLayerOutcome> {

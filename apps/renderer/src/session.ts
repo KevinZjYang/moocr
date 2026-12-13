@@ -339,6 +339,8 @@ export interface ExportPage {
   structure?: PageStructure;
   /** 来自哪个文件：默认文件名要按它判断「是不是只有一份文件」 */
   groupId: string;
+  /** 源文件名；多文件导出时用于按文件拆分并生成可辨认的输出名 */
+  sourceName: string;
 }
 
 /** 导出时写进页锚点的名字：`<!-- page 3: spec.pdf p3 -->` —— 跨文件导出要能看出页属于哪份 */
@@ -368,6 +370,7 @@ export function exportPages(groups: FileGroup[], scope: Scope, sel: Set<string>,
       pageNo: p.pageNo,
       structure: p.structure,
       groupId: groups.find((g) => g.pages.includes(p))?.id ?? p.path,
+      sourceName: groups.find((g) => g.pages.includes(p))?.name ?? baseName(p.path),
     }));
 }
 

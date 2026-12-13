@@ -300,6 +300,44 @@ async function testInstallerWithFakeFetch(): Promise<void> {
   await fsp.rm(dir, { recursive: true, force: true });
 }
 
+async function testInstallerRejectsFailedLlamaProbe(): Promise<void> {
+  const model = Buffer.from('model');
+  const mmproj = Buffer.from('mmproj');
+  const archive = Buffer.from('zip!');
+  const manifest = synthManifest(model, mmproj);
+  manifest.llama.archives[`${process.platform}-${process.arch}`] = {
+    url: 'https://example.invalid/llama.zip',
+    bytes: archive.length,
+    sha256: sha(archive),
+  };
+  const base = tmpDir('installer-probe-fail');
+  const locations: RuntimeLocations = {
+    bundledRoot: path.join(base, 'bundled'),
+    userRoot: path.join(base, 'user'),
+  };
+  const installer = createRuntimeInstaller({
+    manifest,
+    locations,
+    platform: 'win32',
+    fetchImpl: async () =>
+      new Response(archive as unknown as BodyInit, {
+        status: 200,
+        headers: { 'content-length': String(archive.length) },
+      }),
+    extractLlamaBin: async (_zip, dest) => {
+      write(path.join(dest, 'llama-server.exe'), Buffer.from('exe'));
+    },
+    probeLlamaServer: async () => ({ ok: false, output: 'Vulkan DLL missing', code: 1 }),
+  });
+
+  await assert.rejects(installer.start(['llama']), /探活失败：Vulkan DLL missing/);
+  assert.equal(installer.phase, 'error');
+  assert.equal(installer.status().components.find((c) => c.id === 'llama')?.present, false);
+  assert.equal(fs.existsSync(path.join(locations.userRoot, 'llama/bin/llama-server.exe')), false);
+  assert.equal(fs.existsSync(path.join(locations.userRoot, '.runtime.json')), false);
+  await fsp.rm(base, { recursive: true, force: true });
+}
+
 const tests: [string, () => Promise<void>][] = [
   ['manifest', testManifest],
   ['resolution', testResolution],
@@ -309,6 +347,7 @@ const tests: [string, () => Promise<void>][] = [
   ['mirror + hash failure', testMirrorAndHashFailure],
   ['pause', testPause],
   ['installer', testInstallerWithFakeFetch],
+  ['installer probe failure', testInstallerRejectsFailedLlamaProbe],
 ];
 
 let failed = 0;

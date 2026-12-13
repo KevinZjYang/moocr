@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runBatch, PROMPTS, DEFAULT_MAX_TOKENS, type PageResult, type TaskKind } from '../../core/src/pipeline.ts';
 import { startServer, stopServer, resolvePaths, isHealthy } from '../../inference/src/server.ts';
 
@@ -23,7 +24,7 @@ const PRESETS: Record<string, number> = {
   extreme: 12288,
 };
 
-interface Args {
+export interface Args {
   inputs: string[];
   task: TaskKind;
   preset: string;
@@ -57,7 +58,15 @@ function usage(): string {
 `;
 }
 
-function parseArgs(argv: string[]): Args {
+function positiveInteger(option: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${option} 必须是大于 0 的整数`);
+  }
+  return value;
+}
+
+export function parseArgs(argv: string[]): Args {
   const a: Args = {
     inputs: [],
     task: 'document',
@@ -93,7 +102,7 @@ function parseArgs(argv: string[]): Args {
         a.preset = val();
         break;
       case '--max-tokens':
-        a.maxTokens = Number(val());
+        a.maxTokens = positiveInteger(k, val());
         break;
       case '--out':
         a.out = val();
@@ -105,11 +114,13 @@ function parseArgs(argv: string[]): Args {
         a.attach = val();
         break;
       case '--parallel':
-        a.parallel = Math.max(1, Number(val()));
+        a.parallel = positiveInteger(k, val());
         break;
-      case '--port':
-        a.port = Number(val());
+      case '--port': {
+        a.port = positiveInteger(k, val());
+        if (a.port > 65_535) throw new Error('--port 必须在 1 到 65535 之间');
         break;
+      }
       case '--quiet':
         a.quiet = true;
         break;
@@ -121,6 +132,28 @@ function parseArgs(argv: string[]): Args {
   if (a.inputs.length === 0) throw new Error('至少需要一个输入文件或目录');
   if (!(a.preset in PRESETS)) throw new Error(`未知预设: ${a.preset}（可选 ${Object.keys(PRESETS).join('/')}）`);
   return a;
+}
+
+/** 为同一输出目录里的同名输入分配稳定且可辨认的不同文件名。 */
+export function allocateOutputStems(files: string[]): string[] {
+  const rawStems = files.map((file) => path.basename(file, path.extname(file)).replace(/[\\/:*?"<>|]/g, '_') || 'image');
+  const counts = new Map<string, number>();
+  for (const stem of rawStems) {
+    const key = stem.toLocaleLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  const used = new Set<string>();
+  return files.map((file, index) => {
+    const stem = rawStems[index];
+    const parent = path.basename(path.dirname(file)).replace(/[\\/:*?"<>|]/g, '_');
+    const base = (counts.get(stem.toLocaleLowerCase()) ?? 0) > 1 && parent ? `${stem}-${parent}` : stem;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate.toLocaleLowerCase())) candidate = `${base}-${suffix++}`;
+    used.add(candidate.toLocaleLowerCase());
+    return candidate;
+  });
 }
 
 /** 从 cwd 向上找到含 resources/models 的项目根 */
@@ -161,6 +194,7 @@ async function main(): Promise<void> {
   const files: string[] = [];
   for (const input of args.inputs) collectImages(path.resolve(input), files);
   if (files.length === 0) throw new Error('输入中没有可识别的图片文件');
+  const outputStems = allocateOutputStems(files);
 
   const imageMaxTokens = PRESETS[args.preset];
   const maxTokens = args.maxTokens ?? DEFAULT_MAX_TOKENS[args.task];
@@ -201,7 +235,7 @@ async function main(): Promise<void> {
     args.parallel,
     (r, i) => {
       done++;
-      const name = path.basename(r.file);
+      const name = path.relative(process.cwd(), r.file) || path.basename(r.file);
       if ('error' in r) {
         log(`[${done}/${files.length}] ${name} 失败: ${r.error}`);
       } else {
@@ -217,14 +251,17 @@ async function main(): Promise<void> {
   const totalMs = Date.now() - t0;
 
   // 落盘
-  for (const r of results) {
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
     // 被取消时尾部是空槽（runBatch 的 shouldStop 只影响是否派新页）
     if (!r || 'error' in r) continue;
-    const base = path.basename(r.file, path.extname(r.file));
+    const base = outputStems[i] ?? path.basename(r.file, path.extname(r.file));
     const dir = outDir ?? path.dirname(path.resolve(r.file));
     if (args.out === '-') {
       process.stdout.write(
-        files.length > 1 ? `\n===== ${path.basename(r.file)} =====\n${r.markdown}\n` : `${r.markdown}\n`
+        files.length > 1
+          ? `\n===== ${path.relative(process.cwd(), r.file) || path.basename(r.file)} =====\n${r.markdown}\n`
+          : `${r.markdown}\n`
       );
     } else {
       await fsp.writeFile(path.join(dir, `${base}.md`), r.markdown, 'utf8');
@@ -263,7 +300,9 @@ async function main(): Promise<void> {
   if (failed > 0) process.exitCode = 1;
 }
 
-main().catch((e) => {
-  process.stderr.write(`错误: ${(e as Error).message}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => {
+    process.stderr.write(`错误: ${(e as Error).message}\n`);
+    process.exit(1);
+  });
+}

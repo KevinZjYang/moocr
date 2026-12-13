@@ -45,6 +45,8 @@ export interface InstallerOptions {
   platform?: string;
   arch?: string;
   fetchImpl?: FetchLike;
+  extractLlamaBin?: typeof extractLlamaBin;
+  probeLlamaServer?: typeof probeLlamaServer;
   onProgress?: (p: DownloadProgress) => void;
   onStatus?: (s: RuntimeStatus) => void;
   log?: (line: string) => void;
@@ -201,15 +203,29 @@ export function createRuntimeInstaller(opts: InstallerOptions): RuntimeInstaller
     });
 
     const binDir = llamaBinDirOf(loc.userRoot);
-    await extractLlamaBin(zip, binDir, { tmpRoot: loc.userRoot, platform });
-    await fsp.rm(zip, { force: true }).catch(() => {});
+    const stagedBinDir = path.join(loc.userRoot, `.llama-install-${process.pid}-${Date.now()}`);
+    try {
+      await (opts.extractLlamaBin ?? extractLlamaBin)(zip, stagedBinDir, {
+        tmpRoot: loc.userRoot,
+        platform,
+      });
 
-    const exe = path.join(binDir, serverName(platform));
-    const probe = await probeLlamaServer(exe, { cwd: binDir });
-    if (!probe.ok) {
-      log(`llama-server 探活失败：${probe.output.slice(0, 500) || `exit ${probe.code}`}`);
-    } else {
+      // 先在暂存目录探活；探活不通过时，不能让 resolver 把坏运行时当成 ready。
+      const exe = path.join(stagedBinDir, serverName(platform));
+      const probe = await (opts.probeLlamaServer ?? probeLlamaServer)(exe, { cwd: stagedBinDir });
+      if (!probe.ok) {
+        const detail = probe.output.slice(0, 500) || `exit ${probe.code ?? 'unknown'}`;
+        throw new Error(`llama-server 探活失败：${detail}`);
+      }
       log('llama-server 探活通过');
+
+      await fsp.rm(binDir, { recursive: true, force: true });
+      await fsp.mkdir(path.dirname(binDir), { recursive: true });
+      await fsp.rename(stagedBinDir, binDir);
+      await fsp.rm(zip, { force: true }).catch(() => {});
+    } catch (e) {
+      await fsp.rm(stagedBinDir, { recursive: true, force: true }).catch(() => {});
+      throw e;
     }
 
     await writeState({ llama: { version: manifest.llama.version, installedAt: new Date().toISOString() } });

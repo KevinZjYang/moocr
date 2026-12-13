@@ -1110,7 +1110,7 @@ export default function App(): JSX.Element {
             // 文本层整页结果也进缓存（G15）：重跑同一页时连组装与解析都省掉。
             // 但「重跑」要真的重算，所以 force 时跳过这一层缓存 —— 否则用户点重跑
             // 拿到的是上次那份一模一样的结果，界面上什么都不会变。
-            const fingerprint = textLayerFingerprint({ pageText, crops, preset: cropPreset });
+            const fingerprint = await textLayerFingerprint({ pageText, crops, preset: cropPreset });
             const hit = force ? null : ((await api.cacheGet(fingerprint)) as PageResult | null);
             if (hit?.markdown) {
               settled.add(t.key);

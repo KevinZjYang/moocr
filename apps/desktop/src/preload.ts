@@ -82,7 +82,14 @@ export interface Api {
   identifyCancel(): Promise<{ ok: boolean }>;
   export(req: {
     format: 'md' | 'html' | 'docx' | 'xlsx' | 'csv';
-    pages: { label: string; markdown: string; pageNo?: number; structure?: PageStructure }[];
+    pages: {
+      label: string;
+      markdown: string;
+      pageNo?: number;
+      structure?: PageStructure;
+      groupId?: string;
+      sourceName?: string;
+    }[];
     defaultName?: string;
     /** keep = 保留原分页；merge（默认）= 跨页续接 */
     pageMode?: 'merge' | 'keep';
