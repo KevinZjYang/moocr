@@ -2,7 +2,9 @@
 
 本文件是 moocr 的**功能地基**：所有功能取舍以本报告的实测数据为准，不以模型卡宣传为准。
 测试环境：AMD Ryzen 5 5600X / 64 GB DDR4-3066 / **Intel Arc A770 16 GB**（Vulkan 32.0.101.9150）。
-运行时：llama.cpp **b12110**（`llama-b12110-bin-win-vulkan-x64`）+ `Xiaomi-OCR-0.Q4_K_M.gguf`(529,297,664 B) + `Xiaomi-OCR-0.mmproj-bf16.gguf`(207,346,624 B)。
+运行时：llama.cpp **b13368**（`llama-b13368-bin-win-vulkan-x64`）+ `Xiaomi-OCR-0.Q4_K_M.gguf`(547,314,592 B，上游 2025-12 重新转换的那份) + `Xiaomi-OCR-0.mmproj-bf16.gguf`(207,346,624 B)。
+
+> 下表的实测数据来自旧组合（b12110 + 529 MB 权重）。0.5.0 换成 b13368 + 新权重后，用同一套 13 用例复核过：失败用例、结构检查、参照准确率均值（82.8%）、整页耗时（6.83 → 6.89 s）、decode（167.9 → 167.4 tok/s）、最大重复率（0.1566）都一致，逐用例输出几乎逐字相同。
 全部测试 `temperature=0, seed=42`，显存占用约 4.16 GB。
 
 > 口径声明：官方 fixtures 取自 arXiv 论文页，训练语料可能覆盖，**绝对准确率应视为上界**。
@@ -238,7 +240,7 @@ token 从 2366 涨到 9142（×3.86），prefill 从 2.29 s 涨到 27.67 s（×1
 
 ```bash
 # 1) 资产（已落盘）
-bash scripts/m0-fetch.sh                       # llama.cpp b12110 + Q4_K_M + mmproj + 官方 fixtures
+bash scripts/m0-fetch.sh                       # llama.cpp b13368 + Q4_K_M + mmproj + 官方 fixtures
 python scripts/m0-make-fixtures.py             # 多语言/竖排/表格/公式
 python scripts/m0-make-fixtures2.py            # 合并单元格/双栏/混排/大字号韩语
 python scripts/m0-make-nonce.py                # 随机汉字 / 随机字母码（防先验作弊）

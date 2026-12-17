@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "llama": {
-    "version": "b12110",
+    "version": "b13368",
     "archives": {
       "win32-x64": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-vulkan-x64.zip",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip",
         "mirrors": [],
-        "bytes": 37661146,
-        "sha256": "9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f"
+        "bytes": 30696248,
+        "sha256": "77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07"
       }
     }
   },
@@ -16,11 +16,12 @@
       "id": "model",
       "label": "Xiaomi-OCR-0 Q4_K_M",
       "file": "Xiaomi-OCR-0.Q4_K_M.gguf",
-      "bytes": 529297664,
-      "sha256": "1e497ff06b91a3d822c543066df3e9ef69c62c5423be09d739dfa1db55630d3a",
-      "url": "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q4_K_M.gguf",
+      "bytes": 547314592,
+      "sha256": "16bcfbc24ae5e4d7d095da8b0dabe384a43c1f60a4904510f7a23ee9264e0534",
+      "url": "https://dl.yiun.top/r/moocr-model-v2",
       "mirrors": [
-        "https://hf-mirror.com/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q4_K_M.gguf"
+        "https://hf-mirror.com/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q4_K_M.gguf",
+        "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q4_K_M.gguf"
       ]
     },
     {
@@ -29,9 +30,10 @@
       "file": "Xiaomi-OCR-0.mmproj-bf16.gguf",
       "bytes": 207346624,
       "sha256": "634d6bc95781ebf4a3f06570a59859fa5082d488db540fd474bc6b4061aec90e",
-      "url": "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.mmproj-bf16.gguf",
+      "url": "https://dl.yiun.top/r/moocr-mmproj",
       "mirrors": [
-        "https://hf-mirror.com/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.mmproj-bf16.gguf"
+        "https://hf-mirror.com/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.mmproj-bf16.gguf",
+        "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.mmproj-bf16.gguf"
       ]
     }
   ],
@@ -39,5 +41,5 @@
     "name": "Apache-2.0",
     "url": "https://huggingface.co/xiaomi-research/Xiaomi-OCR-0"
   },
-  "totalBytes": 736644288
+  "totalBytes": 754661216
 }

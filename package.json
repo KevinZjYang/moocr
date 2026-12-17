@@ -1,6 +1,6 @@
 {
   "name": "moocr",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "本地运行的 OCR 桌面工具：图像 / PDF → Markdown，表格转 HTML、公式转 Word 公式，基于 Xiaomi-OCR-0 与 llama.cpp Vulkan 后端。",
@@ -23,6 +23,10 @@
     "fetch": "node scripts/fetch.mjs",
     "pack": "npm run typecheck && npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win nsis",
     "runtime:manifest": "node scripts/make-runtime-manifest.mjs",
+    "hub:release": "node scripts/hub.mjs release",
+    "hub:weights": "node scripts/hub.mjs weights",
+    "hub:verify": "node scripts/hub.mjs verify",
+    "weights:audit": "node scripts/weights-audit.mjs",
     "verify:assets": "node scripts/verify-assets.mjs",
     "pack:dir": "npm run typecheck && npm run verify:assets && npm run build:main && npm run build:renderer && electron-builder --win --dir"
   },

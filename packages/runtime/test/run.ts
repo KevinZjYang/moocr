@@ -338,13 +338,83 @@ async function testInstallerRejectsFailedLlamaProbe(): Promise<void> {
   await fsp.rm(base, { recursive: true, force: true });
 }
 
+/**
+ * 随包发出的清单必须是「下载中心优先 + 两个公共镜像兜底」。
+ *
+ * 这条断言的意义不在格式，而在于这几件事必须是同一份事实：应用内下载顺序、下载中心条目的
+ * slug（`scripts/hub.mjs` 从这里的 url 派生，不再另存一份映射）、以及用户看到的来源。
+ * 任何一处改了忘了改另一处，表现都是「模型下载 404」，只有真机点一次才会发现。
+ */
+async function testShippedManifestSources(): Promise<void> {
+  const manifest = parseManifest(
+    JSON.parse(fs.readFileSync(path.join(ROOT, 'packages/runtime/runtime-manifest.json'), 'utf8'))
+  );
+  const slugs = new Set<string>();
+  for (const model of manifest.models) {
+    assert.match(model.url, /^https:\/\/dl\.yiun\.top\/r\/[a-z0-9][a-z0-9._-]*$/, `${model.id} 的首选来源应是下载中心条目`);
+    const slug = model.url.split('/').pop() as string;
+    // 换权重时的约定：新建带版本后缀的条目（旧条目留着供旧版本客户端继续下载）
+    assert.match(slug, new RegExp(`^moocr-${model.id}(-v[0-9]+)?$`), `${model.id} 的条目 slug 应与模型 id 对应`);
+    assert.ok(!slugs.has(slug), `${model.id} 的条目 slug 与其他模型重复：${slug}`);
+    slugs.add(slug);
+    assert.ok(model.mirrors && model.mirrors.length >= 2, `${model.id} 至少要保留两个公共镜像`);
+    for (const url of model.mirrors) assert.match(url, /^https:\/\//, `${model.id} 的镜像必须是 https`);
+    assert.ok(
+      model.mirrors.some((u) => u.includes('huggingface.co')),
+      `${model.id} 少了 Hugging Face 原地址兜底`
+    );
+    assert.ok(
+      model.mirrors.some((u) => u.includes('hf-mirror.com')),
+      `${model.id} 少了 hf-mirror 兜底`
+    );
+  }
+  assert.equal(slugs.size, manifest.models.length, '每个模型的条目 slug 必须互不相同');
+}
+
+/**
+ * 内容与清单不符的源不再重试。
+ *
+ * 上游会把权重文件换掉（Q4_K_M 被换过），这时镜像能连通、也能下完，但字节不是清单里那份。
+ * 早先的实现会对同一个 URL 重试 2 次 × 3 轮，用户白下几百 MB 才看到失败；现在只试一次就换源。
+ */
+async function testContentMismatchDoesNotRetry(): Promise<void> {
+  const good = Buffer.from('the-right-bytes');
+  const bad = Buffer.alloc(good.length, 0x21);
+  let badHits = 0;
+  let goodHits = 0;
+  const srv = await serve((req, res) => {
+    const body = req.url?.startsWith('/bad') ? bad : good;
+    if (req.url?.startsWith('/bad')) badHits += 1;
+    else goodHits += 1;
+    res.writeHead(200, { 'content-length': body.length });
+    res.end(body);
+  });
+  const dir = tmpDir('mismatch');
+  const dest = path.join(dir, 'm.bin');
+  await downloadFile({
+    url: `${srv.url}/bad`,
+    mirrors: [`${srv.url}/good`],
+    dest,
+    bytes: good.length,
+    sha256: sha(good),
+    idleTimeoutMs: 5000,
+  });
+  assert.deepEqual(fs.readFileSync(dest), good, '应当换成能给出正确字节的源');
+  assert.equal(badHits, 1, `内容不符的源只该试一次，实际 ${badHits} 次`);
+  assert.equal(goodHits, 1, '正确的源应当一次成功');
+  await srv.close();
+  await fsp.rm(dir, { recursive: true, force: true });
+}
+
 const tests: [string, () => Promise<void>][] = [
   ['manifest', testManifest],
+  ['shipped manifest sources', testShippedManifestSources],
   ['resolution', testResolution],
   ['verify', testVerify],
   ['download resume', testDownloadResume],
   ['download 200 fallback', testDownloadIgnoresRange],
   ['mirror + hash failure', testMirrorAndHashFailure],
+  ['content mismatch no retry', testContentMismatchDoesNotRetry],
   ['pause', testPause],
   ['installer', testInstallerWithFakeFetch],
   ['installer probe failure', testInstallerRejectsFailedLlamaProbe],
