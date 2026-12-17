@@ -6,7 +6,7 @@
 
 硬件不绑定 Intel：**任何有可用 Vulkan 驱动的显卡**都能跑 —— Intel（Arc / 核显）、AMD、NVIDIA 走同一份 Vulkan 后端。原生 PDF 还可以切到**文本层快速模式**：正文本地读出来，不经过模型。
 
-> **下载**：安装包与权重都放在自建下载中心 [dl.yiun.top](https://dl.yiun.top/u/moocr/stable)，[Releases](https://github.com/KevinZjYang/moocr/releases) 是同一份文件的备份。`moocr-0.4.1-setup-x64.exe` 内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传；下载中心优先，Hugging Face / hf-mirror 兜底）。
+> **下载**：安装包与权重都放在自建下载中心 [dl.yiun.top](https://dl.yiun.top/u/moocr/stable)，[Releases](https://github.com/KevinZjYang/moocr/releases) 是同一份文件的备份。`moocr-0.5.0-setup-x64.exe` 内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 750 MB，支持断点续传；下载中心优先，Hugging Face / hf-mirror 兜底）。
 
 ![主界面](docs/screenshot-main.png)
 
@@ -30,7 +30,7 @@ moocr 直接输出**结构化的结果**：
 
 ## 能力（实测，不是模型卡宣传）
 
-下表的数字来自一台参考机器：**Intel Arc A770 16 GB** + llama.cpp b12110 Vulkan + Q4_K_M。显卡不限定 Intel —— AMD / NVIDIA 跑同一份 Vulkan 后端，绝对耗时与显存占用随卡不同，能力等级不变；下面「实测表现」的准确率是模型本身的性质，与显卡无关。
+下表的数字来自一台参考机器：**Intel Arc A770 16 GB** + llama.cpp b13368 Vulkan + Q4_K_M。显卡不限定 Intel —— AMD / NVIDIA 跑同一份 Vulkan 后端，绝对耗时与显存占用随卡不同，能力等级不变；下面「实测表现」的准确率是模型本身的性质，与显卡无关。
 
 | 能力 | 状态 | 实测表现 |
 |---|---|---|
@@ -65,9 +65,9 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 ## 安装（Windows）
 
-从下载中心取固定地址 `https://dl.yiun.top/u/moocr/stable`（始终指向当前版本主文件，也就是 `moocr-0.4.1-setup-x64.exe`），或从 [Releases](https://github.com/KevinZjYang/moocr/releases) 下载同一个文件。双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
+从下载中心取固定地址 `https://dl.yiun.top/u/moocr/stable`（始终指向当前版本主文件，也就是 `moocr-0.5.0-setup-x64.exe`），或从 [Releases](https://github.com/KevinZjYang/moocr/releases) 下载同一个文件。双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
 
-1. 点「一键下载」——llama.cpp 运行时已在安装包里，这里只下两个模型文件（529 MB + 207 MB）；
+1. 点「一键下载」——llama.cpp 运行时已在安装包里，这里只下两个模型文件（547 MB + 207 MB）；
 2. 下载完自动校验 sha256、解压、预热模型，状态变绿即可识别；
 3. 已有 gguf 的话可以「导入本地文件」，不必重新下载。
 
@@ -83,7 +83,7 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 | 显卡 | **有可用 Vulkan 驱动的显卡即可**：Intel（Arc / 核显）、AMD、NVIDIA 都行，驱动装好一般就有 |
 | 显存 | Q4_K_M 约 4 GB 起；并发 4 时约 8 GB |
 | 内存 | 8 GB 以上 |
-| 磁盘 | 安装约 400 MB + 权重 702 MB |
+| 磁盘 | 安装约 400 MB + 权重 754 MB |
 
 没有 Vulkan 驱动时安装与下载都正常，但模型起不来：下载完成后会先跑一次 `llama-server --version` 探活，把「DLL 缺失 / Vulkan 驱动不对」在下载阶段就报出来，而不是等到识别时超时。安装包没带 CPU 后端——能跑但整页要一分多钟，不如直接用有显卡的机器。
 
@@ -93,7 +93,7 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 ```bash
 npm install
-npm run fetch   # 下载 llama.cpp 运行时 + 模型权重，约 700 MB
+npm run fetch   # 下载 llama.cpp 运行时 + 模型权重，约 780 MB
 npm start
 ```
 

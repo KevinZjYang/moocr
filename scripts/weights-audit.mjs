@@ -153,9 +153,11 @@ async function fetchCandidate(model, upstreamSha) {
 
 function serverExe() {
   const name = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
-  const local = path.join(ROOT, 'resources/llama/bin', name);
+  // 允许指定别的运行时：对比权重时要固定同一个运行时，对比运行时时又要固定同一份权重
+  const custom = argValue('--llama-bin');
+  const local = custom ? path.resolve(custom) : path.join(ROOT, 'resources/llama/bin', name);
   if (fs.existsSync(local)) return local;
-  die(`找不到 ${local}；先跑 npm run fetch 或者用 npm start 跑过一次。`);
+  die(`找不到 ${local}；先跑 npm run fetch 或者用 npm start 跑过一次（也可以 --llama-bin 指定）。`);
 }
 
 function portInUse(p) {

@@ -14,7 +14,8 @@ source: feat/hub-distribution
 - 权重与安装包的客户端来源改成自建下载中心：`runtime-manifest.json` 的两个模型 `url` 指向 `https://dl.yiun.top/r/moocr-model|mmproj`，两个公共镜像留作兜底；`download.ts` 只在「内容与清单不符」时不再重试同一源（`ContentMismatchError`），网络错误的重试策略不变。
 - 更新检查改成双通道：先读 `https://dl.yiun.top/u/moocr/stable/manifest.json`（8 秒超时），成功即短路，404 / 网络失败 / 非 JSON 才回退 `api.github.com`；`UpdateInfo` 增加 `source: 'hub' | 'github'`，界面按来源显示「下载中心 / GitHub」；相对资产地址补成绝对，两条路都失败时把两边原因一起报出来。
 - 新增 `scripts/hub.mjs` 与 `npm run hub:release|weights|verify`：安装包走 Release 渠道发布（草稿 → 流式上传带 SHA-256 → 原子发布）；权重走下载条目（VPS 本地备份 + 钉住哈希的原地址兜底，上游换文件时自动改成本机文件上传）；`verify` 只读校验双源哈希、`content-length`、Range 与 `--deep` 的逐字节比对，并与 GitHub 最新 tag 比对漂移。
-- 已真实发布到 `dl.yiun.top`：`moocr` 项目 `stable` 渠道 = 0.4.1 安装包（release id=2、asset id=4）；两个权重条目 `moocr-model`（asset 5，本机上传）与 `moocr-mmproj`（asset 6，VPS 抓取）。
+- 已真实发布到 `dl.yiun.top`：`moocr` 项目 `stable` 渠道现在是 **0.5.0**（release id=3、asset id=8，125.8 MB，`sha256:cf659794…`），0.4.1 的记录仍在下架前的历史里；权重条目为 `moocr-model-v2`（新权重，asset 7）、`moocr-mmproj`（asset 6）；旧条目 `moocr-model`（asset 5）保留旧字节供 0.4.x 客户端使用。
+- 0.5.0 同时把 llama.cpp 升级到 `b13368`、权重对齐上游当前版本（详见 S2.7），安装包内置新运行时。
 - 文档：README 的安装 / 联网 / 检查更新说明，新增 `docs/hub-publish.md`（发版清单、凭据、排障）。
 - 上游漂移链路：判据抽到 `scripts/lib/weights-drift.mjs`（HF API 的 `lfs.oid` 权威比对，回退 HEAD 比大小，判不出就说判不出）；`hub:release` 在发版前阻断级检查（`--allow-drift` 绕过）；新增 `npm run weights:audit`（检测 / `--evaluate` 下载候选双跑 `m0-bench --quick` 对比 / `--apply` 换文件+改清单+新 slug 上传）。权重条目的 slug 改为从清单的 url 派生，换文件只需改清单一处。
 
@@ -33,6 +34,9 @@ source: feat/hub-distribution
 - 漂移链路：`npm run weights:audit` 真实网络下判出 `model` DRIFT（HF 的 sha256 `16bcfbc2…` vs 清单 `1e497ff0…`，547,314,592 vs 529,297,664）、`mmproj` OK；`hub:release` 不加 `--allow-drift` 时被拦下并 exit 1，`--dry-run` 仍零请求。
 - 候选评估真跑：下载 522.0 MB、sha256 与 HF 声明一致；当前权重基准 13 例全过（整页 6.84–12.88 s、decode 142–174 tok/s、准确率 74.6%–100%）；候选 `llama-server` 加载失败于 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`，脚本据此给出「不可换」结论。**决定：保持钉住当前权重，hub 不动。**
 - 认可链路：没有评估留痕时 `npm run weights:audit -- --accept` 拒绝并 exit 1；跑过一次 `--evaluate`（留下同一上游 sha 的结论）后写档成功，`npm run hub:release` 显示 `DRIFT(已认可)` 并继续走到发版步骤（仅因缺少 Token 停下）。
+- 运行时升级：下载 `b13368` 压缩包（30,696,248 字节，`77549767…`，`--version` 报 `1.2.0-dev (build 13368)`）后实测**同时加载**当前权重与上游新权重；`npm run verify:assets` 与 `npm run pack` 均通过。
+- 权重切换（同运行时 `b13368`）：13 用例全过、结构检查全过、准确率均值 82.8% → 82.8%、整页 6.83 → 6.89 s、decode 167.9 → 167.4 tok/s、最大重复率 0.1566 → 0.1566。`--apply` 写入 `moocr-model-v2` 条目（asset 7）并更新清单（`totalBytes` 754,661,216）。
+- 0.5.0 发布：`hub:release` → release id=3 / asset id=8；`hub:verify -- --deep` **16 通过 / 0 失败**（本项目 2 MB 逐字节比对、Range 206、安装包 sha256 对账全部通过，GitHub 匿名 403 导致漂移比对 SKIP）；真实 `checkForUpdate('0.4.1')` → `{version:'0.5.0', source:'hub', digest:'sha256:cf659794…'}`。
 
 ## [S1] Problem
 
@@ -165,12 +169,27 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 
 **切换时的兼容约定**：新字节建**新 slug**（`moocr-<id>-v2`、`-v3`…），旧条目保留旧字节，仍钉着旧哈希的老版本客户端还能从下载中心拿到它；新版本清单指向新 slug。因此 `runtime-manifest.json` 是 slug 的唯一事实来源，`hub.mjs` 用 `slugOf(model.url)` 派生，不再另存一份映射。
 
+### S2.7 运行时与权重一起对齐上游（0.5.0）
+
+上游把 `Q4_K_M` 重新转换过（320 → 299 个张量，`size_label` 752M → 773M），旧运行时 `b12110` 加载它会报
+`check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`。于是「跟不跟上游」变成两件事一起办：**升级运行时** + **换权重**，而且必须分别验证。
+
+1. **运行时**：最新 nightly `b13368`（`llama-b13368-bin-win-vulkan-x64.zip`，30,696,248 字节 / `77549767…`）。实测它能加载**两份**权重——既读得动新文件，也对旧文件向后兼容，所以升级本身不破坏现有安装。清单 `llama.version`、`url`、`bytes`、`sha256` 同步更新；`resources/llama/bin` 换成同一份二进制（打包时随安装包发出）。
+2. **权重**：固定同一运行时（`b13368`）再比新旧权重，避免「运行时换了 + 权重换了」把两个变量混在一起。对比结果：13 个用例全过、结构检查全过、参照准确率均值 82.8% = 82.8%、整页 6.83 → 6.89 s、decode 167.9 → 167.4 tok/s、最大重复率 0.1566 相同，逐用例输出几乎逐字相同（仅 `lang-ko` 少 4 个字符）。结论「可比」，因此换。
+3. **换的方式**：`weights:audit -- --apply` 完成三步——本地文件替换（旧文件备份到 `<models>/.upstream/old-<sha12>/`）、清单重算（`547,314,592` / `16bcfbc2…` / 条目改为 `moocr-model-v2` / `totalBytes` 754,661,216）、下载中心建新条目并上传。旧条目 `moocr-model` 保留旧字节，0.4.x 客户端仍可下载。
+4. **代价**：权重换了就必须发新版本，且已安装用户要重下一次 547 MB（文件本身就变了，旧文件不会被复用）。因此 0.5.0 同时带上了「下载中心优先」的清单，重新下载走 hub，比原来走 HF 快得多。
+
+### S2.8 「一个运行时、两份权重」的对照方法
+
+`weights:audit` 加 `--llama-bin <exe>`：对比权重时固定运行时，对比运行时时固定权重，一次只动一个变量。
+否则「新组合比旧组合好」可能只是运行时带来的，换完权重才发现跟运行时无关。
+
 ## [S3] Out of Scope
 
 - 不改 llama.cpp 归档来源（仍是 GitHub release 直链；需要时后续在清单里加下载中心镜像）。
-- **不为跟进新权重而升级 llama.cpp 运行时**：新 Q4_K_M 需要当前运行时没有的张量，升级运行时是另一个量级的改动（要重跑全部基准与打包验证），本次只把「怎么发现、怎么评估」做出来。
 - 不做远程运行时清单覆盖：清单仍随包发布，权重 URL 变更需要发版。
-- 不自动切换权重：`--apply` 需要人显式执行（它会改变所有新用户下载的内容并强制一次发版）。
+- 不自动切换权重或运行时：`--apply` / 换二进制都需要人显式执行（它们会改变所有用户下载的内容并强制一次发版）。
+- 不保证旧版本客户端的权重复用：权重文件换了，0.4.x 用户升级到 0.5.0 后必须重下 547 MB。
 - 不引入 `electron-updater` / 增量更新；安装包仍是全量 NSIS。
 - 不改下载中心服务端代码（`links:write` Token 与 `import-url` 由用户已完成的上游改动提供）。
 - 不自动化下载中心的管理页操作：创建项目、签发 Token 仍是人在管理页做一次。
@@ -195,6 +214,9 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - [x] T15: `docs/hub-publish.md` 与 README 补「上游换文件怎么办」 — acceptance: 文档命令与实现一致
 - [x] T16: 认可机制与评估加固（`upstream-ack.json` 按上游 sha256、`--accept`；端口默认 8099 且占用即报错；结果文件按模型命名 + 跑前删旧 JSON；mmproj 漂移时配对正确） — acceptance: 记档后 `hub:release` 显示 `DRIFT(已认可)` 并放行；上游换新 sha 时重新阻断；`npm test` 不再硬编码条目 slug
 - [x] T17: 认可必须有证据（`.weights-audit/candidate-verdict-<id>.json` 记同一上游 sha）+ 评估留痕与「大文件目录」分开（留痕放仓库内，不随 `--local-dir` 漂移） — acceptance: 未评估过时 `--accept` 拒绝并 exit 1；评估留痕存在时同一命令成功写档
+- [x] T18: 升级 llama.cpp 到 `b13368`（清单 + `resources/llama/bin` + `--llama-bin` 支持） — acceptance: 新运行时可加载两份权重；`npm run verify:assets` 与 `npm run pack` 通过
+- [x] T19: 同运行时下对比新旧权重并切换 — acceptance: 13 用例结构检查全过、准确率均值持平、耗时/吞吐/重复率无退化；`weights:audit -- --apply` 生成 `moocr-model-v2` 条目并更新清单
+- [x] T20: 打包并发布 0.5.0 — acceptance: `hub:release` 建 release id=3 / asset id=8；`hub:verify -- --deep` 16 项全过；真实 `checkForUpdate('0.4.1')` 返回 `0.5.0 / source=hub` 且 digest 与本地安装包一致
 
 ## Journey log
 
@@ -207,3 +229,5 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - 对照基准本身跑通了（当前权重）：13 个用例全过，整页 6.84–12.88 s、decode 142–174 tok/s、参照准确率 74.6%–100%、重复率最大 0.177（dense-equations 与 handwrite-formula 两例 REPEAT）。这组数字是以后判断「新文件是否值得跟进」的基线。
 - 第二轮独立审查（针对漂移链路）抓到 1 条 critical + 5 条 major，都已修：① `packages/runtime/test/run.ts` 仍硬编码 `['moocr-mmproj','moocr-model']`，一旦 `--apply` 换成 `-v2` 测试必红——改成「slug 与模型 id 对应 + 互不重复」；② 发版闸没有认可记忆，永久漂移会让每次发版都要 `--allow-drift`，加入 `upstream-ack.json`；③ `m0-bench` 非零退出时仍会读上一轮的结果文件，改成跑前删、非零即失败；④ 基准端口默认 8090 与应用 sidecar 撞车，改 8099 并在启动前探测占用；⑤ 候选下载在「上游没给 sha」时会把 `sha !== undefined` 判成漂移，白下 500 MB，改为仅在有力证据时严格比对；⑥ mmproj 漂移时把候选当主模型配上旧 mmproj，测的是另一个组合，改为按漂移对象换位。另修：`HF API` 拿不到时回退比大小、`--apply` 打印旧条目名时已被覆盖、路径只取 basename、`main()` 补 catch。
 - 因为评估结论是「不可换」，用 `--accept` 把这次漂移记进 `packages/runtime/upstream-ack.json`（备注写明缺的张量与待升级的运行时）。于是发版不再被同一个上游 sha 反复拦，但上游再换文件时会重新阻断。
+- 用户随后决定「一起做完再发 0.5.0」：升级运行时 + 换权重 + 发布一次完成。执行的顺序反过来印证了 S2.8 的价值——先确认 `b13368` 能读**两份**权重（向后兼容），再固定 `b13368` 比新旧权重，才敢在同一次发版里动两个变量。切完后 `upstream-ack.json` 失效（清单已与上游一致），删掉它，漂移判据恢复为 `OK`。
+- 发版闸在 0.5.0 上是 `OK / OK`：清单已指向 HF 当前那份，所以不需要 `--allow-drift`。这也是「跟上上游」带来的额外好处：闸门回到安静状态。

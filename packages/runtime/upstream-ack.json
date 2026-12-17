@@ -1,9 +1,0 @@
-{
-  "model": {
-    "upstreamSha256": "16bcfbc24ae5e4d7d095da8b0dabe384a43c1f60a4904510f7a23ee9264e0534",
-    "upstreamBytes": 547314592,
-    "acceptedAt": "2026-12-17T18:52:14.045Z",
-    "evaluatedAs": "unloadable",
-    "note": "候选在当前运行时加载失败，决定不跟随"
-  }
-}
