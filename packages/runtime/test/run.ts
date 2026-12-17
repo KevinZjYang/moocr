@@ -341,9 +341,9 @@ async function testInstallerRejectsFailedLlamaProbe(): Promise<void> {
 /**
  * 随包发出的清单必须是「下载中心优先 + 两个公共镜像兜底」。
  *
- * 这条断言的意义不在格式，而在于这三件事必须是同一份事实：应用内下载顺序、
- * `scripts/hub.mjs` 建的条目 slug、以及用户看到的来源。任何一处改了忘了改另一处，
- * 表现都是「模型下载 404」，只有真机点一次才会发现。
+ * 这条断言的意义不在格式，而在于这几件事必须是同一份事实：应用内下载顺序、下载中心条目的
+ * slug（`scripts/hub.mjs` 从这里的 url 派生，不再另存一份映射）、以及用户看到的来源。
+ * 任何一处改了忘了改另一处，表现都是「模型下载 404」，只有真机点一次才会发现。
  */
 async function testShippedManifestSources(): Promise<void> {
   const manifest = parseManifest(
@@ -352,6 +352,11 @@ async function testShippedManifestSources(): Promise<void> {
   const slugs = new Set<string>();
   for (const model of manifest.models) {
     assert.match(model.url, /^https:\/\/dl\.yiun\.top\/r\/[a-z0-9][a-z0-9._-]*$/, `${model.id} 的首选来源应是下载中心条目`);
+    const slug = model.url.split('/').pop() as string;
+    // 换权重时的约定：新建带版本后缀的条目（旧条目留着供旧版本客户端继续下载）
+    assert.match(slug, new RegExp(`^moocr-${model.id}(-v[0-9]+)?$`), `${model.id} 的条目 slug 应与模型 id 对应`);
+    assert.ok(!slugs.has(slug), `${model.id} 的条目 slug 与其他模型重复：${slug}`);
+    slugs.add(slug);
     assert.ok(model.mirrors && model.mirrors.length >= 2, `${model.id} 至少要保留两个公共镜像`);
     for (const url of model.mirrors) assert.match(url, /^https:\/\//, `${model.id} 的镜像必须是 https`);
     assert.ok(
@@ -362,9 +367,8 @@ async function testShippedManifestSources(): Promise<void> {
       model.mirrors.some((u) => u.includes('hf-mirror.com')),
       `${model.id} 少了 hf-mirror 兜底`
     );
-    slugs.add(model.url.split('/').pop() as string);
   }
-  assert.deepEqual([...slugs].sort(), ['moocr-mmproj', 'moocr-model'], '菜单里的条目 slug 与 scripts/hub.mjs 必须一致');
+  assert.deepEqual([...slugs].sort(), ['moocr-mmproj', 'moocr-model'], '条目 slug 与下载中心上已有的条目必须一致');
 }
 
 /**

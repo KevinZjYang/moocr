@@ -31,9 +31,44 @@ npm run hub:weights                             # 下载中心自己从 HF 抓�
 npm run hub:weights -- --upload                  # 明确用本机 resources/models 里的文件上传
 ```
 
-`hub:weights` 会先比对清单与上游：上游文件大小已经和清单不同（上传者换过权重）就直接用本机
+`hub:weights` 会先比对清单与上游：上游已经和清单不是同一份（上传者换过权重）就直接用本机
 文件上传并打印原因，而不是等下载中心抓完 500 MB 才因 sha256 不符失败。加 `-- --dry-run`
 只打印将建的条目与期望字节，不发请求。
+
+## 上游权重换文件了怎么办
+
+Hugging Face 上这类量化文件会被上传者原地替换，两个公共镜像会一起变，而客户端只认清单里的
+sha256。`hub:release` 因此在发版前会先查一次上游（权威判据是 HF API 给的 `lfs.oid`，也就是内容
+sha256，零下载）：
+
+```bash
+npm run hub:release
+# DRIFT 权重 model：HF 上的 sha256 是 16bcfbc2…，清单是 1e497ff0…（547314592 字节 vs 529297664）
+# OK    权重 mmproj：HF 的 lfs.sha256 与清单一致（207346624 字节）
+# 错误：上游权重已不是清单里的那一份
+```
+
+看到 `DRIFT` 就**先别发**，按下面三步走：
+
+```bash
+# 1) 只查：哪些模型漂了、为什么（零下载）
+npm run weights:audit
+
+# 2) 评估：下载候选，用当前权重与候选权重各跑一遍同一套 13 用例基准
+npm run weights:audit -- --evaluate
+
+# 3) 只有结论不是「更差」时才切：换本地文件 + 改清单 + 建新条目上传
+npm run weights:audit -- --apply
+```
+
+- 第 2 步会打印失败用例数、结构检查、参照准确率、整页耗时、decode tok/s、最大重复率的对照表，
+  结论是「更好 / 可比 / 不建议换」。候选根本加载不了时它会给出 `llama-server` 日志里的原因行
+  （例如 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`），结论直接是「不可换」——
+  那通常意味着新文件用了更新的转换格式，要先升级 llama.cpp 运行时，不是改个哈希就行。
+- 第 3 步按约定**新建带版本后缀的条目**（`moocr-model-v2`、`-v3`…），旧条目保留旧字节，仍钉着旧
+  哈希的老版本客户端还能从下载中心拿到它。清单里的条目地址因此是 slug 的唯一来源。
+- 切完必须发一次新版本（客户端清单是随包发布的）：提版本 → `npm run pack` → `npm run hub:release` → `npm run hub:verify -- --deep`。
+- 确实评估过、决定不跟随上游（例如只是上游重新转换了权重）：发版时加 `-- --allow-drift` 明确绕过闸门。
 
 ## 凭据
 

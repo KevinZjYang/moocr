@@ -19,6 +19,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { originOf, slugOf, upstreamState } from './lib/weights-drift.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = path.join(ROOT, 'packages/runtime/runtime-manifest.json');
@@ -41,8 +42,7 @@ const PROJECT = 'moocr';
 const CHANNEL = 'stable';
 const REPO = 'KevinZjYang/moocr';
 
-/** 权重条目的 slug：与 runtime-manifest.json 的 url 一一对应 */
-const SLUGS = { model: 'moocr-model', mmproj: 'moocr-mmproj' };
+/** 权重条目的标题；slug 不在这里，它只来自清单里的 url（见 lib/weights-drift.mjs 的 slugOf） */
 const TITLES = {
   model: 'Xiaomi-OCR-0 Q4_K_M 权重（moocr）',
   mmproj: 'Xiaomi-OCR-0 视觉编码器 mmproj（moocr）',
@@ -52,6 +52,7 @@ const argv = process.argv.slice(2);
 const command = argv[0] || '';
 const dryRun = argv.includes('--dry-run');
 const deep = argv.includes('--deep');
+const allowDrift = argv.includes('--allow-drift');
 const fileArg = (() => {
   const i = argv.indexOf('--file');
   if (i >= 0 && argv[i + 1]) return path.resolve(argv[i + 1]);
@@ -187,8 +188,28 @@ async function release() {
   console.log(`sha256：${sha256}`);
   console.log(`目标：${HUB}/u/${PROJECT}/${CHANNEL}`);
   if (dryRun) {
-    console.log('[dry-run] 未发送任何网络请求。');
+    console.log('[dry-run] 未发送任何网络请求（上游权重漂移检查也跳过）。');
     return;
+  }
+
+  // 发版闸：权重上游已经不是清单那一份时，新版本一装就得面对「下不下来」。
+  // 只在证据明确（sha256/大小不符）时阻断；取不到上游信息只警告，不能因为网络抖动卡住发版。
+  const manifest = await readJson(MANIFEST);
+  const drift = await driftReport(manifest.models);
+  const drifted = drift.filter((r) => r.status === 'drift');
+  for (const row of drift) {
+    const tag = row.status === 'drift' ? 'DRIFT' : row.status === 'match' ? 'OK   ' : '未知 ';
+    console.log(`${tag} 权重 ${row.model.id}：${row.detail}`);
+  }
+  if (drifted.length > 0) {
+    const lines = drifted.map((r) => `  - ${r.model.id}：${r.detail}`).join('\n');
+    if (!allowDrift) {
+      die(
+        `上游权重已不是清单里的那一份：\n${lines}\n` +
+          '先跑 npm run weights:audit 评估要不要换到新文件；确认不影响再发就加 --allow-drift。'
+      );
+    }
+    console.log('已按 --allow-drift 继续发布：客户端仍可从下载中心镜像拿到清单里那一份。');
   }
 
   const notesFile = path.join(ROOT, '.github', `release-notes-${version}.md`);
@@ -243,28 +264,13 @@ async function release() {
 
 // ---------------------------------------------------------------- weights
 
-/** 条目的原地址兜底：优先用清单里的 Hugging Face 直链 */
-function originOf(model) {
-  const mirrors = model.mirrors ?? [];
-  return mirrors.find((u) => /^https:\/\/huggingface\.co\//.test(u)) ?? mirrors[0] ?? model.url;
-}
-
-/**
- * 上游现在是否还提供「清单里那一份字节」。
- *
- * 必须查：HF 上这类量化文件会被上传者替换（Q4_K_M 就被换成了另一个大小的文件），
- * 那时 expected_sha256 会让下载中心在抓取阶段就拒绝，与其等两分钟再报错，不如先问一句。
- */
-async function upstreamMatches(model, origin) {
-  try {
-    const res = await publicReq('HEAD', origin, { timeoutMs: 30_000 });
-    if (!res.ok) return { ok: false, why: `HEAD ${res.status}` };
-    const len = Number(res.headers.get('content-length') ?? 0);
-    if (len && len !== model.bytes) return { ok: false, why: `上游是 ${mb(len)}，清单是 ${mb(model.bytes)}` };
-    return { ok: true, why: '' };
-  } catch (e) {
-    return { ok: false, why: e.message };
+/** 上游与清单是否还对得上（判据在 lib/weights-drift.mjs，发版闸与审计共用） */
+async function driftReport(models) {
+  const rows = [];
+  for (const model of models) {
+    rows.push({ model, ...(await upstreamState(model)) });
   }
+  return rows;
 }
 
 /** 把本地权重文件直接传给下载中心（links:write 的 /api/v1/assets） */
@@ -301,23 +307,23 @@ async function ensureLocalAsset(model, slug, links, forceUpload) {
   const localPath = path.join(modelsDir, model.file);
   const hasLocal = fs.existsSync(localPath);
   const origin = originOf(model);
-  const upstream = forceUpload ? { ok: false, why: '指定了 --upload' } : await upstreamMatches(model, origin);
+  const state = forceUpload ? { status: 'drift', detail: '指定了 --upload' } : await upstreamState(model);
 
-  if (!upstream.ok && !hasLocal) {
-    die(
-      `${slug}：上游已不是清单里的那一份（${upstream.why}），本机也没有 ${localPath}\n` +
-        '把该文件放到 --local-dir（默认 resources/models）后重试。'
-    );
-  }
-
-  if (hasLocal && !upstream.ok) {
-    console.log(`${slug}：上游不可用（${upstream.why}）→ 用本机文件`);
+  if (state.status === 'drift' && hasLocal) {
+    console.log(`${slug}：上游已不是清单那一份（${state.detail}）→ 用本机文件`);
     const asset = await uploadLocal(model, localPath);
     console.log(`${slug}：上传完成 asset id=${asset.id}`);
     return { assetId: asset.id, reused };
   }
+  if (state.status === 'drift' && !hasLocal) {
+    die(
+      `${slug}：上游已不是清单那一份（${state.detail}），本机也没有 ${localPath}\n` +
+        '先跑 npm run weights:audit 评估要不要换，或把该文件放到 --local-dir（默认 resources/models）。'
+    );
+  }
 
-  console.log(`${slug}：下载中心从 ${origin} 抓取 ${mb(model.bytes)}…`);
+  const unknown = state.status === 'unknown' ? `（判不出是否同一份：${state.detail}）` : '';
+  console.log(`${slug}：下载中心从 ${origin} 抓取 ${mb(model.bytes)}…${unknown}`);
   try {
     const asset = await api('POST', `${HUB}/api/v1/import-url`, {
       headers: { 'content-type': 'application/json' },
@@ -344,7 +350,7 @@ async function weights() {
 
   const plan = () =>
     manifest.models.forEach((m) =>
-      console.log(`  ${SLUGS[m.id]} ← ${originOf(m)}（期望 ${mb(m.bytes)}，${m.sha256.slice(0, 16)}…）`)
+      console.log(`  ${slugOf(m)} ← ${originOf(m)}（期望 ${mb(m.bytes)}，${m.sha256.slice(0, 16)}…）`)
     );
   if (dryRun) {
     console.log('将建立的下载条目（mirror_first：VPS 本地备份优先，原地址兜底）：');
@@ -356,8 +362,8 @@ async function weights() {
   const links = await api('GET', `${HUB}/api/v1/links`);
 
   for (const model of manifest.models) {
-    const slug = SLUGS[model.id];
-    if (!slug) die(`清单里出现未知模型 id=${model.id}，先在脚本里补 SLUGS`);
+    const slug = slugOf(model);
+    if (!slug) die(`清单里 ${model.id} 的 url 不是下载中心条目地址：${model.url}`);
     const { assetId, reused } = await ensureLocalAsset(model, slug, links, forceUpload);
 
     const payload = {
@@ -428,7 +434,7 @@ function isNewer(a, b) {
 
 async function verifyModels(manifest) {
   for (const model of manifest.models) {
-    const slug = SLUGS[model.id];
+    const slug = slugOf(model);
     const label = String(slug);
 
     // 1) 条目解析：本地备份与原地址两条来源都必须钉在清单那一份字节上
@@ -595,12 +601,13 @@ switch (command) {
     break;
   default:
     console.log(`用法：
-  npm run hub:release [-- --dry-run] [--file <安装包路径>]
+  npm run hub:release [-- --dry-run] [--allow-drift] [--file <安装包路径>]
   npm run hub:weights [-- --upload] [--local-dir <权重目录>]
   npm run hub:verify [-- --deep] [--local-dir <权重目录>] [--file <安装包路径>]
 
 环境变量：HUB_URL（默认 ${HUB}）、HUB_TOKEN（写操作必需）、GITHUB_TOKEN（可选，verify 用）
---upload  跳过「让下载中心自己抓原地址」，直接用本地权重文件上传
---deep    额外取前 2 MB 字节与本地文件逐字节比对（含从 1 MB 处续传）`);
+--allow-drift  上游权重与清单不符时仍然发布（默认阻断）
+--upload       跳过「让下载中心自己抓原地址」，直接用本地权重文件上传
+--deep         额外取前 2 MB 字节与本地文件逐字节比对（含从 1 MB 处续传）`);
     if (command) process.exit(1);
 }

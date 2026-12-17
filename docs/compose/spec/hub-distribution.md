@@ -16,6 +16,7 @@ source: feat/hub-distribution
 - 新增 `scripts/hub.mjs` 与 `npm run hub:release|weights|verify`：安装包走 Release 渠道发布（草稿 → 流式上传带 SHA-256 → 原子发布）；权重走下载条目（VPS 本地备份 + 钉住哈希的原地址兜底，上游换文件时自动改成本机文件上传）；`verify` 只读校验双源哈希、`content-length`、Range 与 `--deep` 的逐字节比对，并与 GitHub 最新 tag 比对漂移。
 - 已真实发布到 `dl.yiun.top`：`moocr` 项目 `stable` 渠道 = 0.4.1 安装包（release id=2、asset id=4）；两个权重条目 `moocr-model`（asset 5，本机上传）与 `moocr-mmproj`（asset 6，VPS 抓取）。
 - 文档：README 的安装 / 联网 / 检查更新说明，新增 `docs/hub-publish.md`（发版清单、凭据、排障）。
+- 上游漂移链路：判据抽到 `scripts/lib/weights-drift.mjs`（HF API 的 `lfs.oid` 权威比对，回退 HEAD 比大小，判不出就说判不出）；`hub:release` 在发版前阻断级检查（`--allow-drift` 绕过）；新增 `npm run weights:audit`（检测 / `--evaluate` 下载候选双跑 `m0-bench --quick` 对比 / `--apply` 换文件+改清单+新 slug 上传）。权重条目的 slug 改为从清单的 url 派生，换文件只需改清单一处。
 
 **Verification**
 
@@ -29,6 +30,8 @@ source: feat/hub-distribution
 - 真实网络下 `checkForUpdate('0.4.0')` → `{kind:'newer', version:'0.4.1', source:'hub', digest:'sha256:e2048593…', pageUrl:'https://dl.yiun.top/u/moocr/stable'}`；`checkForUpdate('0.4.1')` → `current`。
 - 真实网络下用 `downloadFile` 从 `https://dl.yiun.top/r/moocr-mmproj` 续传（预置 5 MB `.part`）→ 197.7 MB 完成、sha256 通过、`.part` 被 rename，11 秒。
 - 独立 reviewer 两轮复审：首轮 4 条 major/critical 全部修复并复验（`verify` 原地址断言、`weights --dry-run`、`.hub-token` 文档与实现、相对 `assetUrl`），二轮确认修复有效、无新语义错误。
+- 漂移链路：`npm run weights:audit` 真实网络下判出 `model` DRIFT（HF 的 sha256 `16bcfbc2…` vs 清单 `1e497ff0…`，547,314,592 vs 529,297,664）、`mmproj` OK；`hub:release` 不加 `--allow-drift` 时被拦下并 exit 1，`--dry-run` 仍零请求。
+- 候选评估真跑：下载 522.0 MB、sha256 与 HF 声明一致；当前权重基准 13 例全过（整页 6.84–12.88 s、decode 142–174 tok/s、准确率 74.6%–100%）；候选 `llama-server` 加载失败于 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`，脚本据此给出「不可换」结论。**决定：保持钉住当前权重，hub 不动。**
 
 ## [S1] Problem
 
@@ -123,13 +126,42 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 
 - `apps/desktop/src/main.ts`：自动检查更新的提示、安装包确认框不再把来源写成「api.github.com / GitHub Release」，改为按 `info.source` 显示「下载中心 / GitHub」。
 - `README.md`：安装章节直接给 `https://dl.yiun.top/u/moocr/stable`；「全程只访问 Hugging Face / GitHub」补上自建下载中心；检查更新说明改为「先查下载中心，失败回退 GitHub」，并写明下载中心通道自带 sha256 摘要。
-- `docs/hub-publish.md`：发版清单（`hub:release` → 权重有变时 `hub:weights` → `hub:verify --deep`）、凭据来源与排障。
+- `docs/hub-publish.md`：发版清单（`hub:release` → 权重有变时 `hub:weights` → `hub:verify --deep`）、凭据来源、上游换文件时的处置与排障。
+
+### S2.6 上游漂移：发现、评估、切换
+
+上游会把权重文件原地换掉（`Q4_K_M` 已被换过一次，两个公共镜像同时跟着变），而客户端只认清单里的 sha256。于是「上游变了」既可能让新装用户下载失败，也可能是上游修好了模型——两种情况的处置相反，所以必须**先发现、再评估、后决定**，不能靠看一眼大小。
+
+**判据只有一处**（`scripts/lib/weights-drift.mjs`，`hub:release` 与 `weights:audit` 共用）：
+
+1. 原地址是 `huggingface.co/.../resolve/...` → 查 HF API 的 `lfs.oid`（git-lfs 的 oid 就是内容 sha256）或 `lfs.sha256`，与清单比对。这是权威答案，零下载。
+2. 否则退回 `HEAD`：只比 `content-length`。
+3. 都拿不到 → `unknown`，**不阻断**任何流程，如实打「判不出来」。
+
+**发版闸（`hub:release`）**：建草稿之前先跑判据。`drift` → 报错退出，除非显式 `--allow-drift`；`unknown` → 只打印。`--dry-run` 跳过这一步（保持「零请求」的承诺）。
+
+**审计（`npm run weights:audit`）**：
+
+| 用法 | 行为 |
+|---|---|
+| 无参数 | 只跑判据，打印每个模型 `OK / DRIFT / 未知` 与原因，不下载 |
+| `-- --evaluate` | 对漂移的模型把上游文件下到 `<models>/.upstream/<id>-<sha12>/`（复用已下载的），校验 sha256；然后用**当前权重**与**候选权重**各起一次 llama-server，跑同一份 `m0-bench --quick`（13 个用例），对比出结论 |
+| `-- --apply` | 结论允许时切换：备份旧文件 → 安装新文件 → 重写清单的 `bytes`/`sha256`/`totalBytes` 与条目地址（新 slug）→ 调 `hub:weights` 把新字节推到下载中心。旧条目不动 |
+| `-- --reuse-baseline` | 复用上次的对照基准（对比多个候选时不必重跑） |
+| `-- --force` | 结论是「更差」仍要切 |
+
+对比判据（阈值是工程判断，样本只有 13 个用例，不是显著性检验）：失败用例变多、结构检查（OTSL token / JSON / bbox）掉线、参照准确率均值下降 ≥2pp、整页耗时增加 >25%、最大重复率从 ≤5% 升到 >5%、被 `max_tokens` 截断的用例变多 → 判「更差」；准确率提升 ≥2pp 且没变慢 → 「更好」；否则「可比」。
+
+**候选加载失败是一种结论，不是崩溃**：`llama-server` 起不来时脚本从日志里挑出真正的原因行（例如 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`），判「不可换」并说明这通常意味着新文件用了更新的转换格式、要先升级运行时，然后继续处理下一个模型。
+
+**切换时的兼容约定**：新字节建**新 slug**（`moocr-<id>-v2`、`-v3`…），旧条目保留旧字节，仍钉着旧哈希的老版本客户端还能从下载中心拿到它；新版本清单指向新 slug。因此 `runtime-manifest.json` 是 slug 的唯一事实来源，`hub.mjs` 用 `slugOf(model.url)` 派生，不再另存一份映射。
 
 ## [S3] Out of Scope
 
 - 不改 llama.cpp 归档来源（仍是 GitHub release 直链；需要时后续在清单里加下载中心镜像）。
+- **不为跟进新权重而升级 llama.cpp 运行时**：新 Q4_K_M 需要当前运行时没有的张量，升级运行时是另一个量级的改动（要重跑全部基准与打包验证），本次只把「怎么发现、怎么评估」做出来。
 - 不做远程运行时清单覆盖：清单仍随包发布，权重 URL 变更需要发版。
-- 不重新指向新的 Q4_K_M 权重：上游已被换成 547,314,592 字节的文件，是否重发清单是另一次产品决策（会强制所有用户重下）。
+- 不自动切换权重：`--apply` 需要人显式执行（它会改变所有新用户下载的内容并强制一次发版）。
 - 不引入 `electron-updater` / 增量更新；安装包仍是全量 NSIS。
 - 不改下载中心服务端代码（`links:write` Token 与 `import-url` 由用户已完成的上游改动提供）。
 - 不自动化下载中心的管理页操作：创建项目、签发 Token 仍是人在管理页做一次。
@@ -146,6 +178,12 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - [x] T7: 真实端到端验证 — acceptance: `npm run hub:verify -- --deep` 全绿；`/r/` 与安装包各取 2 MB 与本地逐字节一致
 - [x] T8: README 与 `docs/hub-publish.md` 更新 — acceptance: 文档里的地址、命令、凭据来源与实现一致
 - [x] T9: 内容与清单不符的源不重复尝试（`ContentMismatchError`） — acceptance: 新单测证明错源只被请求一次、随后从正确镜像成功
+- [x] T10: 权重 slug 只从清单派生（`slugOf(model.url)`，删掉 `hub.mjs` 里的 `SLUGS` 映射） — acceptance: `runtime` 测试断言 slug 与模型 id 对应且互不重复；`hub:weights -- --dry-run` 打印的 slug 与清单一致
+- [x] T11: 漂移判据抽成 `scripts/lib/weights-drift.mjs`（HF API `lfs.oid` 权威比对 → 回退 HEAD 大小 → `unknown` 不阻断） — acceptance: 真实网络下 `model` 报 DRIFT、`mmproj` 报 OK
+- [x] T12: `hub:release` 加漂移闸（drift 阻断、`--allow-drift` 绕过、`unknown` 只提示、`--dry-run` 不联网） — acceptance: 不加开关时 exit 1 并给出 `weights:audit` 指引；`--dry-run` 输出仍为零请求
+- [x] T13: `npm run weights:audit`（检测 / `--evaluate` 双跑基准 / `--apply` 切换新 slug 并同步 hub / `--reuse-baseline` / `--force`） — acceptance: 检测零下载；候选加载失败给出原因行与「不可换」结论而不崩栈
+- [x] T14: 对 547 MB 新候选真跑一次评估并记录结论 — acceptance: 结论与证据（张量/元数据/日志）写进本文件与 README 记录
+- [x] T15: `docs/hub-publish.md` 与 README 补「上游换文件怎么办」 — acceptance: 文档命令与实现一致
 
 ## Journey log
 
@@ -153,3 +191,6 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - 真发权重时撞上一件事：Hugging Face 上 `Xiaomi-OCR-0.Q4_K_M.gguf` 已被上传者换成 **547,314,592 字节**的新量化文件（清单固定的是 529,297,664），hf-mirror 也已同步成新文件。也就是说 0.4.1 之后新装用户从两个公共源下载都会 sha256 校验失败——公共源对内容寻址清单不可靠，这正好是本功能要解决的问题。本轮的处置：下载中心存**清单里那一份**（从本机上传），条目的原地址来源保留但带 `expected_size` / `expected_sha256`，上游换了文件时下载中心直接跳过而不是发出错字节。`runtime-manifest.json` 的哈希不改——要不要把清单重新指向新的 547 MB 文件是另一次产品决策，留待单独评估。
 - 审查（独立 reviewer，只读）抓到四条真问题，都已修：① `hub:verify` 对「原地址来源」只判断存在不比对哈希，恰好漏掉上面那条最需要盯的路径；② `--dry-run` 只对 `release` 生效，`hub:weights -- --dry-run` 会真上传 500 MB；③ `docs/hub-publish.md` 声称支持 `.hub-token` 文件而脚本只读环境变量；④ `parseHubManifest` 原样返回相对 `assetUrl`，客户端只认 https 会下不了。另采纳两条建议：内容不符不再重试同一 URL（T9），清单非 JSON 时也回退 GitHub。
 - 用 PowerShell 的 `Get-Content -Raw`（默认按 ANSI 解码）改本规格文件，把它写成了双重编码的乱码；发现后整篇重写。同一批改动里用 `[System.IO.File]::ReadAllText` 的地方（`.gitignore`、测试文件）没受影响。
+- 用户提出「发版时发现上游换了文件要提醒、要测、要同步 hub」，据此加了 S2.6。三项决策：发布闸默认阻断、评估做「与当前权重同轮对比」、切换用新 slug 保留旧条目。
+- 对 547 MB 候选真跑了一次：下载 → 校验 sha256 通过（`16bcfbc2…`）→ `llama-server` 加载失败，日志里是 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`。两份 GGUF 的元数据对比：都是 `general.architecture=qwen35`、名字都是 `Xiaomi OCR 0`，但当前文件 320 个张量 / size_label `752M`，候选 299 个张量 / `773M`——同一个模型的新转换，张量集合变了，当前 llama.cpp `b12110` 不认识。**结论：不换。** 要跟进得先升级运行时再全套重测，不在本轮范围内（已写进 S3）。
+- 对照基准本身跑通了（当前权重）：13 个用例全过，整页 6.84–12.88 s、decode 142–174 tok/s、参照准确率 74.6%–100%、重复率最大 0.177（dense-equations 与 handwrite-formula 两例 REPEAT）。这组数字是以后判断「新文件是否值得跟进」的基线。

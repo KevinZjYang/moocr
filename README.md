@@ -99,7 +99,7 @@ npm start
 
 开发版从仓库 `resources/` 读资产；打包版从安装目录与 `%APPDATA%\moocr\runtime` 读。两边用同一份 `packages/runtime/runtime-manifest.json`，所以 `npm run fetch` 下过的文件应用内也能识别。
 
-发版之后要把安装包与权重推到自建下载中心，见 [docs/hub-publish.md](docs/hub-publish.md)（`npm run hub:release` / `npm run hub:weights` / `npm run hub:verify`）。
+发版之后要把安装包与权重推到自建下载中心，见 [docs/hub-publish.md](docs/hub-publish.md)（`npm run hub:release` / `npm run hub:weights` / `npm run hub:verify`）。权重上游换过文件时，`npm run weights:audit` 会先测再决定要不要跟（见同一篇文档的「上游权重换文件了怎么办」）。
 
 改代码之后跑这两个：`npm run typecheck`（`tsc --noEmit`，仓库有 `tsconfig.json`）与 `npm test`（九个套件，共 800 项）。CI 在 `.github/workflows/ci.yml` 上跑 typecheck / test / build / 打包。
 
