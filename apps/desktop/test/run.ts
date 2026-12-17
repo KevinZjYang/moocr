@@ -374,6 +374,10 @@ console.log('更新通道：下载中心优先、GitHub 兜底');
     const r = parseHubManifest(hubJson('0.5.0', [{ filename: 'moocr-0.5.0-setup-x64.exe', url: 'https://x/a.exe', sha256: 'nope' }]), '0.4.1');
     return r.kind === 'newer' && r.info.digest === null;
   })());
+  check('相对 asset url 会补成下载中心的绝对地址', (() => {
+    const r = parseHubManifest(hubJson('0.5.0', [{ filename: 'moocr-0.5.0-setup-x64.exe', url: '/f/9/moocr-0.5.0-setup-x64.exe' }]), '0.4.1');
+    return r.kind === 'newer' && r.info.assetUrl === 'https://dl.yiun.top/f/9/moocr-0.5.0-setup-x64.exe';
+  })());
   check('渠道清单地址是 /u/{project}/{channel}/manifest.json', hubManifestUrl() === 'https://dl.yiun.top/u/moocr/stable/manifest.json');
 
   // ── 通道选择：hub 成功就不打 GitHub；hub 失败才回退 ────────────────
@@ -422,6 +426,33 @@ console.log('更新通道：下载中心优先、GitHub 兜底');
     '失败原因同时提到下载中心与 GitHub',
     bothFail.kind === 'failed' && bothFail.reason.includes('下载中心') && bothFail.reason.includes('GitHub'),
     bothFail.kind === 'failed' ? bothFail.reason : bothFail.kind
+  );
+
+  // 清单不是 JSON（被劫持、被换成登录页）也算下载中心不可用，要继续走 GitHub
+  const notJson = await checkForUpdate('0.4.1', {
+    fetchImpl: fakeFetch({
+      'dl.yiun.top': () => new Response('<html>oops</html>', { status: 200 }),
+      'api.github.com': () =>
+        jsonRes({ tag_name: 'v0.7.0', html_url: 'https://github.com/x/y', body: 'n', assets: [] }),
+    }),
+  });
+  check('下载中心返回非 JSON 时回退 GitHub', notJson.kind === 'newer' && notJson.info.version === '0.7.0', notJson.kind);
+
+  // GitHub 说仓库还没发布时，下载中心连不上的原因不能被吞掉
+  const hubDownGhEmpty = await checkForUpdate('0.4.1', {
+    fetchImpl: fakeFetch({
+      'dl.yiun.top': () => {
+        throw new Error('connect ECONNREFUSED');
+      },
+      'api.github.com': () => jsonRes({ message: 'Not Found' }, 404),
+    }),
+  });
+  check(
+    '下载中心不可达 + GitHub 没发布：两条原因都在',
+    hubDownGhEmpty.kind === 'failed' &&
+      hubDownGhEmpty.reason.includes('下载中心') &&
+      hubDownGhEmpty.reason.includes('还没有发布版本'),
+    hubDownGhEmpty.kind === 'failed' ? hubDownGhEmpty.reason : hubDownGhEmpty.kind
   );
 }
 

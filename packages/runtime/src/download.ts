@@ -73,6 +73,21 @@ export class DownloadPausedError extends Error {
   }
 }
 
+/**
+ * 内容与清单对不上（大小或 sha256）。
+ *
+ * 单独分一类是因为它和网络错误的重试策略不同：连接断了重试有意义，内容不对重试只会把
+ * 同一份错字节再下一遍。上游会把权重文件悄悄换掉（Q4_K_M 就被换过），这时镜像能连通、
+ * 也能下完，但字节不是清单里那一份 —— 不区分的话用户要白下几百 MB 好几次才看到失败。
+ */
+export class ContentMismatchError extends Error {
+  readonly code = 'CONTENT_MISMATCH';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ContentMismatchError';
+  }
+}
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function sizeOf(file: string): number {
@@ -143,6 +158,8 @@ export async function downloadFile(req: DownloadRequest, deps: DownloadDeps = {}
 
   const urls = [req.url, ...(req.mirrors ?? [])].filter((u, i, all) => u && all.indexOf(u) === i);
   let lastError: Error | null = null;
+  // 内容与清单不符的 URL 不再重试：它给的是另一份文件，重试只会再白下一遍
+  const mismatched = new Set<string>();
 
   for (let round = 0; round < 3; round++) {
     if (deps.signal?.aborted) {
@@ -150,6 +167,7 @@ export async function downloadFile(req: DownloadRequest, deps: DownloadDeps = {}
       throw new DownloadPausedError();
     }
     for (const url of urls) {
+      if (mismatched.has(url)) continue;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await attemptDownload(url, {
@@ -181,11 +199,16 @@ export async function downloadFile(req: DownloadRequest, deps: DownloadDeps = {}
           }
           lastError = e as Error;
           deps.log?.(`下载失败 ${url}（第 ${attempt + 1} 次）：${lastError.message}`);
+          if (e instanceof ContentMismatchError) {
+            mismatched.add(url);
+            break;
+          }
           // 同一 URL 立刻重试一次只对断流有意义；间隔一下避免打到限流
           if (attempt === 0) await sleep(800);
         }
       }
     }
+    if (mismatched.size >= urls.length) break;
     if (round < 2) await sleep(1500);
   }
 
@@ -320,7 +343,7 @@ async function finish(part: string, req: DownloadRequest, ctx: AttemptCtx): Prom
       checked.reason === 'size'
         ? `大小不符（${checked.bytes} / ${req.bytes} 字节）`
         : `sha256 不符（${checked.sha256?.slice(0, 16)}…）`;
-    throw new Error(`${path.basename(req.dest)} 校验失败：${reason}`);
+    throw new ContentMismatchError(`${path.basename(req.dest)} 校验失败：${reason}`);
   }
 
   // rename 前落盘，避免断电后得到一个「大小对但内容空」的文件

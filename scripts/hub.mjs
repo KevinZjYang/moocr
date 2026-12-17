@@ -25,7 +25,18 @@ const MANIFEST = path.join(ROOT, 'packages/runtime/runtime-manifest.json');
 const PKG = path.join(ROOT, 'package.json');
 
 const HUB = (process.env.HUB_URL || 'https://dl.yiun.top').replace(/\/+$/, '');
-const TOKEN = process.env.HUB_TOKEN || '';
+
+/** Token：环境变量优先，其次仓库根目录的 .hub-token（已在 .gitignore 里） */
+function readToken() {
+  if (process.env.HUB_TOKEN) return process.env.HUB_TOKEN.trim();
+  try {
+    return fs.readFileSync(path.join(ROOT, '.hub-token'), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+const TOKEN = readToken();
 const PROJECT = 'moocr';
 const CHANNEL = 'stable';
 const REPO = 'KevinZjYang/moocr';
@@ -63,7 +74,7 @@ function die(msg) {
 }
 
 function authHeaders(extra = {}) {
-  if (!TOKEN) die('缺少环境变量 HUB_TOKEN');
+  if (!TOKEN) die('缺少 HUB_TOKEN：设环境变量，或把 Token 写进仓库根目录的 .hub-token');
   return { authorization: `Bearer ${TOKEN}`, ...extra };
 }
 
@@ -330,6 +341,18 @@ async function weights() {
   const manifest = await readJson(MANIFEST);
   const forceUpload = argv.includes('--upload');
   console.log(`下载中心：${HUB}`);
+
+  const plan = () =>
+    manifest.models.forEach((m) =>
+      console.log(`  ${SLUGS[m.id]} ← ${originOf(m)}（期望 ${mb(m.bytes)}，${m.sha256.slice(0, 16)}…）`)
+    );
+  if (dryRun) {
+    console.log('将建立的下载条目（mirror_first：VPS 本地备份优先，原地址兜底）：');
+    plan();
+    console.log('[dry-run] 未发送任何网络请求。');
+    return;
+  }
+
   const links = await api('GET', `${HUB}/api/v1/links`);
 
   for (const model of manifest.models) {
@@ -381,9 +404,11 @@ function ok(msg) {
 }
 function bad(msg) {
   fail += 1;
-  console.log(`FAIL  ${msg}`);
+  // FAIL 走 stderr：管道里筛 PASS 时不该把失败一起吞掉
+  console.error(`FAIL  ${msg}`);
 }
 
+// 与 apps/desktop/src/updater.ts 的 isNewer 同源：脚本跑不了 TS，所以这里留一份
 function isNewer(a, b) {
   const parse = (s) =>
     String(s)
@@ -401,11 +426,12 @@ function isNewer(a, b) {
   return false;
 }
 
-async function verifyModels(manifest) {  for (const model of manifest.models) {
+async function verifyModels(manifest) {
+  for (const model of manifest.models) {
     const slug = SLUGS[model.id];
     const label = String(slug);
 
-    // 1) 条目解析：本地备份的 sha256 与大小必须与清单一致
+    // 1) 条目解析：本地备份与原地址两条来源都必须钉在清单那一份字节上
     try {
       const res = await publicReq('GET', `${HUB}/api/v1/resolve/${slug}`);
       if (!res.ok) {
@@ -413,6 +439,7 @@ async function verifyModels(manifest) {  for (const model of manifest.models) {
       } else {
         const info = await res.json();
         const sources = info.sources ?? [];
+        // 读侧字段名是 type（写侧是 kind），服务端换了形状这里会明确报出来
         const local = sources.find((s) => s.type === 'local');
         if (!local) bad(`${label} 没有本地备份来源（VPS 上没抓到文件，只剩原地址）`);
         else if (String(local.sha256) !== model.sha256) bad(`${label} 本地备份 sha256 与清单不一致`);
@@ -421,19 +448,27 @@ async function verifyModels(manifest) {  for (const model of manifest.models) {
 
         const url = sources.find((s) => s.type === 'url');
         if (!url) bad(`${label} 没有原地址来源，本地备份坏了就没有兜底`);
-        else ok(`${label} 原地址兜底在（${url.url}）`);
+        else if (String(url.sha256 ?? '') !== model.sha256) {
+          // 上游随时可能被换成别的量化文件：原地址来源必须带期望值，否则会把错字节发出去
+          bad(`${label} 原地址来源没有钉住清单的 sha256（上游换文件会发错字节）`);
+        } else if (Number(url.size) !== model.bytes) {
+          bad(`${label} 原地址来源的期望大小 ${url.size} ≠ ${model.bytes}`);
+        } else {
+          ok(`${label} 原地址兜底已钉住清单字节（${url.url}）`);
+        }
       }
     } catch (e) {
       bad(`${label} 解析接口失败：${e.message}`);
     }
 
-    // 2) 下载地址：HEAD 拿大小
+    // 2) 下载地址：HEAD 必须给出与清单一致的大小（不给就等于没法判断是不是同一份文件）
     try {
       const res = await publicReq('HEAD', `${HUB}/r/${slug}`);
       const len = Number(res.headers.get('content-length') ?? 0);
       if (res.status !== 200) bad(`${label} HEAD /r/${slug} 返回 ${res.status}`);
-      else if (len && len !== model.bytes) bad(`${label} HEAD 大小 ${len} ≠ ${model.bytes}`);
-      else ok(`${label} /r/${slug} 可达（${len ? mb(len) : '未给 content-length'}）`);
+      else if (!len) bad(`${label} HEAD /r/${slug} 没给 content-length，无法确认字节数`);
+      else if (len !== model.bytes) bad(`${label} HEAD 大小 ${len} ≠ ${model.bytes}`);
+      else ok(`${label} /r/${slug} 可达（${mb(len)}）`);
     } catch (e) {
       bad(`${label} HEAD /r/${slug} 失败：${e.message}`);
     }
@@ -496,8 +531,11 @@ async function verifyRelease() {
 
     const assetUrl = String(setup.url ?? '').startsWith('http') ? setup.url : `${HUB}${setup.url}`;
     const head = await publicReq('HEAD', assetUrl);
+    const assetLen = Number(head.headers.get('content-length') ?? 0);
     if (head.status !== 200) bad(`安装包资产 HEAD 返回 ${head.status}`);
-    else ok('安装包资产可下载（HEAD 200）');
+    else if (!assetLen) bad('安装包资产没给 content-length，无法确认字节数');
+    else if (assetLen !== Number(setup.size)) bad(`安装包资产大小 ${assetLen} ≠ 清单 ${setup.size}`);
+    else ok(`安装包资产可下载（HEAD 200，${mb(assetLen)}）`);
 
     const range = await publicReq('GET', assetUrl, { headers: { range: 'bytes=0-1023' } });
     if (range.status !== 206) bad(`安装包 Range 返回 ${range.status}（应用内下载无法续传）`);

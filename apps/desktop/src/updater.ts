@@ -211,12 +211,22 @@ export function parseHubManifest(
   const sha = /^[0-9a-f]{64}$/i.test(String(setup?.sha256 ?? '').trim())
     ? String(setup?.sha256).trim().toLowerCase()
     : null;
+  // 清单里的 url 按文档是相对路径（/f/{id}/{filename}），但下载只认 https；
+  // 这里统一补成绝对地址，免得「verify 能过、客户端下不了」
+  let assetUrl: string | null = null;
+  if (setup?.url) {
+    try {
+      assetUrl = new URL(setup.url, `${trimBase(hubBase)}/`).toString();
+    } catch {
+      assetUrl = null;
+    }
+  }
 
   return {
     kind: 'newer',
     info: {
       version,
-      assetUrl: setup?.url ?? null,
+      assetUrl,
       assetName: setup?.filename ?? null,
       digest: sha ? `sha256:${sha}` : null,
       notes: String(json.notes ?? '').slice(0, 2000),
@@ -253,7 +263,14 @@ export async function checkForUpdate(
   if (hub.kind === 'newer' || hub.kind === 'current') return hub;
 
   const gh = await checkGithub(current, repo, fetchImpl);
-  if (gh.kind !== 'failed') return gh;
+  if (gh.kind !== 'failed') {
+    // GitHub 说「仓库还没发布」时，下载中心连不上的原因也不能吞掉：
+    // 否则用户看到「还没有发布版本」，而真正的问题是自己的下载中心不可达。
+    if (gh.kind === 'no-releases' && hub.kind === 'failed') {
+      return { kind: 'failed', reason: `下载中心：${hub.reason}；GitHub：还没有发布版本` };
+    }
+    return gh;
+  }
 
   const hubReason = hub.kind === 'failed' ? hub.reason : '还没有发布版本';
   return { kind: 'failed', reason: `下载中心：${hubReason}；GitHub：${gh.reason}` };

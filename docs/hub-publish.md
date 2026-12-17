@@ -32,7 +32,10 @@ npm run hub:weights -- --upload                  # 明确用本机 resources/mod
 ```
 
 `hub:weights` 会先比对清单与上游：上游文件大小已经和清单不同（上传者换过权重）就直接用本机
-文件上传并打印原因，而不是等下载中心抓完 500 MB 才因 sha256 不符失败。
+文件上传并打印原因，而不是等下载中心抓完 500 MB 才因 sha256 不符失败。加 `-- --dry-run`
+只打印将建的条目与期望字节，不发请求。
+
+## 凭据
 
 ## 凭据
 
@@ -42,10 +45,11 @@ npm run hub:weights -- --upload                  # 明确用本机 resources/mod
 |---|---|
 | `HUB_URL` | 下载中心地址，默认 `https://dl.yiun.top` |
 | `HUB_TOKEN` | 写操作必需。`hub:release` 要 `release:write`（项目 `moocr`），`hub:weights` 要 `links:write`；一个 Token 同时勾两项最省事 |
-| `GITHUB_TOKEN` | 可选，仅 `hub:verify` 的版本漂移比对，用来避开匿名限流 |
+| `GITHUB_TOKEN` | 可选，仅 `hub:verify` 的版本漂移比对，用来避开匿名限流（匿名会 403，那一项显示 `SKIP`） |
 
 在下载中心管理页「API Token」里签发；泄露后在同一页面吊销。
-`.gitignore` 已忽略 `.hub-token`，把 Token 放在环境变量或这个文件里都行。
+`.gitignore` 已忽略 `.hub-token`，所以也可以把 Token 写进仓库根目录的 `.hub-token`（脚本在
+`HUB_TOKEN` 未设置时读它），这样每次发版不用再 export 一遍。
 
 ## 脚本行为
 

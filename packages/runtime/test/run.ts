@@ -367,6 +367,41 @@ async function testShippedManifestSources(): Promise<void> {
   assert.deepEqual([...slugs].sort(), ['moocr-mmproj', 'moocr-model'], '菜单里的条目 slug 与 scripts/hub.mjs 必须一致');
 }
 
+/**
+ * 内容与清单不符的源不再重试。
+ *
+ * 上游会把权重文件换掉（Q4_K_M 被换过），这时镜像能连通、也能下完，但字节不是清单里那份。
+ * 早先的实现会对同一个 URL 重试 2 次 × 3 轮，用户白下几百 MB 才看到失败；现在只试一次就换源。
+ */
+async function testContentMismatchDoesNotRetry(): Promise<void> {
+  const good = Buffer.from('the-right-bytes');
+  const bad = Buffer.alloc(good.length, 0x21);
+  let badHits = 0;
+  let goodHits = 0;
+  const srv = await serve((req, res) => {
+    const body = req.url?.startsWith('/bad') ? bad : good;
+    if (req.url?.startsWith('/bad')) badHits += 1;
+    else goodHits += 1;
+    res.writeHead(200, { 'content-length': body.length });
+    res.end(body);
+  });
+  const dir = tmpDir('mismatch');
+  const dest = path.join(dir, 'm.bin');
+  await downloadFile({
+    url: `${srv.url}/bad`,
+    mirrors: [`${srv.url}/good`],
+    dest,
+    bytes: good.length,
+    sha256: sha(good),
+    idleTimeoutMs: 5000,
+  });
+  assert.deepEqual(fs.readFileSync(dest), good, '应当换成能给出正确字节的源');
+  assert.equal(badHits, 1, `内容不符的源只该试一次，实际 ${badHits} 次`);
+  assert.equal(goodHits, 1, '正确的源应当一次成功');
+  await srv.close();
+  await fsp.rm(dir, { recursive: true, force: true });
+}
+
 const tests: [string, () => Promise<void>][] = [
   ['manifest', testManifest],
   ['shipped manifest sources', testShippedManifestSources],
@@ -375,6 +410,7 @@ const tests: [string, () => Promise<void>][] = [
   ['download resume', testDownloadResume],
   ['download 200 fallback', testDownloadIgnoresRange],
   ['mirror + hash failure', testMirrorAndHashFailure],
+  ['content mismatch no retry', testContentMismatchDoesNotRetry],
   ['pause', testPause],
   ['installer', testInstallerWithFakeFetch],
   ['installer probe failure', testInstallerRejectsFailedLlamaProbe],
