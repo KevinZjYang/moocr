@@ -19,7 +19,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { originOf, slugOf, upstreamState } from './lib/weights-drift.mjs';
+import { originOf, slugOf, upstreamState, readAck, isAcknowledged } from './lib/weights-drift.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = path.join(ROOT, 'packages/runtime/runtime-manifest.json');
@@ -192,24 +192,29 @@ async function release() {
     return;
   }
 
-  // 发版闸：权重上游已经不是清单那一份时，新版本一装就得面对「下不下来」。
-  // 只在证据明确（sha256/大小不符）时阻断；取不到上游信息只警告，不能因为网络抖动卡住发版。
+  // 发版闸：权重上游已经不是清单那一份时，新版本装上去就会面对权重下载失败（下载中心还有镜像，
+  // 但镜像之外的两个公共源已经给不出校验得过的字节）。只在证据明确（sha256/大小不符）时阻断；
+  // 取不到上游信息只警告，不能因为网络抖动卡住发版。已明确认可过的漂移（同一个上游 sha256）不再拦。
   const manifest = await readJson(MANIFEST);
   const drift = await driftReport(manifest.models);
-  const drifted = drift.filter((r) => r.status === 'drift');
+  const ack = await readAck();
   for (const row of drift) {
-    const tag = row.status === 'drift' ? 'DRIFT' : row.status === 'match' ? 'OK   ' : '未知 ';
-    console.log(`${tag} 权重 ${row.model.id}：${row.detail}`);
+    const acked = isAcknowledged(ack, row.model, row);
+    const tag =
+      row.status === 'drift' ? (acked ? 'DRIFT(已认可)' : 'DRIFT') : row.status === 'match' ? 'OK' : '未知';
+    console.log(`${tag.padEnd(12)} 权重 ${row.model.id}：${row.detail}`);
   }
-  if (drifted.length > 0) {
-    const lines = drifted.map((r) => `  - ${r.model.id}：${r.detail}`).join('\n');
+  const blocking = drift.filter((r) => r.status === 'drift' && !isAcknowledged(ack, r.model, r));
+  if (blocking.length > 0) {
+    const lines = blocking.map((r) => `  - ${r.model.id}：${r.detail}`).join('\n');
     if (!allowDrift) {
       die(
         `上游权重已不是清单里的那一份：\n${lines}\n` +
-          '先跑 npm run weights:audit 评估要不要换到新文件；确认不影响再发就加 --allow-drift。'
+          '先跑 npm run weights:audit 评估要不要换；评估后决定不跟就用 -- --accept 记下这次漂移，\n' +
+          '只是这一版先发就加 -- --allow-drift。'
       );
     }
-    console.log('已按 --allow-drift 继续发布：客户端仍可从下载中心镜像拿到清单里那一份。');
+    console.log('已按 --allow-drift 本期放行（下次发版还会再查）。');
   }
 
   const notesFile = path.join(ROOT, '.github', `release-notes-${version}.md`);
@@ -435,6 +440,10 @@ function isNewer(a, b) {
 async function verifyModels(manifest) {
   for (const model of manifest.models) {
     const slug = slugOf(model);
+    if (!slug) {
+      bad(`${model.id}：清单里的 url 不是下载中心条目地址（${model.url}），后三项检查无法进行`);
+      continue;
+    }
     const label = String(slug);
 
     // 1) 条目解析：本地备份与原地址两条来源都必须钉在清单那一份字节上

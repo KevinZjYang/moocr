@@ -1,13 +1,14 @@
 /**
  * 权重上游漂移审计：上游换了文件之后，「要不要跟着换」不能靠猜。
  *
- *   npm run weights:audit                 # 只查：上游还是不是清单里那一份（零下载）
+ *   npm run weights:audit                  # 只查：上游还是不是清单里那一份（零下载）
  *   npm run weights:audit -- --evaluate    # 下载候选，跑同一套基准跟当前权重对比，出结论
  *   npm run weights:audit -- --apply       # 结论允许时切换：换本地文件 + 改清单 + 建新条目上传
+ *   npm run weights:audit -- --accept      # 决定不跟这次漂移：记进 upstream-ack.json，发版闸不再拦
  *
  * 为什么需要它：Hugging Face 上这类量化文件会被上传者原地替换（Q4_K_M 已被换过一次），
- * 两个公共镜像会一起变，而客户端只认清单里的 sha256。于是「上游变了」这件事既会让老用户
- * 下载失败，也可能是上游修正了模型 —— 两种情况的处置完全相反，所以必须先测再决定。
+ * 两个公共镜像会一起变，而客户端只认清单里的 sha256。于是「上游变了」既会让老用户
+ * 下载失败，也可能是上游修好了模型 —— 两种情况的处置完全相反，所以必须先测再决定。
  *
  * 判据（与 m0-bench 的 --quick 用例一一对应）：
  *  - 失败用例变多、结构检查（OTSL token / JSON / bbox）掉线 → 明显变差
@@ -18,11 +19,19 @@
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { originOf, slugOf, upstreamState } from './lib/weights-drift.mjs';
+import {
+  originOf,
+  slugOf,
+  upstreamState,
+  ackPath,
+  readAck,
+  isAcknowledged,
+} from './lib/weights-drift.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = path.join(ROOT, 'packages/runtime/runtime-manifest.json');
@@ -31,6 +40,7 @@ const BENCH_JSON = path.join(ROOT, 'docs', 'capability-raw.json');
 const argv = process.argv.slice(2);
 const evaluate = argv.includes('--evaluate') || argv.includes('--apply');
 const apply = argv.includes('--apply');
+const accept = argv.includes('--accept');
 const force = argv.includes('--force');
 /** 对比同一个基准下的多个候选时，不必每次都重跑对照 */
 const reuseBaseline = argv.includes('--reuse-baseline');
@@ -47,7 +57,8 @@ const modelsDir = path.resolve(
   argValue('--local-dir') || process.env.MOOCR_MODELS_DIR || path.join(ROOT, 'resources/models')
 );
 const workDir = path.join(modelsDir, '.upstream');
-const port = Number(argValue('--port') || 8090);
+// 8090 是桌面应用自己的 sidecar 端口（apps/desktop/src/main.ts），拿它做基准会连到应用上
+const port = Number(argValue('--port') || 8099);
 
 const mb = (n) => `${(Number(n) / 1024 / 1024).toFixed(1)} MB`;
 const cerr = (m) => console.error(m);
@@ -71,14 +82,22 @@ async function sha256File(file) {
   return { sha256: hash.digest('hex'), size };
 }
 
+/** 清单里写的文件名只当文件名用：不让清单内容决定写到哪儿 */
+function safeName(file) {
+  const base = path.basename(String(file ?? ''));
+  return base && base !== '.' && base !== '..' ? base : '';
+}
+
 // ---------------------------------------------------------------- 下载候选
 
 async function fetchCandidate(model, upstreamSha) {
-  const dir = path.join(workDir, `${model.id}-${String(upstreamSha).slice(0, 12)}`);
-  const dest = path.join(dir, model.file);
+  const name = safeName(model.file);
+  if (!name) die(`${model.id} 的 file 字段不是合法文件名：${model.file}`);
+  const dir = path.join(workDir, `${model.id}-${String(upstreamSha || 'nosha').slice(0, 12)}`);
+  const dest = path.join(dir, name);
   if (fs.existsSync(dest)) {
     const got = await sha256File(dest);
-    if (got.sha256 === upstreamSha) {
+    if (!upstreamSha || got.sha256 === upstreamSha) {
       console.log(`  复用已下载的候选：${path.relative(ROOT, dest)}（${mb(got.size)}）`);
       return { path: dest, ...got };
     }
@@ -95,22 +114,29 @@ async function fetchCandidate(model, upstreamSha) {
   let got = 0;
   let lastTick = 0;
   const out = fs.createWriteStream(tmp);
-  const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    hash.update(value);
-    got += value.length;
-    if (!out.write(Buffer.from(value))) await new Promise((r) => out.once('drain', r));
-    if (Date.now() - lastTick > 5000) {
-      lastTick = Date.now();
-      process.stdout.write(`\r  已下载 ${mb(got)}${total ? ` / ${mb(total)}` : ''}   `);
+  try {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      hash.update(value);
+      got += value.length;
+      if (!out.write(Buffer.from(value))) await new Promise((r) => out.once('drain', r));
+      if (Date.now() - lastTick > 5000) {
+        lastTick = Date.now();
+        process.stdout.write(`\r  已下载 ${mb(got)}${total ? ` / ${mb(total)}` : ''}   `);
+      }
     }
+    await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
+  } catch (e) {
+    out.destroy();
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    die(`下载候选中断：${e.message}`);
   }
-  await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
   process.stdout.write('\r');
   const sha = hash.digest('hex');
-  if (sha !== upstreamSha) {
+  // 只有上游给了权威 sha 时才严格比对；没给（HEAD 只比到大小）时以下载算出来的为准
+  if (upstreamSha && sha !== upstreamSha) {
     await fsp.rm(tmp, { force: true });
     die(`候选文件 sha256 是 ${sha.slice(0, 16)}…，HF API 说是 ${upstreamSha.slice(0, 16)}…：上游在下载期间又变了？`);
   }
@@ -126,6 +152,22 @@ function serverExe() {
   const local = path.join(ROOT, 'resources/llama/bin', name);
   if (fs.existsSync(local)) return local;
   die(`找不到 ${local}；先跑 npm run fetch 或者用 npm start 跑过一次。`);
+}
+
+function portInUse(p) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port: p });
+    sock.setTimeout(800);
+    sock.once('connect', () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.once('timeout', () => {
+      sock.destroy();
+      resolve(false);
+    });
+    sock.once('error', () => resolve(false));
+  });
 }
 
 async function waitHealthy(base, timeoutMs) {
@@ -149,21 +191,25 @@ function run(cmd, args, opts = {}) {
   });
 }
 
-/** 用指定权重起一个 llama-server，跑 m0-bench --quick，把聚合结果另存一份 */
-async function bench(label, modelPath, mmprojPath, reuse = false) {
-  if (reuse) {
-    const saved = path.join(workDir, `bench-${label}.json`);
-    if (fs.existsSync(saved)) {
-      console.log(`[${label}] 复用上次的结果 ${path.relative(ROOT, saved)}`);
-      return { ok: true, agg: await readJson(saved) };
-    }
-    console.log(`[${label}] 没有可复用的结果，还是重跑一遍`);
+/**
+ * 用指定权重起一个 llama-server，跑 m0-bench --quick，把聚合结果另存一份。
+ * 先把上一次的 capability-raw.json 删掉：bench 崩了却读到上一轮的结论，会把「没测成」当成「测过了」。
+ */
+async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
+  const savedJson = path.join(workDir, `bench-${modelId}-${label}.json`);
+  if (reuse && fs.existsSync(savedJson)) {
+    console.log(`[${modelId}/${label}] 复用上次的结果 ${path.relative(ROOT, savedJson)}`);
+    return { ok: true, agg: await readJson(savedJson) };
+  }
+
+  if (await portInUse(port)) {
+    die(`端口 ${port} 已被占用（可能是桌面应用自己的 sidecar）。用 --port 换一个空闲端口再跑。`);
   }
   const base = `http://127.0.0.1:${port}`;
-  const logFile = path.join(workDir, `server-${label}.log`);
+  const logFile = path.join(workDir, `server-${modelId}-${label}.log`);
   await fsp.mkdir(path.dirname(logFile), { recursive: true });
   const log = fs.openSync(logFile, 'w');
-  console.log(`\n[${label}] 启动 llama-server（${path.basename(modelPath)}）…`);
+  console.log(`\n[${modelId}/${label}] 启动 llama-server（${path.basename(modelPath)}）…`);
   const child = spawn(
     serverExe(),
     [
@@ -205,16 +251,22 @@ async function bench(label, modelPath, mmprojPath, reuse = false) {
         '(日志里没有错误行)';
       return { ok: false, reason: best.replace(/^.*? E [^:]*:\s*/, '').trim() || best.trim(), log: logFile };
     }
-    console.log(`[${label}] 模型就绪，开始跑 m0-bench --quick（13 个用例）…`);
+
+    console.log(`[${modelId}/${label}] 模型就绪，开始跑 m0-bench --quick（13 个用例）…`);
+    await fsp.rm(BENCH_JSON, { force: true });
     const code = await run(process.execPath, [path.join(ROOT, 'scripts/m0-bench.mjs'), '--quick'], {
       cwd: ROOT,
       env: { ...process.env, MOOCR_SERVER: base },
     });
-    if (code !== 0) cerr(`[${label}] m0-bench 退出码 ${code}（结果仍会被读取）`);
+    if (code !== 0) {
+      return { ok: false, reason: `m0-bench 退出码 ${code}`, log: logFile };
+    }
+    if (!fs.existsSync(BENCH_JSON)) {
+      return { ok: false, reason: 'm0-bench 没写出结果文件', log: logFile };
+    }
     const agg = await readJson(BENCH_JSON);
-    const saved = path.join(workDir, `bench-${label}.json`);
-    await fsp.writeFile(saved, `${JSON.stringify(agg, null, 2)}\n`, 'utf8');
-    console.log(`[${label}] 结果已存 ${path.relative(ROOT, saved)}`);
+    await fsp.writeFile(savedJson, `${JSON.stringify(agg, null, 2)}\n`, 'utf8');
+    console.log(`[${modelId}/${label}] 结果已存 ${path.relative(ROOT, savedJson)}`);
     return { ok: true, agg };
   } finally {
     await stop();
@@ -293,57 +345,90 @@ function compare(base, cand) {
 
 function printComparison(row) {
   const { base: b, cand: c, verdict, reasons } = row;
-  const ok = (v) => (v ? 'yes' : 'no');
   console.log('\n指标                 当前权重        候选权重');
-  console.log(`失败用例             ${b.failed}              ${c.failed}`);
-  console.log(`结构检查失守         ${b.structural_fail.length}              ${c.structural_fail.length}`);
+  console.log(`失败用例             ${String(b.failed).padEnd(15)}${c.failed}`);
+  console.log(`结构检查失守         ${String(b.structural_fail.length).padEnd(15)}${c.structural_fail.length}`);
   console.log(`参照准确率均值       ${pct(b.accuracy).padEnd(15)}${pct(c.accuracy)}`);
   console.log(`整页平均耗时         ${(b.page_seconds?.toFixed(2) ?? '—').padEnd(15)}${c.page_seconds?.toFixed(2) ?? '—'}`);
   console.log(`decode tok/s         ${(b.decode_tps?.toFixed(1) ?? '—').padEnd(15)}${c.decode_tps?.toFixed(1) ?? '—'}`);
   console.log(`最大重复率           ${String(b.repeat_max ?? '—').padEnd(15)}${c.repeat_max ?? '—'}`);
-  console.log(`\n结论：${verdict === 'worse' ? '不建议换（候选更差）' : verdict === 'better' ? '候选更好' : '两者可比'}（结构检查可用：${ok(c.structural_fail.length === 0)}）`);
+  console.log(`\n结论：${verdict === 'worse' ? '不建议换（候选更差）' : verdict === 'better' ? '候选更好' : '两者可比'}`);
   for (const r of reasons) console.log(`  · ${r}`);
 }
 
-// ---------------------------------------------------------------- 切换
+// ---------------------------------------------------------------- 切换 / 认可
 
 async function applySwitch(manifest, model, candidate, row) {
   if (!force && row.verdict === 'worse') {
     die('评估结论是候选更差，不切。确实要切加 --force。');
   }
-  const localPath = path.join(modelsDir, model.file);
+  const name = safeName(model.file);
+  const oldSlug = slugOf(model);
+  const localPath = path.join(modelsDir, name);
   const backupDir = path.join(workDir, `old-${model.sha256.slice(0, 12)}`);
   if (fs.existsSync(localPath)) {
     await fsp.mkdir(backupDir, { recursive: true });
-    await fsp.copyFile(localPath, path.join(backupDir, model.file));
+    await fsp.copyFile(localPath, path.join(backupDir, name));
     console.log(`旧权重已备份到 ${path.relative(ROOT, backupDir)}`);
   }
   await fsp.copyFile(candidate.path, localPath);
   console.log(`已安装新权重到 ${localPath}`);
 
-  const nextSlug = `${String(model.url).split('/').pop().replace(/-v\d+$/, '')}-v${(Number(/-v(\d+)$/.exec(String(model.url))?.[1] ?? 1) + 1)}`;
-  const hubBase = String(model.url).replace(/\/r\/.*$/, '');
+  const version = Number(/-v(\d+)$/.exec(oldSlug)?.[1] ?? 1) + 1;
+  const nextSlug = `${oldSlug.replace(/-v\d+$/, '')}-v${version}`;
+  const hubBase = String(model.url).replace(/\/r\/[^/]*$/, '');
   const entry = manifest.models.find((m) => m.id === model.id);
   entry.bytes = candidate.size;
   entry.sha256 = candidate.sha256;
   entry.url = `${hubBase}/r/${nextSlug}`;
   manifest.totalBytes = manifest.models.reduce((n, m) => n + m.bytes, 0);
   await fsp.writeFile(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  console.log(`清单已更新：${model.file} → ${mb(candidate.size)}，${candidate.sha256.slice(0, 16)}…，条目 ${nextSlug}`);
+  console.log(
+    `清单已更新：${name} → ${mb(candidate.size)}，${candidate.sha256.slice(0, 16)}…，条目 ${oldSlug} → ${nextSlug}`
+  );
 
   // 旧条目保留旧字节：仍钉着旧哈希的老版本客户端还能从下载中心拿到它
-  console.log(`\n把新条目推到下载中心（旧条目 ${slugOf(model)} 不动）：`);
-  const code = await run(process.execPath, [path.join(ROOT, 'scripts/hub.mjs'), 'weights', '--local-dir', modelsDir], {
-    cwd: ROOT,
-  });
-  if (code !== 0) die('hub:weights 失败，清单已改、下载中心还没同步；修好后重跑 npm run hub:weights');
+  console.log(`\n把新条目推到下载中心（旧条目 ${oldSlug} 不动）：`);
+  const code = await run(
+    process.execPath,
+    [path.join(ROOT, 'scripts/hub.mjs'), 'weights', '--local-dir', modelsDir],
+    { cwd: ROOT }
+  );
+  if (code !== 0) {
+    die(
+      'hub:weights 失败：清单已经改了，下载中心还没同步。\n' +
+        `修好后重跑：npm run hub:weights -- --local-dir ${modelsDir}\n` +
+        '在此之前新版本装上去会指向一个不存在的条目。'
+    );
+  }
 
   console.log(`
 下一步（清单变了就必须发新版本，否则客户端还钉着旧哈希）：
   1. 提 package.json 版本号
   2. npm run pack
-  3. npm run hub:release       # 现在上游对得上了，漂移闸会放行
+  3. npm run hub:release       # 上游这时对得上了，漂移闸会放行
   4. npm run hub:verify -- --deep --local-dir ${modelsDir}`);
+}
+
+/** 决定不跟这次漂移：按上游 sha256 记档，发版闸之后不再为同一份文件拦人 */
+async function acceptDrift(rows, note) {
+  const ack = await readAck();
+  for (const { model, state } of rows) {
+    if (state.status !== 'drift' || !state.upstreamSha) {
+      console.log(`${model.id}：没有可认可的漂移（${state.detail}）`);
+      continue;
+    }
+    ack[model.id] = {
+      upstreamSha256: state.upstreamSha,
+      upstreamBytes: state.upstreamBytes ?? null,
+      acceptedAt: new Date().toISOString(),
+      note: note || '评估后决定不跟随上游这次替换',
+    };
+    console.log(`已认可 ${model.id} 的漂移：上游 ${state.upstreamSha.slice(0, 16)}…（${note || '无备注'}）`);
+  }
+  await fsp.mkdir(path.dirname(ackPath()), { recursive: true });
+  await fsp.writeFile(ackPath(), `${JSON.stringify(ack, null, 2)}\n`, 'utf8');
+  console.log(`\n记档：${path.relative(ROOT, ackPath())}（提交它，发版闸才会认）`);
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -356,62 +441,75 @@ async function main() {
   const rows = [];
   for (const model of manifest.models) {
     const state = await upstreamState(model);
-    const tag = state.status === 'match' ? 'OK   ' : state.status === 'drift' ? 'DRIFT' : '未知 ';
-    console.log(`${tag} ${model.id}（${model.file}）：${state.detail}`);
+    const tag = state.status === 'match' ? 'OK' : state.status === 'drift' ? 'DRIFT' : '未知';
+    console.log(`${tag.padEnd(6)} ${model.id}（${model.file}）：${state.detail}`);
     rows.push({ model, state });
   }
 
   const drifted = rows.filter((r) => r.state.status === 'drift');
+  if (accept) {
+    await acceptDrift(drifted, argValue('--note'));
+    return;
+  }
   if (drifted.length === 0) {
     console.log('\n上游与清单一致（或无法判定），没有要审计的东西。');
     return;
   }
   if (!evaluate) {
+    const ack = await readAck();
+    const unacked = drifted.filter((r) => !isAcknowledged(ack, r.model, r.state));
     console.log(
-      `\n有 ${drifted.length} 个模型的上游已不是清单里那一份。下一步：\n` +
-        '  npm run weights:audit -- --evaluate    # 下载候选并与当前权重跑同一套基准\n' +
-        '  npm run weights:audit -- --apply       # 结论允许时切换并同步下载中心'
+      `\n有 ${drifted.length} 个模型的上游已不是清单里那一份` +
+        `${unacked.length === 0 ? '（都已认可）' : `，其中 ${unacked.length} 个还没认可`}。下一步：\n` +
+        '  npm run weights:audit -- --evaluate   # 下载候选并与当前权重跑同一套基准\n' +
+        '  npm run weights:audit -- --apply      # 结论允许时切换并同步下载中心\n' +
+        '  npm run weights:audit -- --accept     # 评估后决定不跟，记档让发版闸不再拦'
     );
     return;
   }
 
-  const mmproj = manifest.models.find((m) => m.id === 'mmproj');
-  const mmprojPath = path.join(modelsDir, mmproj.file);
+  const modelEntry = manifest.models.find((m) => m.id === 'model');
+  const mmprojEntry = manifest.models.find((m) => m.id === 'mmproj');
+  const mmprojPath = path.join(modelsDir, safeName(mmprojEntry.file));
   if (!fs.existsSync(mmprojPath)) {
     die(`缺少 mmproj：${mmprojPath}\n候选模型必须配现有的 mmproj 才能跑起来（--local-dir 指到有 <file> 的目录）。`);
+  }
+  const currentModelPath = path.join(modelsDir, safeName(modelEntry.file));
+  if (!fs.existsSync(currentModelPath)) {
+    die(`缺少当前权重 ${currentModelPath}：没有对照就没法比较，先 npm run fetch 或把文件放回来。`);
   }
 
   for (const { model, state } of drifted) {
     console.log(`\n=== ${model.id}：${model.file} ===`);
-    if (!state.upstreamSha) {
-      // 没有权威哈希说明是 HEAD 只比到大小：下载后才算得出
-      console.log('  上游没给内容哈希，先下载再算（大小已知不同）');
-    }
-    const candidate = await fetchCandidate(model, state.upstreamSha ?? '');
-    if (!candidate.sha256 || (state.upstreamSha && candidate.sha256 !== state.upstreamSha)) {
-      die('候选文件的 sha256 拿不到或与上游声明不符，停下');
-    }
+    const candidate = await fetchCandidate(model, state.upstreamSha);
 
-    const baselinePath = path.join(modelsDir, model.file);
-    if (!fs.existsSync(baselinePath)) {
-      die(`缺少当前权重 ${baselinePath}：没有对照就没法比较，先 npm run fetch 或把文件放回来。`);
-    }
+    // 漂移的是谁，就换谁的位：mmproj 变了要拿它去配同一个主模型，否则测的是另一个组合
+    const isMmproj = model.id === 'mmproj';
+    const baseModelPath = currentModelPath;
+    const baseMmprojPath = mmprojPath;
+    const candModelPath = isMmproj ? currentModelPath : candidate.path;
+    const candMmprojPath = isMmproj ? candidate.path : mmprojPath;
+    console.log(
+      `  配对：当前 = ${path.basename(baseModelPath)} + ${path.basename(baseMmprojPath)}；` +
+        `候选 = ${path.basename(candModelPath)} + ${path.basename(candMmprojPath)}`
+    );
 
-    const baseline = await bench('baseline', baselinePath, mmprojPath, reuseBaseline);
+    const baseline = await bench(model.id, 'baseline', baseModelPath, baseMmprojPath, reuseBaseline);
     if (!baseline.ok) {
-      die(`当前权重都起不来（${baseline.reason}），环境有问题，不是候选的问题。日志：${baseline.log}`);
+      die(`当前权重都跑不出结果（${baseline.reason}），环境有问题，不是候选的问题。日志：${baseline.log}`);
     }
 
-    const cand = await bench('candidate', candidate.path, mmprojPath);
+    const cand = await bench(model.id, 'candidate', candModelPath, candMmprojPath);
     if (!cand.ok) {
       // 这不是「跑得慢」而是「压根加载不了」：换权重的前提是先有能读它的运行时
       console.log(`
 结论：不可换 —— 候选权重在当前 llama.cpp 运行时上加载失败。
-  错误：${cand.reason}
+  原因：${cand.reason}
   日志：${path.relative(ROOT, cand.log)}
 
-这意味着新文件是按更新的转换格式导出的（张量集合变了），要跟进它必须先升级
-llama.cpp 运行时并重跑全套基准；在这之前保持钉住当前权重，下载中心也不会受影响。`);
+这通常意味着新文件是按更新的转换格式导出的（张量集合变了）。要跟进它必须先升级
+llama.cpp 运行时并重跑全套基准；在那之前保持钉住当前权重，下载中心也不受影响。
+（若决定不跟，跑 npm run weights:audit -- --accept 记档，发版闸就不再为它拦人。）`);
       continue;
     }
 
@@ -422,4 +520,7 @@ llama.cpp 运行时并重跑全套基准；在这之前保持钉住当前权重�
   }
 }
 
-await main();
+await main().catch((e) => {
+  cerr(`错误：${e?.message ?? e}`);
+  process.exit(1);
+});

@@ -13,6 +13,9 @@
  * 注意 HEAD 只比大小：同大小、不同内容的替换看不出来。要绝对确定就 `--evaluate`
  * 把文件下下来自己算 sha256（审计脚本会这么干）。
  */
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** 条目的原地址兜底：优先用清单里的 Hugging Face 直链 */
 export function originOf(model) {
@@ -36,7 +39,7 @@ const HF_RESOLVE = /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/([^/]+)
 function hfApiUrl(origin) {
   const m = HF_RESOLVE.exec(origin);
   if (!m) return null;
-  return `https://huggingface.co/api/models/${m[1]}/tree/${encodeURIComponent(m[2])}`;
+  return `https://huggingface.co/api/models/${m[1]}/tree/${encodeURIComponent(m[2])}?recursive=true`;
 }
 
 async function hfUpstream(origin, signal) {
@@ -73,10 +76,14 @@ async function headUpstream(origin, signal) {
  */
 export async function upstreamState(model, { timeoutMs = 30_000 } = {}) {
   const origin = originOf(model);
-  const signal = AbortSignal.timeout(timeoutMs);
   let got;
   try {
-    got = (await hfUpstream(origin, signal)) ?? (await headUpstream(origin, signal));
+    // HF API 拿不到（403/超时/库结构变了）时退回比大小，别把「问不到」当成最终结论
+    got = await hfUpstream(origin, AbortSignal.timeout(timeoutMs));
+    if (!got || got.status !== 'known') {
+      const head = await headUpstream(origin, AbortSignal.timeout(timeoutMs));
+      got = head.status === 'known' ? head : { status: 'unknown', detail: `${got?.detail ?? ''}${got?.detail ? '；' : ''}${head.detail}` };
+    }
   } catch (e) {
     return { status: 'unknown', detail: e.message };
   }
@@ -103,3 +110,37 @@ export async function upstreamState(model, { timeoutMs = 30_000 } = {}) {
   // 只比到大小：同大小不同内容看不出来，如实说「没证据证明一致」
   return { status: 'unknown', detail: `上游大小与清单一致（${got.bytes} 字节），但拿不到 sha256，需下载才能确认` };
 }
+
+// ------------------------------------------------------------------ 已认可标记
+
+/**
+ * 「这次漂移我们看过了、决定不跟」要能被记住。
+ *
+ * 否则上游一旦永久换了文件，每次发版都得加 `--allow-drift`：第一次是提醒，第二次是噪音，
+ * 第三次就变成肌肉记忆里的一个后缀 —— 真出事那次也会被顺手加上。
+ * 标记按**上游 sha256** 记，不是按模型：上游再换一次，闸门会重新亮。
+ */
+const ACK_FILE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../packages/runtime/upstream-ack.json'
+);
+
+export function ackPath() {
+  return ACK_FILE;
+}
+
+export async function readAck() {
+  try {
+    return JSON.parse(await fsp.readFile(ackPath(), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/** 这条漂移是否已被明确认可（认的是同一个上游 sha256） */
+export function isAcknowledged(ack, model, state) {
+  const entry = ack?.[model.id];
+  if (!entry || !state?.upstreamSha) return false;
+  return String(entry.upstreamSha256).toLowerCase() === String(state.upstreamSha).toLowerCase();
+}
+

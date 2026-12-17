@@ -368,7 +368,7 @@ async function testShippedManifestSources(): Promise<void> {
       `${model.id} 少了 hf-mirror 兜底`
     );
   }
-  assert.deepEqual([...slugs].sort(), ['moocr-mmproj', 'moocr-model'], '条目 slug 与下载中心上已有的条目必须一致');
+  assert.equal(slugs.size, manifest.models.length, '每个模型的条目 slug 必须互不相同');
 }
 
 /**

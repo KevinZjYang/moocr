@@ -1,0 +1,8 @@
+{
+  "model": {
+    "upstreamSha256": "16bcfbc24ae5e4d7d095da8b0dabe384a43c1f60a4904510f7a23ee9264e0534",
+    "upstreamBytes": 547314592,
+    "acceptedAt": "2026-12-17T18:30:48.956Z",
+    "note": "评估后不跟：候选是同一模型的新转换（299 个张量 vs 320），当前 llama.cpp b12110 加载报 check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found；等升级运行时再评。"
+  }
+}

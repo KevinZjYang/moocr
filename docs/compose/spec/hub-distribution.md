@@ -140,6 +140,8 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 
 **发版闸（`hub:release`）**：建草稿之前先跑判据。`drift` → 报错退出，除非显式 `--allow-drift`；`unknown` → 只打印。`--dry-run` 跳过这一步（保持「零请求」的承诺）。
 
+**已认可**：上游永久换了文件、评估后又决定不跟时，`npm run weights:audit -- --accept` 把这次漂移按**上游 sha256** 记进 `packages/runtime/upstream-ack.json`（连同时间与备注），闸门之后显示 `DRIFT(已认可)` 并放行。按 sha256 而不是按模型记，是为了上游再换一次时闸门会重新亮——否则第一次是提醒、第二次是噪音、第三次就成了肌肉记忆里的一个后缀。
+
 **审计（`npm run weights:audit`）**：
 
 | 用法 | 行为 |
@@ -148,7 +150,11 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 | `-- --evaluate` | 对漂移的模型把上游文件下到 `<models>/.upstream/<id>-<sha12>/`（复用已下载的），校验 sha256；然后用**当前权重**与**候选权重**各起一次 llama-server，跑同一份 `m0-bench --quick`（13 个用例），对比出结论 |
 | `-- --apply` | 结论允许时切换：备份旧文件 → 安装新文件 → 重写清单的 `bytes`/`sha256`/`totalBytes` 与条目地址（新 slug）→ 调 `hub:weights` 把新字节推到下载中心。旧条目不动 |
 | `-- --reuse-baseline` | 复用上次的对照基准（对比多个候选时不必重跑） |
+| `-- --accept [--note <文本>]` | 决定不跟这次漂移：按上游 sha256 记进 `packages/runtime/upstream-ack.json`，发版闸之后不再为同一份文件拦人 |
 | `-- --force` | 结论是「更差」仍要切 |
+| `-- --port <n>` | 基准用的端口，默认 **8099**（8090 是桌面应用自己的 sidecar 端口，占它等于连到应用上测） |
+
+基准结果按 `<模型 id>-<baseline|candidate>` 命名存放，所以一次审多个模型时 `--reuse-baseline` 不会串；每次跑之前先删掉 `docs/capability-raw.json`，`m0-bench` 非零退出或没写出结果文件都判失败——否则「没测成」会被读成上一轮的结论，进而让「可比」放行 `--apply`。漂移的是 mmproj 时，候选换到 `--mmproj` 位、主模型仍用当前的；漂移的是主模型时反过来。清单里的 `file` 只取 basename 再拼路径。
 
 对比判据（阈值是工程判断，样本只有 13 个用例，不是显著性检验）：失败用例变多、结构检查（OTSL token / JSON / bbox）掉线、参照准确率均值下降 ≥2pp、整页耗时增加 >25%、最大重复率从 ≤5% 升到 >5%、被 `max_tokens` 截断的用例变多 → 判「更差」；准确率提升 ≥2pp 且没变慢 → 「更好」；否则「可比」。
 
@@ -184,6 +190,7 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - [x] T13: `npm run weights:audit`（检测 / `--evaluate` 双跑基准 / `--apply` 切换新 slug 并同步 hub / `--reuse-baseline` / `--force`） — acceptance: 检测零下载；候选加载失败给出原因行与「不可换」结论而不崩栈
 - [x] T14: 对 547 MB 新候选真跑一次评估并记录结论 — acceptance: 结论与证据（张量/元数据/日志）写进本文件与 README 记录
 - [x] T15: `docs/hub-publish.md` 与 README 补「上游换文件怎么办」 — acceptance: 文档命令与实现一致
+- [x] T16: 认可机制与评估加固（`upstream-ack.json` 按上游 sha256、`--accept`；端口默认 8099 且占用即报错；结果文件按模型命名 + 跑前删旧 JSON；mmproj 漂移时配对正确） — acceptance: 记档后 `hub:release` 显示 `DRIFT(已认可)` 并放行；上游换新 sha 时重新阻断；`npm test` 不再硬编码条目 slug
 
 ## Journey log
 
@@ -194,3 +201,5 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - 用户提出「发版时发现上游换了文件要提醒、要测、要同步 hub」，据此加了 S2.6。三项决策：发布闸默认阻断、评估做「与当前权重同轮对比」、切换用新 slug 保留旧条目。
 - 对 547 MB 候选真跑了一次：下载 → 校验 sha256 通过（`16bcfbc2…`）→ `llama-server` 加载失败，日志里是 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`。两份 GGUF 的元数据对比：都是 `general.architecture=qwen35`、名字都是 `Xiaomi OCR 0`，但当前文件 320 个张量 / size_label `752M`，候选 299 个张量 / `773M`——同一个模型的新转换，张量集合变了，当前 llama.cpp `b12110` 不认识。**结论：不换。** 要跟进得先升级运行时再全套重测，不在本轮范围内（已写进 S3）。
 - 对照基准本身跑通了（当前权重）：13 个用例全过，整页 6.84–12.88 s、decode 142–174 tok/s、参照准确率 74.6%–100%、重复率最大 0.177（dense-equations 与 handwrite-formula 两例 REPEAT）。这组数字是以后判断「新文件是否值得跟进」的基线。
+- 第二轮独立审查（针对漂移链路）抓到 1 条 critical + 5 条 major，都已修：① `packages/runtime/test/run.ts` 仍硬编码 `['moocr-mmproj','moocr-model']`，一旦 `--apply` 换成 `-v2` 测试必红——改成「slug 与模型 id 对应 + 互不重复」；② 发版闸没有认可记忆，永久漂移会让每次发版都要 `--allow-drift`，加入 `upstream-ack.json`；③ `m0-bench` 非零退出时仍会读上一轮的结果文件，改成跑前删、非零即失败；④ 基准端口默认 8090 与应用 sidecar 撞车，改 8099 并在启动前探测占用；⑤ 候选下载在「上游没给 sha」时会把 `sha !== undefined` 判成漂移，白下 500 MB，改为仅在有力证据时严格比对；⑥ mmproj 漂移时把候选当主模型配上旧 mmproj，测的是另一个组合，改为按漂移对象换位。另修：`HF API` 拿不到时回退比大小、`--apply` 打印旧条目名时已被覆盖、路径只取 basename、`main()` 补 catch。
+- 因为评估结论是「不可换」，用 `--accept` 把这次漂移记进 `packages/runtime/upstream-ack.json`（备注写明缺的张量与待升级的运行时）。于是发版不再被同一个上游 sha 反复拦，但上游再换文件时会重新阻断。

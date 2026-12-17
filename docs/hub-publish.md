@@ -68,7 +68,16 @@ npm run weights:audit -- --apply
 - 第 3 步按约定**新建带版本后缀的条目**（`moocr-model-v2`、`-v3`…），旧条目保留旧字节，仍钉着旧
   哈希的老版本客户端还能从下载中心拿到它。清单里的条目地址因此是 slug 的唯一来源。
 - 切完必须发一次新版本（客户端清单是随包发布的）：提版本 → `npm run pack` → `npm run hub:release` → `npm run hub:verify -- --deep`。
-- 确实评估过、决定不跟随上游（例如只是上游重新转换了权重）：发版时加 `-- --allow-drift` 明确绕过闸门。
+- 评估过、决定**不跟**这次上游替换（比如只是上游重新转换了权重）：把它记下来，发版时就不用每次加开关：
+
+  ```bash
+  npm run weights:audit -- --accept
+  ```
+
+  它按上游 sha256 记进 `packages/runtime/upstream-ack.json`（连同时间与备注，备注建议写明为什么不跟），
+  之后 `hub:release` 会显示 `DRIFT(已认可)` 并放行。上游下次再换文件（sha256 变了）时闸门会重新亮。
+  提交这个文件，团队里其他人发版也认这条决定。
+- 只想这一版先过：`npm run hub:release -- --allow-drift`，下次发版还会再查。
 
 ## 凭据
 
