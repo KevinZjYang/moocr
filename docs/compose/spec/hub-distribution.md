@@ -32,6 +32,7 @@ source: feat/hub-distribution
 - 独立 reviewer 两轮复审：首轮 4 条 major/critical 全部修复并复验（`verify` 原地址断言、`weights --dry-run`、`.hub-token` 文档与实现、相对 `assetUrl`），二轮确认修复有效、无新语义错误。
 - 漂移链路：`npm run weights:audit` 真实网络下判出 `model` DRIFT（HF 的 sha256 `16bcfbc2…` vs 清单 `1e497ff0…`，547,314,592 vs 529,297,664）、`mmproj` OK；`hub:release` 不加 `--allow-drift` 时被拦下并 exit 1，`--dry-run` 仍零请求。
 - 候选评估真跑：下载 522.0 MB、sha256 与 HF 声明一致；当前权重基准 13 例全过（整页 6.84–12.88 s、decode 142–174 tok/s、准确率 74.6%–100%）；候选 `llama-server` 加载失败于 `check_tensor_dims: tensor 'blk.0.ssm_beta.weight' not found`，脚本据此给出「不可换」结论。**决定：保持钉住当前权重，hub 不动。**
+- 认可链路：没有评估留痕时 `npm run weights:audit -- --accept` 拒绝并 exit 1；跑过一次 `--evaluate`（留下同一上游 sha 的结论）后写档成功，`npm run hub:release` 显示 `DRIFT(已认可)` 并继续走到发版步骤（仅因缺少 Token 停下）。
 
 ## [S1] Problem
 
