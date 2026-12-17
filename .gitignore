@@ -27,3 +27,5 @@ Thumbs.db
 
 # 下载中心 Token（npm run hub:* 用环境变量读，不要入库）
 .hub-token
+# 权重审计的评估留痕（结论、日志、基准结果）
+.weights-audit/

@@ -140,7 +140,9 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 
 **发版闸（`hub:release`）**：建草稿之前先跑判据。`drift` → 报错退出，除非显式 `--allow-drift`；`unknown` → 只打印。`--dry-run` 跳过这一步（保持「零请求」的承诺）。
 
-**已认可**：上游永久换了文件、评估后又决定不跟时，`npm run weights:audit -- --accept` 把这次漂移按**上游 sha256** 记进 `packages/runtime/upstream-ack.json`（连同时间与备注），闸门之后显示 `DRIFT(已认可)` 并放行。按 sha256 而不是按模型记，是为了上游再换一次时闸门会重新亮——否则第一次是提醒、第二次是噪音、第三次就成了肌肉记忆里的一个后缀。
+**已认可**：上游永久换了文件、评估后又决定不跟时，`npm run weights:audit -- --accept` 把这次漂移按**上游 sha256** 记进 `packages/runtime/upstream-ack.json`（连同时间、评估结论与备注），闸门之后显示 `DRIFT(已认可)` 并放行。按 sha256 而不是按模型记，是为了上游再换一次时闸门会重新亮——否则第一次是提醒、第二次是噪音、第三次就成了肌肉记忆里的一个后缀。
+
+认可还需要**证据**：`--accept` 先查 `.weights-audit/candidate-verdict-<id>.json`，里面记的必须是同一份上游 sha256，否则拒绝并让人先跑 `--evaluate`。没有这一步，「懒得分折」和「评估后决定不跟」在闸门眼里毫无区别——认可机制的安全性不在键做得多细，而在记档前是否强制有证据。
 
 **审计（`npm run weights:audit`）**：
 
@@ -150,7 +152,7 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 | `-- --evaluate` | 对漂移的模型把上游文件下到 `<models>/.upstream/<id>-<sha12>/`（复用已下载的），校验 sha256；然后用**当前权重**与**候选权重**各起一次 llama-server，跑同一份 `m0-bench --quick`（13 个用例），对比出结论 |
 | `-- --apply` | 结论允许时切换：备份旧文件 → 安装新文件 → 重写清单的 `bytes`/`sha256`/`totalBytes` 与条目地址（新 slug）→ 调 `hub:weights` 把新字节推到下载中心。旧条目不动 |
 | `-- --reuse-baseline` | 复用上次的对照基准（对比多个候选时不必重跑） |
-| `-- --accept [--note <文本>]` | 决定不跟这次漂移：按上游 sha256 记进 `packages/runtime/upstream-ack.json`，发版闸之后不再为同一份文件拦人 |
+| `-- --accept [--note <文本>]` | 决定不跟这次漂移：按上游 sha256 记进 `packages/runtime/upstream-ack.json`，发版闸之后不再为同一份文件拦人。**必须先评估过**（要有同一上游 sha 的评估留痕），不能与 `--evaluate`/`--apply` 同用 |
 | `-- --force` | 结论是「更差」仍要切 |
 | `-- --port <n>` | 基准用的端口，默认 **8099**（8090 是桌面应用自己的 sidecar 端口，占它等于连到应用上测） |
 
@@ -191,6 +193,7 @@ Node 原生实现（`fetch` + `node:crypto`），无第三方依赖；凭据只�
 - [x] T14: 对 547 MB 新候选真跑一次评估并记录结论 — acceptance: 结论与证据（张量/元数据/日志）写进本文件与 README 记录
 - [x] T15: `docs/hub-publish.md` 与 README 补「上游换文件怎么办」 — acceptance: 文档命令与实现一致
 - [x] T16: 认可机制与评估加固（`upstream-ack.json` 按上游 sha256、`--accept`；端口默认 8099 且占用即报错；结果文件按模型命名 + 跑前删旧 JSON；mmproj 漂移时配对正确） — acceptance: 记档后 `hub:release` 显示 `DRIFT(已认可)` 并放行；上游换新 sha 时重新阻断；`npm test` 不再硬编码条目 slug
+- [x] T17: 认可必须有证据（`.weights-audit/candidate-verdict-<id>.json` 记同一上游 sha）+ 评估留痕与「大文件目录」分开（留痕放仓库内，不随 `--local-dir` 漂移） — acceptance: 未评估过时 `--accept` 拒绝并 exit 1；评估留痕存在时同一命令成功写档
 
 ## Journey log
 

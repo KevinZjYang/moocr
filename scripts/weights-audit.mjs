@@ -56,7 +56,10 @@ function argValue(name) {
 const modelsDir = path.resolve(
   argValue('--local-dir') || process.env.MOOCR_MODELS_DIR || path.join(ROOT, 'resources/models')
 );
+// 大文件（候选、旧权重备份）留在模型目录；评估留痕（结论、日志、基准结果）放仓库内，
+// 免得「证据在哪」取决于这次 --local-dir 指到哪，--accept 找不到刚跑过的记录。
 const workDir = path.join(modelsDir, '.upstream');
+const auditDir = path.join(ROOT, '.weights-audit');
 // 8090 是桌面应用自己的 sidecar 端口（apps/desktop/src/main.ts），拿它做基准会连到应用上
 const port = Number(argValue('--port') || 8099);
 
@@ -93,11 +96,12 @@ function safeName(file) {
 async function fetchCandidate(model, upstreamSha) {
   const name = safeName(model.file);
   if (!name) die(`${model.id} 的 file 字段不是合法文件名：${model.file}`);
-  const dir = path.join(workDir, `${model.id}-${String(upstreamSha || 'nosha').slice(0, 12)}`);
+  // 没有权威 sha 时无法判断复用桶里那份文件还是不是这次的候选，宁可重下一次也不要拿旧字节去评估
+  const dir = path.join(workDir, `${model.id}-${upstreamSha ? upstreamSha.slice(0, 12) : `nosha-${Date.now()}`}`);
   const dest = path.join(dir, name);
-  if (fs.existsSync(dest)) {
+  if (fs.existsSync(dest) && upstreamSha) {
     const got = await sha256File(dest);
-    if (!upstreamSha || got.sha256 === upstreamSha) {
+    if (got.sha256 === upstreamSha) {
       console.log(`  复用已下载的候选：${path.relative(ROOT, dest)}（${mb(got.size)}）`);
       return { path: dest, ...got };
     }
@@ -194,9 +198,10 @@ function run(cmd, args, opts = {}) {
 /**
  * 用指定权重起一个 llama-server，跑 m0-bench --quick，把聚合结果另存一份。
  * 先把上一次的 capability-raw.json 删掉：bench 崩了却读到上一轮的结论，会把「没测成」当成「测过了」。
+ * 它受版本控制（是仓库里的基准记录），所以删之前先备份，失败时放回去。
  */
 async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
-  const savedJson = path.join(workDir, `bench-${modelId}-${label}.json`);
+  const savedJson = path.join(auditDir, `bench-${modelId}-${label}.json`);
   if (reuse && fs.existsSync(savedJson)) {
     console.log(`[${modelId}/${label}] 复用上次的结果 ${path.relative(ROOT, savedJson)}`);
     return { ok: true, agg: await readJson(savedJson) };
@@ -206,7 +211,7 @@ async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
     die(`端口 ${port} 已被占用（可能是桌面应用自己的 sidecar）。用 --port 换一个空闲端口再跑。`);
   }
   const base = `http://127.0.0.1:${port}`;
-  const logFile = path.join(workDir, `server-${modelId}-${label}.log`);
+  const logFile = path.join(auditDir, `server-${modelId}-${label}.log`);
   await fsp.mkdir(path.dirname(logFile), { recursive: true });
   const log = fs.openSync(logFile, 'w');
   console.log(`\n[${modelId}/${label}] 启动 llama-server（${path.basename(modelPath)}）…`);
@@ -238,6 +243,14 @@ async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
     }
   };
 
+  // 备份受版本控制的基准记录：跑失败时把它放回去，别让工作区留下一个被删的跟踪文件
+  const backup = path.join(auditDir, '.capability-raw.bak');
+  const hadBench = fs.existsSync(BENCH_JSON);
+  if (hadBench) await fsp.copyFile(BENCH_JSON, backup);
+  const restore = async () => {
+    if (hadBench) await fsp.copyFile(backup, BENCH_JSON).catch(() => {});
+  };
+
   try {
     if (!(await waitHealthy(base, 300_000))) {
       await stop();
@@ -249,7 +262,12 @@ async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
         errLines.find((l) => /error loading model|check_tensor_dims|failed to load model/.test(l)) ??
         errLines.pop() ??
         '(日志里没有错误行)';
-      return { ok: false, reason: best.replace(/^.*? E [^:]*:\s*/, '').trim() || best.trim(), log: logFile };
+      return {
+        ok: false,
+        kind: 'load',
+        reason: best.replace(/^.*? E [^:]*:\s*/, '').trim() || best.trim(),
+        log: logFile,
+      };
     }
 
     console.log(`[${modelId}/${label}] 模型就绪，开始跑 m0-bench --quick（13 个用例）…`);
@@ -258,11 +276,14 @@ async function bench(modelId, label, modelPath, mmprojPath, reuse = false) {
       cwd: ROOT,
       env: { ...process.env, MOOCR_SERVER: base },
     });
-    if (code !== 0) {
-      return { ok: false, reason: `m0-bench 退出码 ${code}`, log: logFile };
-    }
-    if (!fs.existsSync(BENCH_JSON)) {
-      return { ok: false, reason: 'm0-bench 没写出结果文件', log: logFile };
+    if (code !== 0 || !fs.existsSync(BENCH_JSON)) {
+      await restore();
+      return {
+        ok: false,
+        kind: 'bench',
+        reason: code !== 0 ? `m0-bench 退出码 ${code}` : 'm0-bench 没写出结果文件',
+        log: logFile,
+      };
     }
     const agg = await readJson(BENCH_JSON);
     await fsp.writeFile(savedJson, `${JSON.stringify(agg, null, 2)}\n`, 'utf8');
@@ -356,6 +377,33 @@ function printComparison(row) {
   for (const r of reasons) console.log(`  · ${r}`);
 }
 
+// ---------------------------------------------------------------- 评估留痕
+
+/** 评估结论按模型+上游 sha 留痕：`--accept` 只认这个证据，避免「没测过就静音」 */
+function verdictMarkerPath(modelId) {
+  return path.join(auditDir, `candidate-verdict-${modelId}.json`);
+}
+
+async function writeVerdictMarker(model, state, extra) {
+  await fsp.mkdir(auditDir, { recursive: true });
+  const data = {
+    modelId: model.id,
+    upstreamSha256: state.upstreamSha ?? null,
+    at: new Date().toISOString(),
+    ...extra,
+  };
+  await fsp.writeFile(verdictMarkerPath(model.id), `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  return data;
+}
+
+async function readVerdictMarker(modelId) {
+  try {
+    return JSON.parse(await fsp.readFile(verdictMarkerPath(modelId), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------- 切换 / 认可
 
 async function applySwitch(manifest, model, candidate, row) {
@@ -413,18 +461,42 @@ async function applySwitch(manifest, model, candidate, row) {
 /** 决定不跟这次漂移：按上游 sha256 记档，发版闸之后不再为同一份文件拦人 */
 async function acceptDrift(rows, note) {
   const ack = await readAck();
+  let recorded = 0;
   for (const { model, state } of rows) {
     if (state.status !== 'drift' || !state.upstreamSha) {
       console.log(`${model.id}：没有可认可的漂移（${state.detail}）`);
+      continue;
+    }
+    // 认可的是「已经评估过」的结论。没有这次上游文件的评估留痕就不许静音 ——
+    // 否则「懒得分折」和「评估后决定不跟」在闸门眼里长得一模一样。
+    const marker = await readVerdictMarker(model.id);
+    const evidence =
+      marker &&
+      marker.upstreamSha256 &&
+      String(marker.upstreamSha256).toLowerCase() === String(state.upstreamSha).toLowerCase();
+    if (!evidence) {
+      cerr(
+        `${model.id}：没有这次上游文件（${state.upstreamSha.slice(0, 12)}…）的评估记录，不能直接认可。\n` +
+          '  先跑 npm run weights:audit -- --evaluate（下载候选并对比），再回来 --accept。'
+      );
       continue;
     }
     ack[model.id] = {
       upstreamSha256: state.upstreamSha,
       upstreamBytes: state.upstreamBytes ?? null,
       acceptedAt: new Date().toISOString(),
-      note: note || '评估后决定不跟随上游这次替换',
+      evaluatedAs: marker.verdict,
+      note: note || `${marker.verdict === 'unloadable' ? '候选在当前运行时加载失败' : `评估结论 ${marker.verdict}`}，决定不跟随`,
     };
-    console.log(`已认可 ${model.id} 的漂移：上游 ${state.upstreamSha.slice(0, 16)}…（${note || '无备注'}）`);
+    recorded += 1;
+    console.log(
+      `已认可 ${model.id} 的漂移：上游 ${state.upstreamSha.slice(0, 16)}…（评估结论 ${marker.verdict}）`
+    );
+  }
+  if (recorded === 0) {
+    cerr('\n没有记下任何东西。');
+    process.exitCode = 1;
+    return;
   }
   await fsp.mkdir(path.dirname(ackPath()), { recursive: true });
   await fsp.writeFile(ackPath(), `${JSON.stringify(ack, null, 2)}\n`, 'utf8');
@@ -434,6 +506,9 @@ async function acceptDrift(rows, note) {
 // ---------------------------------------------------------------- 主流程
 
 async function main() {
+  if (accept && (evaluate || apply)) {
+    die('--accept 不能与 --evaluate/--apply 同时用：它认可的是已经跑过的评估结论。');
+  }
   const manifest = await readJson(MANIFEST);
   console.log(`权重目录：${modelsDir}`);
   console.log(`清单：${path.relative(ROOT, MANIFEST)}\n`);
@@ -501,7 +576,15 @@ async function main() {
 
     const cand = await bench(model.id, 'candidate', candModelPath, candMmprojPath);
     if (!cand.ok) {
-      // 这不是「跑得慢」而是「压根加载不了」：换权重的前提是先有能读它的运行时
+      if (cand.kind === 'bench') {
+        // 测量本身出了问题：这不是对候选的判断，不能写成「不可换」
+        die(
+          `候选的基准没跑成（${cand.reason}）。日志：${path.relative(ROOT, cand.log)}\n` +
+            '这是测量事故，不代表候选好坏；修好环境（或换 --port）后重跑。'
+        );
+      }
+      // 这是「压根加载不了」，不是「跑得慢」：换权重的前提是先有能读它的运行时
+      await writeVerdictMarker(model, state, { verdict: 'unloadable', reason: cand.reason });
       console.log(`
 结论：不可换 —— 候选权重在当前 llama.cpp 运行时上加载失败。
   原因：${cand.reason}
@@ -515,8 +598,16 @@ llama.cpp 运行时并重跑全套基准；在那之前保持钉住当前权重�
 
     const row = compare(baseline.agg, cand.agg);
     printComparison(row);
+    await writeVerdictMarker(model, state, {
+      verdict: row.verdict,
+      reason: row.reasons.join('；') || '各项指标无可判定的差异',
+    });
 
     if (apply) await applySwitch(manifest, model, candidate, row);
+  }
+
+  if (drifted.length > 1) {
+    console.log(`\n共审计 ${drifted.length} 个模型；逐个看过上面的结论再决定是否 --apply。`);
   }
 }
 

@@ -74,9 +74,11 @@ npm run weights:audit -- --apply
   npm run weights:audit -- --accept
   ```
 
-  它按上游 sha256 记进 `packages/runtime/upstream-ack.json`（连同时间与备注，备注建议写明为什么不跟），
+  它按上游 sha256 记进 `packages/runtime/upstream-ack.json`（连同时间、评估结论与备注），
   之后 `hub:release` 会显示 `DRIFT(已认可)` 并放行。上游下次再换文件（sha256 变了）时闸门会重新亮。
   提交这个文件，团队里其他人发版也认这条决定。
+  注意：`--accept` 只认**评估过**的结论——脚本会检查 `.weights-audit/` 里有没有这次上游文件的评估留痕，
+  没有就直接拒绝并让你先跑 `--evaluate`。否则「懒得分折」和「评估后决定不跟」在闸门眼里长得一模一样。
 - 只想这一版先过：`npm run hub:release -- --allow-drift`，下次发版还会再查。
 
 ## 凭据
