@@ -37,8 +37,6 @@ npm run hub:weights -- --upload                  # 明确用本机 resources/mod
 
 ## 凭据
 
-## 凭据
-
 只需要环境变量，不要把 Token 写进仓库：
 
 | 变量 | 用途 |

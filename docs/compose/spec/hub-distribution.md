@@ -1,6 +1,6 @@
 ---
 feature: hub-distribution
-status: in-progress
+status: delivered
 updated: 2026-12-18
 source: feat/hub-distribution
 ---
@@ -8,7 +8,27 @@ source: feat/hub-distribution
 # 下载中心（dl.yiun.top）分发：权重与安装包
 
 ## Report
-[Not finalized yet]
+
+**What was built**
+
+- 权重与安装包的客户端来源改成自建下载中心：`runtime-manifest.json` 的两个模型 `url` 指向 `https://dl.yiun.top/r/moocr-model|mmproj`，两个公共镜像留作兜底；`download.ts` 只在「内容与清单不符」时不再重试同一源（`ContentMismatchError`），网络错误的重试策略不变。
+- 更新检查改成双通道：先读 `https://dl.yiun.top/u/moocr/stable/manifest.json`（8 秒超时），成功即短路，404 / 网络失败 / 非 JSON 才回退 `api.github.com`；`UpdateInfo` 增加 `source: 'hub' | 'github'`，界面按来源显示「下载中心 / GitHub」；相对资产地址补成绝对，两条路都失败时把两边原因一起报出来。
+- 新增 `scripts/hub.mjs` 与 `npm run hub:release|weights|verify`：安装包走 Release 渠道发布（草稿 → 流式上传带 SHA-256 → 原子发布）；权重走下载条目（VPS 本地备份 + 钉住哈希的原地址兜底，上游换文件时自动改成本机文件上传）；`verify` 只读校验双源哈希、`content-length`、Range 与 `--deep` 的逐字节比对，并与 GitHub 最新 tag 比对漂移。
+- 已真实发布到 `dl.yiun.top`：`moocr` 项目 `stable` 渠道 = 0.4.1 安装包（release id=2、asset id=4）；两个权重条目 `moocr-model`（asset 5，本机上传）与 `moocr-mmproj`（asset 6，VPS 抓取）。
+- 文档：README 的安装 / 联网 / 检查更新说明，新增 `docs/hub-publish.md`（发版清单、凭据、排障）。
+
+**Verification**
+
+- `npm run typecheck` — PASS。
+- `npm test`（9 个套件）— PASS：72 / 137 / 112 / 128 / 92 / 11 / 119 / 133 全绿（runtime 新增 `content mismatch no retry`，desktop 新增 6 条下载中心断言）。
+- `npm run hub:release -- --dry-run --file <0.4.1 安装包>` — PASS：只打印版本、文件名、126.9 MB、`sha256:e2048593…`，零网络请求。
+- 发布前 `npm run hub:verify` — 7 项 FAIL、exit 1（预期：未发布时清晰报错而非崩栈）。
+- `npm run hub:release`（真实）— PASS：`/u/moocr/stable/manifest.json` 的 `version` = `0.4.1`，主文件 `moocr-0.4.1-setup-x64.exe`。
+- `npm run hub:weights`（真实）— PASS：Q4_K_M 因上游已换成 522.0 MB 的另一份文件，改由本机上传；mmproj 由 VPS 从 HF 抓取；`--dry-run` 零请求；重跑幂等。
+- `npm run hub:verify -- --deep` — **16 PASS / 0 FAIL**：双源哈希、HEAD 大小、Range 206、前 2 MB 逐字节（含从 1 MB 处续传）、安装包 sha256 对账全部通过；GitHub 漂移比对因匿名 403 显示 SKIP。
+- 真实网络下 `checkForUpdate('0.4.0')` → `{kind:'newer', version:'0.4.1', source:'hub', digest:'sha256:e2048593…', pageUrl:'https://dl.yiun.top/u/moocr/stable'}`；`checkForUpdate('0.4.1')` → `current`。
+- 真实网络下用 `downloadFile` 从 `https://dl.yiun.top/r/moocr-mmproj` 续传（预置 5 MB `.part`）→ 197.7 MB 完成、sha256 通过、`.part` 被 rename，11 秒。
+- 独立 reviewer 两轮复审：首轮 4 条 major/critical 全部修复并复验（`verify` 原地址断言、`weights --dry-run`、`.hub-token` 文档与实现、相对 `assetUrl`），二轮确认修复有效、无新语义错误。
 
 ## [S1] Problem
 

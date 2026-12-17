@@ -213,6 +213,12 @@ export async function downloadFile(req: DownloadRequest, deps: DownloadDeps = {}
   }
 
   emit('error', { message: lastError?.message }, true);
+  // 「下到了别的东西」和「下不下来」要给不同的下一步：前者换网络也没用
+  if (lastError instanceof ContentMismatchError) {
+    throw new Error(
+      `下载失败：${lastError.message}\n所有来源给出的文件都与清单不一致（上游可能换过权重）。可稍后重试，或改用离线导入。`
+    );
+  }
   throw new Error(
     `下载失败：${lastError?.message ?? '未知错误'}\n可以检查网络/代理，或改用离线导入。`
   );
