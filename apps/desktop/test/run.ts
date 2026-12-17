@@ -24,7 +24,16 @@ import {
 import { ResultCache } from '../src/result-cache.ts';
 import { StartGate } from '../src/start-gate.ts';
 import { resolveCallPreset } from '../src/call-preset.ts';
-import { safeAssetName, verifyDigest, isHttpsUrl, parseRelease, downloadUpdate } from '../src/updater.ts';
+import {
+  safeAssetName,
+  verifyDigest,
+  isHttpsUrl,
+  parseRelease,
+  parseHubManifest,
+  checkForUpdate,
+  downloadUpdate,
+  hubManifestUrl,
+} from '../src/updater.ts';
 import { planEvictions, pathKey } from '../src/housekeeping.ts';
 import { imageMegapixels } from '../src/image-size.ts';
 import {
@@ -320,6 +329,102 @@ console.log('更新包校验');
   );
 }
 
+console.log('更新通道：下载中心优先、GitHub 兜底');
+{
+  const sha = 'c'.repeat(64);
+  const hubJson = (version: string, assets: { filename: string; url: string; sha256?: string; primary?: boolean }[] = []) => ({
+    project: 'moocr',
+    channel: 'stable',
+    version,
+    notes: '修好了几处',
+    published_at: '2025-12-18T00:00:00Z',
+    assets,
+  });
+  const hubKind = (json: Parameters<typeof parseHubManifest>[0], current: string) =>
+    parseHubManifest(json, current).kind;
+
+  check(
+    '下载中心有新版本时给出 info',
+    hubKind(hubJson('0.5.0', [{ filename: 'moocr-0.5.0-setup-x64.exe', url: 'https://dl.yiun.top/f/1/a.exe' }]), '0.4.1') ===
+      'newer'
+  );
+  check('下载中心同版本算已是最新', hubKind(hubJson('0.4.1'), '0.4.1') === 'current');
+  check('下载中心清单没有版本号是失败', hubKind(hubJson(''), '0.4.1') === 'failed');
+
+  const hubNewer = parseHubManifest(
+    hubJson('0.5.0', [
+      { filename: 'moocr-0.5.0-setup-x64.exe.blockmap', url: 'https://dl.yiun.top/f/2/b.blockmap' },
+      { filename: 'moocr-0.5.0-setup-x64.exe', url: 'https://dl.yiun.top/f/3/moocr-0.5.0-setup-x64.exe', sha256: sha, primary: true },
+    ]),
+    '0.4.1'
+  );
+  check(
+    '下载中心只挑 setup exe',
+    hubNewer.kind === 'newer' && hubNewer.info.assetName === 'moocr-0.5.0-setup-x64.exe',
+    hubNewer.kind === 'newer' ? hubNewer.info.assetName : hubNewer.kind
+  );
+  check('下载中心的 sha256 被包成 digest', hubNewer.kind === 'newer' && hubNewer.info.digest === `sha256:${sha}`);
+  check('下载中心通道标注来源 hub', hubNewer.kind === 'newer' && hubNewer.info.source === 'hub');
+  check(
+    '下载中心的 pageUrl 指向渠道地址',
+    hubNewer.kind === 'newer' && hubNewer.info.pageUrl === 'https://dl.yiun.top/u/moocr/stable',
+    hubNewer.kind === 'newer' ? hubNewer.info.pageUrl : hubNewer.kind
+  );
+  check('清单里 sha256 不合法时不伪造 digest', (() => {
+    const r = parseHubManifest(hubJson('0.5.0', [{ filename: 'moocr-0.5.0-setup-x64.exe', url: 'https://x/a.exe', sha256: 'nope' }]), '0.4.1');
+    return r.kind === 'newer' && r.info.digest === null;
+  })());
+  check('渠道清单地址是 /u/{project}/{channel}/manifest.json', hubManifestUrl() === 'https://dl.yiun.top/u/moocr/stable/manifest.json');
+
+  // ── 通道选择：hub 成功就不打 GitHub；hub 失败才回退 ────────────────
+  const calls: string[] = [];
+  const fakeFetch = (routes: Record<string, () => Response>) =>
+    (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      const key = Object.keys(routes).find((k) => url.includes(k));
+      if (!key) return new Response('{}', { status: 599 });
+      return routes[key]();
+    }) as unknown as typeof fetch;
+
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  calls.length = 0;
+  const hubHit = await checkForUpdate('0.4.1', {
+    fetchImpl: fakeFetch({
+      'dl.yiun.top': () => jsonRes(hubJson('0.5.0', [{ filename: 'moocr-0.5.0-setup-x64.exe', url: 'https://dl.yiun.top/f/3/a.exe', sha256: sha }])),
+      'api.github.com': () => jsonRes({ tag_name: 'v9.9.9' }),
+    }),
+  });
+  check('hub 有结论就不再问 GitHub', hubHit.kind === 'newer' && calls.filter((u) => u.includes('api.github.com')).length === 0, calls.join(' '));
+  check('hub 结论带 source=hub', hubHit.kind === 'newer' && hubHit.info.source === 'hub');
+
+  calls.length = 0;
+  const ghFallback = await checkForUpdate('0.4.1', {
+    fetchImpl: fakeFetch({
+      'dl.yiun.top': () => jsonRes({ error: '渠道或版本不存在' }, 404),
+      'api.github.com': () =>
+        jsonRes({ tag_name: 'v0.6.0', html_url: 'https://github.com/x/y', body: 'n', assets: [{ name: 'moocr-0.6.0-setup-x64.exe', browser_download_url: 'https://x/a.exe' }] }),
+    }),
+  });
+  check('hub 没发布时回退 GitHub', ghFallback.kind === 'newer' && ghFallback.info.version === '0.6.0', ghFallback.kind);
+  check('回退到 GitHub 时 source=github', ghFallback.kind === 'newer' && ghFallback.info.source === 'github');
+  check('hub 404 之后确实问过 GitHub', calls.some((u) => u.includes('api.github.com')));
+
+  const bothFail = await checkForUpdate('0.4.1', {
+    fetchImpl: (async () => {
+      throw new Error('断网');
+    }) as unknown as typeof fetch,
+  });
+  check('两条通道都失败时是 failed', bothFail.kind === 'failed');
+  check(
+    '失败原因同时提到下载中心与 GitHub',
+    bothFail.kind === 'failed' && bothFail.reason.includes('下载中心') && bothFail.reason.includes('GitHub'),
+    bothFail.kind === 'failed' ? bothFail.reason : bothFail.kind
+  );
+}
+
 console.log('更新包流式下载');
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moocr-update-stream-'));
@@ -344,6 +449,7 @@ console.log('更新包流式下载');
       assetName: 'moocr-1.0.0-setup-x64.exe',
       notes: '',
       pageUrl: 'https://example.test/releases/1.0.0',
+      source: 'hub',
     },
     dir,
     (received) => progress.push(received),
@@ -368,6 +474,7 @@ console.log('更新包流式下载');
       assetName: 'moocr-1.0.0-setup-x64.exe',
       notes: '',
       pageUrl: 'https://example.test/releases/1.0.0',
+      source: 'hub',
     },
     failedDir,
     undefined,

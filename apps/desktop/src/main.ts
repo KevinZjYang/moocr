@@ -183,12 +183,12 @@ interface Prefs {
   /**
    * 自动检查更新，默认关闭。
    *
-   * 产品承诺「全程本地、不联网、不上传」：启动时自己去打一次 api.github.com
-   * 是唯一一处用户没点头的网络请求，只能由用户显式开启（托盘菜单里随时可关）。
+   * 产品承诺「全程本地、不联网、不上传」：启动时自己去问一次下载中心（下载中心不可用时
+   * 才回退 GitHub）是唯一一处用户没点头的网络请求，只能由用户显式开启（托盘菜单里随时可关）。
    * 没这个字段（老版本升级上来）一律当 false。
    */
   autoUpdateCheck?: boolean;
-  /** 上次检查更新的时间，自动检查开着时避免每次启动都打一次 GitHub API */
+  /** 上次检查更新的时间，自动检查开着时避免每次启动都问一次 */
   lastUpdateCheck?: string;
 }
 
@@ -702,7 +702,7 @@ function createTray(): void {
 /**
  * 打开/关闭自动检查更新。
  *
- * 打开这个开关就是用户对「启动时访问 api.github.com」的显式同意；
+ * 打开这个开关就是用户对「启动时访问下载中心（下载中心不可用时回退 GitHub）」的显式同意；
  * 关闭后立刻停手 —— 下一次启动不再联网，手动「检查更新」仍然随时可用。
  */
 function setAutoUpdateCheck(on: boolean): void {
@@ -712,7 +712,10 @@ function setAutoUpdateCheck(on: boolean): void {
     send('notice', noticePayload('info', '已关闭自动检查更新；需要时仍可在托盘菜单里手动检查'));
     return;
   }
-  send('notice', noticePayload('info', '已开启自动检查更新：启动时会访问一次 api.github.com 查询版本'));
+  send(
+    'notice',
+    noticePayload('info', '已开启自动检查更新：启动时会访问一次下载中心查询版本，下载中心不可用时才回退 GitHub')
+  );
   void checkUpdateInteractive();
 }
 
@@ -749,7 +752,7 @@ async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateI
   refreshTray();
 
   // 查不成必须与「已是最新」分开说：早先两者都显示「已是最新版本」，
-  // 用户以为检查过了，其实一次都没连上 GitHub。地址要给出来，让人能自己去看。
+  // 用户以为检查过了，其实一次都没查成。地址要给出来，让人能自己去看。
   if (res.kind === 'failed') {
     send(
       'notice',
@@ -785,13 +788,14 @@ async function checkUpdateInteractive(): Promise<{ ok: boolean; update?: UpdateI
     return { ok: true, update: info };
   }
 
+  const sourceLabel = info.source === 'hub' ? '下载中心' : 'GitHub';
   const ask: Electron.MessageBoxOptions = {
     type: 'info',
     title: '发现新版本',
     message: `发现新版本 ${info.version}（当前 ${current}）`,
     detail: [
       `安装包：${info.assetName ?? '（未知文件名）'}`,
-      `来源：${info.assetUrl}`,
+      `来源：${sourceLabel} ${info.assetUrl ?? info.pageUrl}`,
       info.digest ? '发布方提供了 SHA-256 摘要，下载后会校验' : '发布方没有提供 SHA-256 摘要，下载后只能核对来源',
       '',
       '下载完成后还会再确认一次是否运行安装程序。',
@@ -1534,7 +1538,7 @@ async function performUpdateApply(file: string): Promise<{ ok: boolean; error?: 
     `来源：${ours.source}`,
     `文件：${resolved}`,
     ours.digest === 'ok'
-      ? '校验：SHA-256 与 GitHub Release 公布的值一致'
+      ? '校验：SHA-256 与发布方公布的值一致'
       : '校验：发布方没有公布 SHA-256，只能确认它是上面这个 https 地址下载的',
     '',
     '运行后安装程序会自行覆盖安装。',

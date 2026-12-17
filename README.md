@@ -2,11 +2,11 @@
 
 本地运行的 OCR 桌面工具。把图片或 PDF 丢进去，得到可用的 Markdown —— 表格保留合并单元格、公式变成能编辑的 Word 公式。
 
-基于 [Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0)（0.87B）+ llama.cpp Vulkan 后端。**识别全程本地，不联网，不上传图片。**（唯一可选的出网行为是「检查更新」，默认关闭，只访问 GitHub Releases，详见下方安装章节。）
+基于 [Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0)（0.87B）+ llama.cpp Vulkan 后端。**识别全程本地，不联网，不上传图片。**（唯一可选的出网行为是「检查更新」，默认关闭，先查自建下载中心、失败才回退 GitHub Releases，详见下方安装章节。）
 
 硬件不绑定 Intel：**任何有可用 Vulkan 驱动的显卡**都能跑 —— Intel（Arc / 核显）、AMD、NVIDIA 走同一份 Vulkan 后端。原生 PDF 还可以切到**文本层快速模式**：正文本地读出来，不经过模型。
 
-> **下载**：Windows 版见 [Releases](https://github.com/KevinZjYang/moocr/releases)，`moocr-0.4.1-setup-x64.exe`。安装包内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传与镜像回退）。
+> **下载**：安装包与权重都放在自建下载中心 [dl.yiun.top](https://dl.yiun.top/u/moocr/stable)，[Releases](https://github.com/KevinZjYang/moocr/releases) 是同一份文件的备份。`moocr-0.4.1-setup-x64.exe` 内置 llama.cpp 运行时，**模型权重在应用内一键下载**（约 700 MB，支持断点续传；下载中心优先，Hugging Face / hf-mirror 兜底）。
 
 ![主界面](docs/screenshot-main.png)
 
@@ -65,15 +65,15 @@ decode 稳定 153–166 tok/s。瓶颈在图像编码（prefill），且**随像
 
 ## 安装（Windows）
 
-下载 `moocr-0.4.1-setup-x64.exe`，双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
+从下载中心取固定地址 `https://dl.yiun.top/u/moocr/stable`（始终指向当前版本主文件，也就是 `moocr-0.4.1-setup-x64.exe`），或从 [Releases](https://github.com/KevinZjYang/moocr/releases) 下载同一个文件。双击安装（当前用户安装，不需要管理员）。首次启动会自动弹出「运行时就绪向导」：
 
 1. 点「一键下载」——llama.cpp 运行时已在安装包里，这里只下两个模型文件（529 MB + 207 MB）；
 2. 下载完自动校验 sha256、解压、预热模型，状态变绿即可识别；
 3. 已有 gguf 的话可以「导入本地文件」，不必重新下载。
 
-权重落在 `%APPDATA%\moocr\runtime\models`，升级或重装应用不会丢。全程只访问 Hugging Face / GitHub，不上传图片。
+权重落在 `%APPDATA%\moocr\runtime\models`，升级或重装应用不会丢。下载来源依次是：自建下载中心 `dl.yiun.top`（VPS 本地镜像，支持 Range 续传）、`hf-mirror.com`、`huggingface.co`；无论走哪个源，落盘前都按清单里的 sha256 校验。全程不上传图片。
 
-> **检查更新是唯一可选的出网行为**：默认关闭。开启后每 24 小时查一次 GitHub Releases；下载的安装包会比对发布页给出的 sha256，校验不过就删掉、不执行，执行前还会弹一个带来源与校验结论的确认框。
+> **检查更新是唯一可选的出网行为**：默认关闭。开启后启动时查一次版本（24 小时内最多一次），先问自建下载中心的版本清单 `https://dl.yiun.top/u/moocr/stable/manifest.json`，下载中心不可用或还没发布时才回退 GitHub Releases；下载的安装包会比对发布方给出的 sha256，校验不过就删掉、不执行，执行前还会弹一个带来源与校验结论的确认框。
 
 ### 系统要求
 
@@ -98,6 +98,8 @@ npm start
 ```
 
 开发版从仓库 `resources/` 读资产；打包版从安装目录与 `%APPDATA%\moocr\runtime` 读。两边用同一份 `packages/runtime/runtime-manifest.json`，所以 `npm run fetch` 下过的文件应用内也能识别。
+
+发版之后要把安装包与权重推到自建下载中心，见 [docs/hub-publish.md](docs/hub-publish.md)（`npm run hub:release` / `npm run hub:weights` / `npm run hub:verify`）。
 
 改代码之后跑这两个：`npm run typecheck`（`tsc --noEmit`，仓库有 `tsconfig.json`）与 `npm test`（九个套件，共 800 项）。CI 在 `.github/workflows/ci.yml` 上跑 typecheck / test / build / 打包。
 
@@ -274,6 +276,8 @@ packages/cli        命令行入口
 - [能力缺口地图](docs/compose/spec/capability-gaps.md) —— 30 条「做了但和说的不一样 / 从没评估过」的缺口，按证据等级与验收口径排
 - [界面可用性 · 文件组与三栏联动](docs/compose/spec/usability.md) —— 为什么列表要按文件分组、识别为什么要分范围、三栏怎样联动
 - [工具栏布局](docs/compose/spec/toolbar-layout.md) —— 为什么控件要按「文档级 / 结果级 / 全局状态」分三层
+- [发版到下载中心](docs/hub-publish.md) —— 安装包与权重怎么推到 dl.yiun.top、怎么验
+- [下载中心分发](docs/compose/spec/hub-distribution.md) —— 为什么权重走下载条目、安装包走渠道，更新为什么是「下载中心优先」
 
 ## 许可
 
